@@ -2672,11 +2672,22 @@ pub async fn decide_endpoint(
             false
         }
     };
-    if !is_glimmer_backend {
+    let is_qwen4_backend = {
+        #[cfg(not(target_os = "macos"))]
+        {
+            state.arch == ModelArch::Qwen4
+                && matches!(state.backend, ServeBackend::Qwen4Hybrid { .. })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
+    };
+    if !is_glimmer_backend && !is_qwen4_backend {
         return api.error(Problem::new(
             StatusCode::BAD_REQUEST,
             "unsupported_architecture",
-            "/v1/decide requires the Muse Glimmer CUDA decision runtime.",
+            "/v1/decide requires the Muse Glimmer or Qwen4 CUDA decision runtime.",
         ));
     }
 
@@ -2788,9 +2799,15 @@ pub async fn decide_endpoint(
             rubric.push_str(&format!("{code}: {lab}\n"));
         }
     }
-    rubric.push_str(&format!(
-        "\nIn your final `to=user` response, start the very first character with ONLY the single capital letter code (A-{max_code}) of the chosen option, optionally followed by ` | ` and a concise audit reason if explanation is needed."
-    ));
+    if is_qwen4_backend {
+        rubric.push_str(&format!(
+            "\nIn your final answer, start the very first character with ONLY the single capital letter code (A-{max_code}) of the chosen option, optionally followed by ` | ` and a concise audit reason if explanation is needed."
+        ));
+    } else {
+        rubric.push_str(&format!(
+            "\nIn your final `to=user` response, start the very first character with ONLY the single capital letter code (A-{max_code}) of the chosen option, optionally followed by ` | ` and a concise audit reason if explanation is needed."
+        ));
+    }
     if simple_msgs
         .first()
         .is_some_and(|m| matches!(m.role, ChatRole::System | ChatRole::Developer))
@@ -2803,53 +2820,106 @@ pub async fn decide_endpoint(
         simple_msgs.insert(0, ChatMessage::new(ChatRole::System, rubric));
     }
 
-    let base_prompt = loopy_gguf::format_glimmer_chat_with(
-        &simple_msgs,
-        loopy_gguf::ChatFormatOptions::default(),
-        8,
-        Some(&crate::glimmer::utc_date_today()),
-    );
-    let sys_end_byte = base_prompt
-        .find("<|eot|>")
-        .map(|pos| pos + "<|eot|>".len());
+    let (prompt_tokens, glimmer_images, radix_anchor, rollback_tokens, open_self_msg_token) =
+        if is_qwen4_backend {
+            if !raw_images.is_empty() {
+                return api.error(Problem::field(
+                    "messages",
+                    "unsupported_modality",
+                    "Qwen4-35B-A3B /v1/decide is text-only; omit image inputs.",
+                ));
+            }
+            let base_prompt = loopy_gguf::format_qwen4_chat_with_options(
+                &simple_msgs,
+                loopy_gguf::ChatFormatOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: false,
+                    include_bos_token: false,
+                },
+            );
+            let sys_end_byte = base_prompt
+                .find("<|im_end|>\n")
+                .map(|pos| pos + "<|im_end|>\n".len());
+            let (prompt_tokens, glimmer_images, shared_sys_tokens) =
+                match tokenize_prompt_with_glimmer_images(
+                    &state,
+                    &base_prompt,
+                    Vec::new(),
+                    sys_end_byte,
+                ) {
+                    Ok(v) => v,
+                    Err(problem) => return api.error(problem),
+                };
+            let think_tok = state
+                .tokenizer
+                .token_to_id("<think>")
+                .or_else(|| state.tokenizer.encode("<think>", false).ok().and_then(|v| v.first().copied()))
+                .unwrap_or(0);
+            let rb = state
+                .tokenizer
+                .encode("<think></think>", false)
+                .map(|v| v.len())
+                .unwrap_or(2)
+                .max(1);
+            (prompt_tokens, glimmer_images, shared_sys_tokens, rb, think_tok)
+        } else {
+            let base_prompt = loopy_gguf::format_glimmer_chat_with(
+                &simple_msgs,
+                loopy_gguf::ChatFormatOptions::default(),
+                8,
+                Some(&crate::glimmer::utc_date_today()),
+            );
+            let sys_end_byte = base_prompt
+                .find("<|eot|>")
+                .map(|pos| pos + "<|eot|>".len());
 
-    let (mut prompt_tokens, glimmer_images, shared_sys_tokens) = match tokenize_prompt_with_glimmer_images(
-        &state,
-        &base_prompt,
-        raw_images,
-        sys_end_byte,
-    ) {
-        Ok(v) => v,
-        Err(problem) => return api.error(problem),
-    };
+            let (mut prompt_tokens, glimmer_images, shared_sys_tokens) =
+                match tokenize_prompt_with_glimmer_images(
+                    &state,
+                    &base_prompt,
+                    raw_images,
+                    sys_end_byte,
+                ) {
+                    Ok(v) => v,
+                    Err(problem) => return api.error(problem),
+                };
 
-    let open_self_toks = match state.tokenizer.encode(" to=self<|message|>", false) {
-        Ok(t) if !t.is_empty() => t,
-        _ => {
-            return api.error(Problem::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tokenize_error",
-                "Failed to encode Glimmer self-channel opener.",
-            ));
-        }
-    };
-    let close_user_toks = match state
-        .tokenizer
-        .encode("<|eom|><|start|>assistant to=user<|message|>", false)
-    {
-        Ok(t) if !t.is_empty() => t,
-        _ => {
-            return api.error(Problem::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tokenize_error",
-                "Failed to encode Glimmer decision fast-forward suffix.",
-            ));
-        }
-    };
-    let open_self_msg_token = *open_self_toks.last().expect("checked non-empty");
-    let rollback_tokens = 1 + close_user_toks.len();
-    prompt_tokens.extend_from_slice(&open_self_toks);
-    prompt_tokens.extend_from_slice(&close_user_toks);
+            let open_self_toks = match state.tokenizer.encode(" to=self<|message|>", false) {
+                Ok(t) if !t.is_empty() => t,
+                _ => {
+                    return api.error(Problem::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "tokenize_error",
+                        "Failed to encode Glimmer self-channel opener.",
+                    ));
+                }
+            };
+            let close_user_toks = match state
+                .tokenizer
+                .encode("<|eom|><|start|>assistant to=user<|message|>", false)
+            {
+                Ok(t) if !t.is_empty() => t,
+                _ => {
+                    return api.error(Problem::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "tokenize_error",
+                        "Failed to encode Glimmer decision fast-forward suffix.",
+                    ));
+                }
+            };
+            let open_self_msg_token = *open_self_toks.last().expect("checked non-empty");
+            let rollback_tokens = 1 + close_user_toks.len();
+            prompt_tokens.extend_from_slice(&open_self_toks);
+            prompt_tokens.extend_from_slice(&close_user_toks);
+            let radix_anchor = (shared_sys_tokens / 16) * 16;
+            (
+                prompt_tokens,
+                glimmer_images,
+                radix_anchor,
+                rollback_tokens,
+                open_self_msg_token,
+            )
+        };
 
     let prompt_len = prompt_tokens.len();
     if prompt_len + 4 >= state.ctx_size {
@@ -2863,7 +2933,6 @@ pub async fn decide_endpoint(
         ));
     }
 
-    let radix_anchor = (shared_sys_tokens / 16) * 16;
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let (stream_tx, _stream_rx_keepalive) = unbounded_channel();
 

@@ -88,9 +88,11 @@ pub use cuda::{
     ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, GlimmerCudaOptions,
     GlimmerDecideSlotInput, GlimmerLoraSpec, GlimmerRunStats,
     Inkling2RepackMode, Inkling2Weights, KvCache, LoadOptions, ModelWeights, PrefillOutput,
-    Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, Qwen4Weights, SamplingMode,
-    UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX, DEFAULT_SWA_SLACK,
-    INKLING2_MAX_BATCH_SEQS, INKLING2_MAX_WINDOW, MAX_ASSISTANT_DRAFT_LEN, MAX_BATCH_SEQS,
+    Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, Qwen4BatchOptions, Qwen4DecideSlotInput,
+    Qwen4KvBits, Qwen4PagedQsaPool, Qwen4PrefixCache, Qwen4PrefixSnapshot, Qwen4Weights,
+    SamplingMode, UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX,
+    DEFAULT_SWA_SLACK, INKLING2_MAX_BATCH_SEQS, INKLING2_MAX_WINDOW, MAX_ASSISTANT_DRAFT_LEN,
+    MAX_BATCH_SEQS, QWEN4_MAX_BATCH_SEQS,
 };
 
 pub use error::{EngineError, Result};

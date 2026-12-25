@@ -1,0 +1,300 @@
+// C ABI for Qwen4-Apex extreme CUDA kernels (qwen4_apex.cu).
+// - Paged QSA KV Cache (FP16 / FP8_64 / NF4_64) + 16-tok k_raw ring + FP16 paged k_pool
+// - Arbitrary-batch (C=1..128+) Paged GQA-8 Dense & Sparse Attention (0 atomics, 100% deterministic)
+// - Optional BF16 GDN recurrent state (FP32 compute, 2x less VRAM & 2x less HBM bandwidth)
+// - GPU L2 Multinomial / Top-K / Top-P / Min-P / Repetition-Penalty + JSON Schema Bitmask Sampler
+// - GPU L2 Lossless Speculative Rejection Sampling (unlocks MTP & DFlash2 at temp > 0)
+// - Native 0-Decode Decision Engine (Sparse Gather + exact 248K-vocab LogSumExp / Entropy calibration)
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define Q4A_PAGE_TOKENS 256u
+#define Q4A_KRAW_RING_CAP 32u
+#define Q4A_KPOOL_PER_PAGE 64u   // 256 / 4
+
+#define Q4A_KV_FMT_FP16   0u
+#define Q4A_KV_FMT_FP8_64 1u
+#define Q4A_KV_FMT_NF4_64 2u
+
+#define Q4A_MAX_DECIDE_LABELS 16u
+#define Q4A_MAX_LABEL_VARS    8u
+
+typedef struct {
+    float temp;
+    float top_p;
+    float min_p;
+    uint32_t top_k;
+    float rng_u;
+    float rep_penalty;    // 1.0 = disabled
+    float freq_penalty;   // 0.0 = disabled
+    float pres_penalty;   // 0.0 = disabled
+    int32_t mask_row;     // -1 = unconstrained; >= 0 = row index in logit_masks
+    uint32_t hist_offset; // start offset in flat hist_tokens array
+    uint32_t hist_len;    // number of history tokens for penalties (0 = none)
+    uint32_t pad;
+} Q4aSampleParam;
+
+typedef struct {
+    uint32_t n_labels;
+    float temperature;
+    uint32_t cand_counts[Q4A_MAX_DECIDE_LABELS];
+    uint32_t cand_ids[Q4A_MAX_DECIDE_LABELS * Q4A_MAX_LABEL_VARS];
+} Q4aDecideSpec;
+
+typedef struct {
+    uint32_t best_label;
+    uint32_t top_vocab_token;
+    float top_vocab_prob;
+    float label_mass;
+    float vocab_entropy;
+    float label_entropy;
+    float margin;
+    float pad;
+    float raw_probs[Q4A_MAX_DECIDE_LABELS];
+    float norm_probs[Q4A_MAX_DECIDE_LABELS];
+} Q4aDecideResult;
+
+// 1. Paged QSA QK-Norm + Partial IMRoPE + Quantized KV Write (FP16 / FP8_64 / NF4_64).
+int32_t loopy_cuda_q4a_qsa_kvwrite_paged(
+    uint64_t stream,
+    uint64_t q_full,
+    uint64_t k_in,
+    uint64_t v_in,
+    uint64_t q_norm,
+    uint64_t k_norm,
+    uint64_t kv_k_data,
+    uint64_t kv_k_scales,
+    uint64_t kv_v_data,
+    uint64_t kv_v_scales,
+    uint32_t kv_fmt,
+    uint64_t page_table,      // [max_slots, max_pages] u32 (0 = contiguous single-slot)
+    uint32_t max_pages,
+    uint32_t imm_slot,
+    uint32_t n_tok,
+    uint32_t n_heads,
+    uint32_t n_kv,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    float rope_theta,
+    float eps,
+    uint32_t imm_start_pos,
+    uint64_t state,           // DeviceStepState* or 0
+    int32_t indirect_pos,
+    uint64_t batch_pos,       // [n_tok] u32 or 0
+    uint64_t batch_slots,     // [n_tok] u32 or 0
+    uint64_t q_out,
+    uint64_t gate_out,
+    uint32_t qkv_stride
+);
+
+// 2. Compact 16-tok k_raw ring + Paged FP16 k_pool updater (race-free for prefill & decode!).
+int32_t loopy_cuda_q4a_qsa_indexer_update_paged(
+    uint64_t stream,
+    uint64_t k_raw_in,
+    uint64_t indexer_k_norm,
+    uint64_t k_raw_ring,      // [max_slots, 16, idx_head_dim] f32
+    uint64_t k_pool_pages,    // [num_pages, 64, idx_head_dim] f16
+    uint64_t page_table,      // [max_slots, max_pages] u32 (0 = contiguous)
+    uint32_t max_pages,
+    uint32_t imm_slot,
+    uint32_t n_tok,
+    uint32_t indexer_head_dim,
+    uint32_t kpool,
+    uint32_t rope_dim,
+    float rope_theta,
+    float eps,
+    uint32_t imm_start_pos,
+    uint64_t state,
+    int32_t indirect_pos,
+    uint64_t batch_pos,
+    uint64_t batch_slots
+);
+
+// 3. Paged FP16 Lightning Indexer block scorer -> writes block_scores [n_tok, max_blocks] f32.
+int32_t loopy_cuda_q4a_qsa_indexer_score_paged(
+    uint64_t stream,
+    uint64_t q_idx_in,
+    uint64_t indexer_q_norm,
+    uint64_t k_pool_pages,    // [num_pages, 64, idx_head_dim] f16
+    uint64_t page_table,      // [max_slots, max_pages] u32 (0 = contiguous)
+    uint32_t max_pages,
+    uint32_t imm_slot,
+    uint32_t n_tok,
+    uint32_t indexer_n_heads,
+    uint32_t indexer_head_dim,
+    uint32_t kpool,
+    uint32_t n_top_pool,
+    uint32_t rope_dim,
+    float rope_theta,
+    float eps,
+    uint32_t imm_start_pos,
+    uint64_t state,
+    int32_t indirect_pos,
+    uint64_t batch_pos,
+    uint64_t batch_slots,
+    uint32_t max_blocks,
+    uint64_t block_scores
+);
+
+// 3b. Deterministic 8-bit radix top-K block selector (mirrors qwen4_ops.cu, exported standalone).
+int32_t loopy_cuda_q4a_qsa_indexer_select_topk(
+    uint64_t stream,
+    uint64_t block_scores,    // [n_tok, max_blocks] f32
+    uint32_t n_tok,
+    uint32_t kpool,
+    uint32_t n_top_pool,
+    uint32_t max_blocks,
+    uint32_t imm_start_pos,
+    uint64_t state,
+    int32_t indirect_pos,
+    uint64_t batch_pos,
+    uint64_t top_blocks       // [n_tok, n_top_pool] i32
+);
+
+// 4. Paged Quantized GQA-8 Attention (Dense or Sparse, FP16 / FP8_64 / NF4_64, n_tok=1..2048).
+// Uses deterministic Split-K merge when n_splits > 1 (using caller partial_o/partial_ml),
+// or single-launch direct gated output when n_splits == 1. Zero atomics!
+int32_t loopy_cuda_q4a_qsa_attn_gqa8_paged(
+    uint64_t stream,
+    uint64_t q_attn,
+    uint64_t kv_k_data,
+    uint64_t kv_k_scales,
+    uint64_t kv_v_data,
+    uint64_t kv_v_scales,
+    uint32_t kv_fmt,
+    uint64_t page_table,      // [max_slots, max_pages] u32 (0 = contiguous)
+    uint32_t max_pages,
+    uint32_t imm_slot,
+    uint64_t top_blocks,      // [n_tok, n_top_pool] i32 (0 = dense)
+    uint32_t use_sparse,
+    uint32_t n_tok,
+    uint32_t n_heads,
+    uint32_t n_kv,
+    uint32_t head_dim,
+    uint32_t kpool,
+    uint32_t n_top_pool,
+    uint32_t n_splits,
+    float attn_scale,
+    uint32_t imm_start_pos,
+    uint64_t state,
+    int32_t indirect_pos,
+    int32_t tree3_mode,
+    uint64_t batch_pos,
+    uint64_t batch_slots,
+    uint64_t partial_o,       // [n_tok, n_heads, n_splits, head_dim] f32 (used if n_splits > 1)
+    uint64_t partial_ml,      // [n_tok, n_heads, n_splits, 2] f32 (used if n_splits > 1)
+    uint64_t attn_out,
+    uint64_t gate
+);
+
+// 5. BF16-state GDN Recurrence + Fused Gated RMSNorm (FP32 compute, BF16 HBM state: 2x VRAM & BW).
+int32_t loopy_cuda_q4a_gdn_recurrence_bf16_batched(
+    uint64_t stream,
+    uint64_t q,
+    uint64_t k,
+    uint64_t v,
+    uint64_t g,
+    uint64_t beta,
+    uint64_t ssm_state_bf16,  // [max_slots, h_v, 128, 128] bf16
+    uint32_t n_tok,
+    uint32_t h_k,
+    uint32_t h_v,
+    uint64_t batch_slots,
+    uint64_t batch_state_stride,
+    uint64_t out,
+    uint64_t z,
+    uint32_t z_stride,
+    uint32_t z_offset,
+    uint64_t ssm_norm,
+    float eps
+);
+
+int32_t loopy_cuda_q4a_gdn_prefill_bf16(
+    uint64_t stream,
+    uint64_t q,
+    uint64_t k,
+    uint64_t v,
+    uint64_t g,
+    uint64_t beta,
+    uint64_t ssm_state_bf16,  // [h_v, 128, 128] bf16 (single slot)
+    uint32_t n_tok,
+    uint32_t h_k,
+    uint32_t h_v,
+    uint64_t out,
+    uint64_t z,
+    uint32_t z_stride,
+    uint32_t z_offset,
+    uint64_t ssm_norm,
+    float eps
+);
+
+// 6. GPU L2 Multinomial / Greedy / Bitmask / Penalty Sampler over [n_tok, vocab] f32 logits.
+int32_t loopy_cuda_q4a_sample_logits(
+    uint64_t stream,
+    uint64_t logits,          // [n_tok, vocab] f32
+    uint32_t n_tok,
+    uint32_t vocab,
+    uint64_t params,          // [n_tok] Q4aSampleParam (0 = greedy all)
+    uint64_t logit_masks,     // [n_mask_rows, mask_stride] u32 or 0
+    uint32_t mask_stride,
+    uint64_t hist_tokens,     // flat u32 history buffer or 0
+    uint64_t out_tokens       // [n_tok] u32
+);
+
+// 7. GPU L2 Lossless Speculative Rejection Sampling for MTP / DFlash2 at temp > 0.
+// Evaluates target logits [k_draft + 1, vocab] against draft_tokens[0..k_draft-1] and
+// draft_probs[0..k_draft-1] under sampling param `param` + SplitMix uniforms `u_acc`/`u_draw`.
+// Writes `out_accept_flags[0..k_draft-1]` (0/1) and `out_draw_tokens[0..k_draft]` (residual/bonus).
+int32_t loopy_cuda_q4a_spec_verify_sample(
+    uint64_t stream,
+    uint64_t logits,            // [k_draft + 1, vocab] f32
+    uint32_t k_draft,
+    uint32_t vocab,
+    uint64_t draft_tokens,      // [k_draft] u32
+    uint64_t draft_probs,       // [k_draft] f32 (use 1.0f for greedy draft)
+    uint64_t param,             // 1x Q4aSampleParam
+    uint64_t u_acc,             // [k_draft] f32 in [0, 1)
+    uint64_t u_draw,            // [k_draft + 1] f32 in [0, 1)
+    uint64_t logit_masks,       // optional [k_draft + 1, mask_stride] u32 or 0
+    uint32_t mask_stride,
+    uint64_t hist_tokens,
+    uint64_t out_accept_flags,  // [k_draft] u32
+    uint64_t out_draw_tokens    // [k_draft + 1] u32
+);
+
+// 8. Native 0-Decode Decision Engine helpers: Sparse Row Gather + L2 Exact 248K-Vocab Prob Calibration.
+int32_t loopy_cuda_q4a_gather_rows_f32(
+    uint64_t stream,
+    uint64_t src,
+    uint64_t row_indices,     // [n_req] u32
+    uint64_t dst,
+    uint32_t n_req,
+    uint32_t d
+);
+
+int32_t loopy_cuda_q4a_decide_probs(
+    uint64_t stream,
+    uint64_t logits,          // [n_req, vocab] f32
+    uint64_t specs,           // [n_req] Q4aDecideSpec
+    uint64_t out_results,     // [n_req] Q4aDecideResult
+    uint32_t n_req,
+    uint32_t vocab
+);
+
+// 9. Paged QSA KV page copy (CoW split for 16-token sub-page prefix cache).
+int32_t loopy_cuda_q4a_copy_qsa_page(
+    uint64_t stream,
+    uint64_t buf,
+    uint64_t dst_page,
+    uint64_t src_page,
+    uint64_t page_bytes
+);
+
+#ifdef __cplusplus
+}
+#endif

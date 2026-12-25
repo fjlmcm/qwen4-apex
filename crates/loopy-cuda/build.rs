@@ -141,6 +141,7 @@ fn main() {
         "qwen4_ops.cu",
         "qwen4_spec.cu",
         "qwen4_dflash.cu",
+        "qwen4_apex.cu",
         "cuda_api.cu",
         "qwen4_ref_f64.cu",
         "inkling2.cu",

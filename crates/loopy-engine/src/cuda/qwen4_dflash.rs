@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use loopy_core::{SuffixDrafter, SuffixDrafterConfig};
+use loopy_core::{Sampler, SuffixDrafter, SuffixDrafterConfig};
 use loopy_cuda::inkling2_dspark::{
     self as kd, DsBaseArgs, DsGemvArgs, DsMat, DsNormArgs, DsSeg, DsStep, DS_FMT_BF16,
     DS_FMT_NVFP4, DS_FMT_Q8_0, DS_MAX_TOK,
@@ -1414,8 +1414,10 @@ pub fn warmup_qwen4_dflash2(
     Ok(())
 }
 
-/// Runs greedy generation using DFlash2 block drafting + hybrid SuffixDrafter.
-/// Non-greedy sampling or `SpecMode::Off` delegates directly to `engine.generate_with_callback`.
+/// Runs generation using DFlash2 block drafting + hybrid SuffixDrafter.
+/// Supports BOTH greedy (`temp == 0`, bit-exact vs `SpecMode::Off`) AND `temp > 0`
+/// (100% mathematically lossless GPU L2 rejection sampling via `forward_verify_sampled_with_replay`!).
+/// Penalized sampling or `SpecMode::Off | SpecMode::Suffix` delegates directly to `engine.generate_with_callback`.
 pub fn generate_qwen4_dflash2<F>(
     engine: &mut CudaQwen4Engine,
     drafter: &mut CudaQwen4DFlash2Drafter,
@@ -1432,7 +1434,10 @@ where
             "prompt cannot be empty".into(),
         ));
     }
-    if !cfg.sampling.is_greedy() || matches!(cfg.spec_mode, SpecMode::Off | SpecMode::Suffix) {
+    let greedy = cfg.sampling.is_greedy();
+    if (!greedy && cfg.sampling.has_penalties())
+        || matches!(cfg.spec_mode, SpecMode::Off | SpecMode::Suffix)
+    {
         return engine.generate_with_callback(prompt_tokens, cfg, on_tokens);
     }
 
@@ -1450,7 +1455,11 @@ where
     let pf_t0 = Instant::now();
     let pf = engine.prefill_with_dflash_taps(
         prompt_tokens,
-        SamplingMode::Greedy,
+        if greedy {
+            SamplingMode::Greedy
+        } else {
+            SamplingMode::Logits
+        },
         |stream, offset, chunk_len, taps| {
             let lo = offset.max(prompt_win_start);
             let hi = (offset + chunk_len).min(prompt_tokens.len());
@@ -1461,7 +1470,14 @@ where
         },
     )?;
     drafter.set_ctx_len(prompt_tokens.len());
-    let first_tok = pf.next_token_id;
+    let mut sampler = Sampler::new(cfg.sampling);
+    let first_tok = if greedy {
+        pf.next_token_id
+    } else if let Some(ref logits) = pf.logits {
+        sampler.sample_with_history(logits, &[])
+    } else {
+        pf.next_token_id
+    };
     let prefill_ms = pf_t0.elapsed().as_secs_f64() * 1000.0;
     let prefill_tok_s = if prefill_ms > 0.0 {
         prompt_tokens.len() as f64 / (prefill_ms / 1000.0)
@@ -1546,8 +1562,11 @@ where
         let remaining = cfg.max_tokens - generated.len();
         if remaining == 1 {
             drafter.wait_async_taps(engine.dflash_stream())?;
-            let out = engine.forward_window(&[cur_tok], SamplingMode::Greedy)?;
-            let next_tok = out.token_ids[0];
+            let next_tok = if greedy {
+                engine.forward_window(&[cur_tok], SamplingMode::Greedy)?.token_ids[0]
+            } else {
+                engine.forward_token_sampled(cur_tok, &cfg.sampling, &mut sampler, None, &[])?
+            };
             run_stats.plain_steps += 1;
             if let Some(reason) = is_stop(next_tok) {
                 stop_reason = reason;
@@ -1591,14 +1610,29 @@ where
         drafter.wait_async_taps(engine.dflash_stream())?;
         let verify_start = engine.seq_len();
         let tv = Instant::now();
-        let out = engine.forward_verify_with_replay(&window, SamplingMode::Greedy)?;
+        let (accepted, bonus_tok) = if greedy || draft.is_empty() {
+            if !greedy && draft.is_empty() {
+                let tok =
+                    engine.forward_token_sampled(cur_tok, &cfg.sampling, &mut sampler, None, &[])?;
+                (0usize, tok)
+            } else {
+                let out = engine.forward_verify_with_replay(&window, SamplingMode::Greedy)?;
+                let mut acc = 0usize;
+                while acc < draft.len() && draft[acc] == out.token_ids[acc] {
+                    acc += 1;
+                }
+                (acc, out.token_ids[acc])
+            }
+        } else {
+            let (acc, tok, _gpu_ms) = engine.forward_verify_sampled_with_replay(
+                &window,
+                &cfg.sampling,
+                &mut sampler,
+                None,
+            )?;
+            (acc, tok)
+        };
         run_stats.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
-
-        let mut accepted = 0usize;
-        while accepted < draft.len() && draft[accepted] == out.token_ids[accepted] {
-            accepted += 1;
-        }
-        let bonus_tok = out.token_ids[accepted];
 
         if draft.is_empty() {
             run_stats.plain_steps += 1;

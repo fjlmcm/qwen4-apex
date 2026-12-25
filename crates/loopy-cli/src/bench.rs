@@ -1166,7 +1166,17 @@ fn execute_qwen4_bench(
             resolved_draft_len = dl;
         }
 
-        let max_batch_req = args.batch.iter().copied().max().unwrap_or(1).clamp(1, MAX_BATCH_SEQS);
+        let max_qwen4_batch = {
+            #[cfg(not(target_os = "macos"))]
+            {
+                loopy_engine::QWEN4_MAX_BATCH_SEQS
+            }
+            #[cfg(target_os = "macos")]
+            {
+                MAX_BATCH_SEQS
+            }
+        };
+        let max_batch_req = args.batch.iter().copied().max().unwrap_or(1).clamp(1, max_qwen4_batch);
         let max_ctx_needed = if let Some(entries) = prompt_entries {
             let max_p = entries
                 .iter()
@@ -1182,16 +1192,42 @@ fn execute_qwen4_bench(
         let vocab = weights.config().vocab_size.max(1);
         let seed_tok = 10u32.min((vocab - 1) as u32);
 
-        let mut batch_engine = BatchQwen4Engine::from_weights(
-            weights,
-            BatchEngineConfig {
-                max_batch: max_batch_req,
-                fp16_acc: args.fp16_acc,
-                initial_full_kv_capacity: max_ctx_needed,
-                profile: args.profile,
-                ..BatchEngineConfig::default()
-            },
-        )?;
+        let mut batch_engine = {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let b_ctx = args.ctx_size.unwrap_or(max_ctx_needed).max(max_ctx_needed);
+                let b_opts = loopy_engine::Qwen4BatchOptions::resolve(
+                    weights.device(),
+                    b_ctx,
+                    args.runtime_opts.kv_bits,
+                    args.runtime_opts.mega_pool,
+                )?;
+                BatchQwen4Engine::from_weights_with_options(
+                    weights,
+                    BatchEngineConfig {
+                        max_batch: max_batch_req,
+                        fp16_acc: args.fp16_acc,
+                        initial_full_kv_capacity: max_ctx_needed,
+                        profile: args.profile,
+                        ..BatchEngineConfig::default()
+                    },
+                    b_opts,
+                )?
+            }
+            #[cfg(target_os = "macos")]
+            {
+                BatchQwen4Engine::from_weights(
+                    weights,
+                    BatchEngineConfig {
+                        max_batch: max_batch_req,
+                        fp16_acc: args.fp16_acc,
+                        initial_full_kv_capacity: max_ctx_needed,
+                        profile: args.profile,
+                        ..BatchEngineConfig::default()
+                    },
+                )?
+            }
+        };
         let prefill_chunk = EngineConfig::default().default_chunk_size;
         batch_engine.warmup()?;
         let warm_toks = synthetic_tokens(32, vocab, seed_tok);
@@ -1223,7 +1259,7 @@ fn execute_qwen4_bench(
         let max_tokens = args.max_tokens.unwrap_or(128);
 
         for &req_b in &args.batch {
-            let b = req_b.clamp(1, MAX_BATCH_SEQS);
+            let b = req_b.clamp(1, max_qwen4_batch);
             let mut slot_prompts: Vec<&[u32]> = Vec::with_capacity(b);
             let mut slot_ids: Vec<String> = Vec::with_capacity(b);
             for slot in 0..b {

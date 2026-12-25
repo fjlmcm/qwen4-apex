@@ -21,13 +21,14 @@ use clap::Args;
 use loopy_core::ModelArch;
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
-    warmup_dspark, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaGlimmerEngine,
-    CudaInkling2Engine, CudaQwen4Engine, DSparkCudaOptions, Device, EngineConfig,
-    GlimmerCudaOptions, Inkling2Weights, Qwen4Weights, INKLING2_MAX_BATCH_SEQS,
+    warmup_dspark, warmup_qwen4_dflash2, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter,
+    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4DFlash2Drafter, CudaQwen4Engine,
+    DSparkCudaOptions, Device, EngineConfig, GlimmerCudaOptions, Inkling2Weights, Q4DFlashOptions,
+    Qwen4BatchOptions, Qwen4KvBits, Qwen4Weights, INKLING2_MAX_BATCH_SEQS, QWEN4_MAX_BATCH_SEQS,
 };
 use loopy_engine::{BatchEngineConfig, BatchGemma4Engine, MAX_BATCH_SEQS};
 #[cfg(not(target_os = "macos"))]
-use loopy_gguf::GgufFile;
+use loopy_gguf::{DFlash2Config, GgufFile};
 use loopy_gguf::{ReasoningEffort, Tokenizer};
 use tokio::sync::Mutex;
 
@@ -545,31 +546,59 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
             ModelArch::Qwen4 => {
                 #[cfg(not(target_os = "macos"))]
                 {
-                    if args.assistant.is_some() {
-                        anyhow::bail!(
-                            "Qwen4 uses its built-in MTP head automatically; omit --assistant."
-                        );
-                    }
-                    let req_parallel = args.parallel.unwrap_or(8).clamp(1, MAX_BATCH_SEQS);
+                    let req_parallel = args.parallel.unwrap_or(16).clamp(1, QWEN4_MAX_BATCH_SEQS);
                     let device = Device::system_default()?;
+                    let total_vram = device.info().total_global_mem_bytes;
                     let weights = Arc::new(Qwen4Weights::load_from_gguf(device, &model_path)?);
                     let tokenizer = Arc::new(Tokenizer::from_gguf(weights.gguf())?);
-                    let single_engine = CudaQwen4Engine::new(
+                    let q_kv_bits = Qwen4KvBits::resolve(
+                        args.runtime_opts.kv_bits,
+                        total_vram,
+                        args.ctx_size,
+                    )?;
+                    let mut single_engine = CudaQwen4Engine::new_with_kv_bits(
                         Arc::clone(&weights),
                         EngineConfig {
                             fp16_acc: args.fp16_acc,
                             profile: false,
+                            initial_full_kv_capacity: 2048.min(args.ctx_size),
                             ..EngineConfig::default()
                         },
+                        q_kv_bits,
                     )?;
+                    let dflash = match args.assistant.as_deref() {
+                        Some(ap) if DFlash2Config::is_dflash2_path(ap) => {
+                            let mut dopts = Q4DFlashOptions::from_env();
+                            if let Some(sl) = args.runtime_opts.draft_shortlist {
+                                dopts.shortlist = sl;
+                            }
+                            let mut drafter =
+                                CudaQwen4DFlash2Drafter::load(&mut single_engine, ap, &dopts)?;
+                            warmup_qwen4_dflash2(&mut single_engine, &mut drafter)?;
+                            Some(drafter)
+                        }
+                        Some(ap) => {
+                            anyhow::bail!(
+                                "Unsupported Qwen4 assistant path {} (expected a DFlash2 model directory or .safetensors checkpoint)",
+                                ap.display()
+                            );
+                        }
+                        None => None,
+                    };
                     let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
                         ModelArch::Qwen4,
                         args.spec,
                         args.draft_len,
-                        single_engine.has_mtp(),
+                        dflash.is_some() || single_engine.has_mtp(),
                     )?;
                     let batch_engine = if req_parallel > 1 {
-                        Some(BatchQwen4Engine::from_weights(
+                        let b_opts = Qwen4BatchOptions::resolve(
+                            weights.device(),
+                            args.ctx_size,
+                            args.runtime_opts.kv_bits,
+                            args.runtime_opts.mega_pool,
+                        )?;
+                        let mut be = BatchQwen4Engine::from_weights_with_options(
                             Arc::clone(&weights),
                             BatchEngineConfig {
                                 max_batch: req_parallel,
@@ -577,21 +606,54 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                                 fp16_acc: args.fp16_acc,
                                 ..BatchEngineConfig::default()
                             },
-                        )?)
+                            b_opts,
+                        )?;
+                        be.warmup()?;
+                        Some(be)
                     } else {
                         None
                     };
-                    let eff_batch = batch_engine
-                        .as_ref()
-                        .map(|b| b.max_batch())
-                        .unwrap_or(1);
-                    let spec_label = if eff_batch > 1 {
-                        format!("{}+batch", spec_mode.name())
+                    let eff_batch = batch_engine.as_ref().map(|b| b.max_batch()).unwrap_or(1);
+                    args.max_queue = args.max_queue.max(eff_batch * 4);
+                    vocab_trie = Some(Arc::new(json_grammar::VocabByteTrie::build(
+                        &tokenizer,
+                        weights.config().vocab_size,
+                        tokenizer.eog_token_ids(),
+                    )));
+                    if let Some(ref be) = batch_engine {
+                        eprintln!(
+                            "[qwen4-apex] hybrid runtime ready: kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}",
+                            be.kv_bits().label(),
+                            be.gdn_bf16(),
+                            be.physical_kv_tokens(),
+                            be.total_pages(),
+                            eff_batch,
+                            args.ctx_size,
+                            dflash.is_some()
+                        );
+                    } else {
+                        eprintln!(
+                            "[qwen4-apex] single-stream runtime ready: kv_bits={}, ctx_size={}, dflash2={}",
+                            single_engine.kv_bits().label(),
+                            args.ctx_size,
+                            dflash.is_some()
+                        );
+                    }
+                    let base_spec = if dflash.is_some()
+                        && matches!(spec_mode, SpecMode::Auto | SpecMode::Mtp { .. })
+                    {
+                        format!("dflash2({})", spec_mode.name())
                     } else {
                         spec_mode.name().to_string()
                     };
+                    let spec_label = if eff_batch > 1 {
+                        format!("{base_spec}+paged_batch({eff_batch})")
+                    } else {
+                        base_spec
+                    };
                     let tx = spawn_qwen4_hybrid_worker(
                         single_engine,
+                        dflash,
                         batch_engine,
                         Arc::clone(&tokenizer),
                         spec_mode,

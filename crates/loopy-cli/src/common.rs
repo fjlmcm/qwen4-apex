@@ -366,7 +366,24 @@ impl LoadedQwen4Runtime {
             ..EngineConfig::default()
         };
         #[allow(unused_mut)]
-        let mut engine = Qwen4EngineImpl::new(weights, engine_cfg)?;
+        let mut engine = {
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(bits) = opts.kv_bits {
+                    Qwen4EngineImpl::new_with_kv_bits(
+                        weights,
+                        engine_cfg,
+                        loopy_engine::Qwen4KvBits::from_u8(bits)?,
+                    )?
+                } else {
+                    Qwen4EngineImpl::new(weights, engine_cfg)?
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Qwen4EngineImpl::new(weights, engine_cfg)?
+            }
+        };
         #[cfg(not(target_os = "macos"))]
         let dflash = match assistant_path {
             Some(ap) if DFlash2Config::is_dflash2_path(ap) => {

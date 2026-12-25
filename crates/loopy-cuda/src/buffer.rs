@@ -253,25 +253,64 @@ impl CudaBuffer {
     }
 
     pub fn download_sync(&self, stream: &CudaStream, dst: &mut [u8]) -> Result<()> {
+        self.download_range_sync(stream, 0, dst)
+    }
+
+    pub fn download_range_sync(
+        &self,
+        stream: &CudaStream,
+        src_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
         if dst.is_empty() {
             return Ok(());
         }
-        if dst.len() > self.alloc_bytes {
+        let end = src_offset.checked_add(dst.len()).ok_or_else(|| {
+            CudaError::OutOfBounds(format!("download overflow {src_offset} + {}", dst.len()))
+        })?;
+        if end > self.alloc_bytes {
             return Err(CudaError::OutOfBounds(format!(
-                "download {} bytes exceeds buffer {}",
-                dst.len(),
+                "download {src_offset}..{end} exceeds buffer {}",
                 self.alloc_bytes
             )));
         }
         ffi::check_cuda(unsafe {
             ffi::loopy_cuda_memcpy_d2h(
                 dst.as_mut_ptr() as *mut libc::c_void,
-                self.dev_ptr,
+                self.dev_ptr + src_offset as u64,
                 dst.len() as u64,
                 stream.raw(),
             )
         })?;
         stream.synchronize()
+    }
+
+    pub fn upload_range_async(
+        &self,
+        stream: &CudaStream,
+        dst_offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = dst_offset.checked_add(data.len()).ok_or_else(|| {
+            CudaError::OutOfBounds(format!("upload overflow {dst_offset} + {}", data.len()))
+        })?;
+        if end > self.alloc_bytes {
+            return Err(CudaError::OutOfBounds(format!(
+                "upload {dst_offset}..{end} exceeds buffer {}",
+                self.alloc_bytes
+            )));
+        }
+        ffi::check_cuda(unsafe {
+            ffi::loopy_cuda_memcpy_h2d(
+                self.dev_ptr + dst_offset as u64,
+                data.as_ptr() as *const libc::c_void,
+                data.len() as u64,
+                stream.raw(),
+            )
+        })
     }
 
     pub fn upload_pod_async<T: Copy>(&self, stream: &CudaStream, slice: &[T]) -> Result<()> {

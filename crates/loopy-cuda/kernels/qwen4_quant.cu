@@ -17906,6 +17906,115 @@ bool qwen4_try_moe_mmq_prefill(
     return true;
 }
 
+// Graph-capture-safe grouped-MoE MMQ (zero cudaMalloc, zero cuBLAS, zero host sync!).
+bool qwen4_try_moe_mmq_graph_safe(
+    cudaStream_t stream,
+    const int32_t* topk_experts,
+    const float* topk_weights,
+    uint32_t n_tok,
+    uint32_t top_k,
+    uint32_t n_experts,
+    uint32_t d,
+    uint32_t moe_ff,
+    const float* x,
+    int gate_qtype, const void* gate_p0, const void* gate_p1, const void* gate_p2, const void* gate_p3,
+    int up_qtype,   const void* up_p0,   const void* up_p1,   const void* up_p2,   const void* up_p3,
+    int down_qtype, const void* down_p0, const void* down_p1, const void* down_p2, const void* down_p3,
+    Qwen4MoePlan* plan,
+    float* slot_out,
+    float* moe_out
+) {
+    if (!qwen4_mmq::enabled(2)) return false;
+    if ((d & 3u) != 0u || n_tok * top_k > QWEN4_MOE_MAX_PAIRS) return false;
+    const qwen4_mmq::WDesc wg{gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3};
+    const qwen4_mmq::WDesc wu{up_qtype, up_p0, up_p1, up_p2, up_p3};
+    const qwen4_mmq::WDesc wd{down_qtype, down_p0, down_p1, down_p2, down_p3};
+    if (!qwen4_mmq::host_qtype_supported(wg.qtype) || !qwen4_mmq::host_qtype_supported(wu.qtype)
+        || !qwen4_mmq::host_qtype_supported(wd.qtype)) {
+        return false;
+    }
+    const uint32_t n_pairs = n_tok * top_k;
+    const size_t x_f16_bytes = qwen4_align256(static_cast<size_t>(n_tok) * d * sizeof(__half));
+    const size_t inter_bytes = qwen4_align256(static_cast<size_t>(n_pairs) * moe_ff * sizeof(__half));
+    const size_t tiles_bytes = qwen4_mmq::moe_tiles_bytes(n_pairs, n_experts);
+    void* sc = qwen4_get_graph_scratch(stream, x_f16_bytes + inter_bytes + tiles_bytes);
+    if (sc == nullptr) return false;
+
+    uint8_t* base = reinterpret_cast<uint8_t*>(sc);
+    __half* x_f16 = reinterpret_cast<__half*>(base);
+    __half* inter_f16 = reinterpret_cast<__half*>(base + x_f16_bytes);
+    uint2* moe_tiles = reinterpret_cast<uint2*>(base + x_f16_bytes + inter_bytes);
+
+    qwen4_moe_build_plan_kernel<<<1, 256, 0, stream>>>(
+        topk_experts, topk_weights, n_tok, top_k, n_experts, plan
+    );
+    const size_t x_elems = static_cast<size_t>(n_tok) * d;
+    const size_t x_vec4 = (x_elems + 3u) / 4u;
+    qwen4_cast_f32_to_f16_kernel<<<static_cast<uint32_t>((x_vec4 + 255u) / 256u), 256, 0, stream>>>(
+        x, x_f16, x_elems
+    );
+    if (!qwen4_mmq::moe(stream, plan, n_pairs, n_experts, d, moe_ff, x_f16, wg, wu, wd, inter_f16, slot_out, moe_tiles)) {
+        return false;
+    }
+    const uint32_t gx = (d / 4u + 255u) / 256u;
+    qwen4_moe_scatter_reduce_kernel<<<dim3(gx, n_tok), 256, 0, stream>>>(
+        topk_experts, topk_weights, slot_out, n_tok, top_k, n_experts, d, moe_out
+    );
+    return true;
+}
+
+bool qwen4_try_shexp_mmq_x16_graph_safe(
+    cudaStream_t stream,
+    const float* x,
+    const float* gate_inp_shexp,
+    int qtype,
+    const void* g_p0, const void* g_p1,
+    const void* u_p0, const void* u_p1,
+    const void* d_p0, const void* d_p1,
+    uint32_t d,
+    uint32_t shexp_ff,
+    uint32_t n_tok,
+    float* shexp_inter,
+    float* out_accum
+) {
+    if (!qwen4_mmq::enabled(4) || !qwen4_mmq_x16::enabled()
+        || !qwen4_mmq_x16::supported(qtype, d) || !qwen4_mmq_x16::supported(qtype, shexp_ff)
+        || (reinterpret_cast<uintptr_t>(x) & 15u) != 0u
+        || (reinterpret_cast<uintptr_t>(shexp_inter) & 15u) != 0u) {
+        return false;
+    }
+    const size_t M = n_tok;
+    const size_t gu_bytes = qwen4_align256(M * 2u * shexp_ff * sizeof(float));
+    const size_t o_bytes = qwen4_align256(M * d * sizeof(float));
+    const size_t tmp_b = qwen4_max_sz(gu_bytes, o_bytes);
+    const size_t inter_b = qwen4_align256(M * shexp_ff * sizeof(__half));
+    const size_t act_b = qwen4_max_sz(qwen4_mmq_x16::act_bytes(n_tok, d), qwen4_mmq_x16::act_bytes(n_tok, shexp_ff));
+    const size_t part_b = qwen4_max_sz(qwen4_mmq_x16::partial_bytes(shexp_ff, d, n_tok),
+                                       qwen4_mmq_x16::partial_bytes(d, shexp_ff, n_tok));
+    void* sc = qwen4_get_graph_scratch(stream, tmp_b + inter_b + act_b + part_b);
+    if (sc == nullptr) return false;
+    uint8_t* base = reinterpret_cast<uint8_t*>(sc);
+    float* tmp = reinterpret_cast<float*>(base);
+    __half* inter_h = reinterpret_cast<__half*>(base + tmp_b);
+    void* act_s = base + tmp_b + inter_b;
+    float* part = (part_b > 0u) ? reinterpret_cast<float*>(base + tmp_b + inter_b + act_b) : nullptr;
+    const qwen4_mmq_x16::Act a = qwen4_mmq_x16::quantize(stream, x, n_tok, d, act_s);
+    if (!qwen4_mmq_x16::gemm(stream, g_p0, g_p1, shexp_ff, d, a, n_tok, tmp, 2u * shexp_ff, part)
+        || !qwen4_mmq_x16::gemm(stream, u_p0, u_p1, shexp_ff, d, a, n_tok, tmp + shexp_ff, 2u * shexp_ff, part)) {
+        return false;
+    }
+    const size_t n_inter = M * shexp_ff;
+    qwen4_shexp_prefill_fused_swiglu_kernel<<<static_cast<uint32_t>((n_inter + 255u) / 256u), 256, 0, stream>>>(
+        tmp, n_tok, shexp_ff, shexp_inter, inter_h
+    );
+    const qwen4_mmq_x16::Act a2 = qwen4_mmq_x16::quantize(stream, shexp_inter, n_tok, shexp_ff, act_s);
+    if (!qwen4_mmq_x16::gemm(stream, d_p0, d_p1, d, shexp_ff, a2, n_tok, tmp, d, part)) return false;
+    qwen4_shexp_prefill_sigmoid_add_kernel<<<n_tok, 256, 0, stream>>>(
+        x, gate_inp_shexp, tmp, d, n_tok, out_accum
+    );
+    return true;
+}
+
 bool qwen4_dequant_shexp_mat_to_f16(
     cudaStream_t stream,
     int qtype,
@@ -18176,7 +18285,7 @@ void launch_qwen4_quant_warmup(cudaStream_t stream) {
     if (qwen4_is_stream_capturing(stream)) return;
     qwen4_batch_smem_init_attrs();
     std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-    constexpr size_t kPreallocBytes = 64u * 1024u * 1024u;
+    constexpr size_t kPreallocBytes = 96u * 1024u * 1024u;
     Qwen4CublasState* st = qwen4_acquire_cublas_locked(kPreallocBytes, true);
     if (st == nullptr || st->handle == nullptr || st->scratch == nullptr) return;
     cublasSetStream(st->handle, stream);
@@ -18585,10 +18694,14 @@ void launch_lm_head_q8_0_logits(
     float* logits
 ) {
     if (n_tok == 0u || n_rows == 0u) return;
-    if (n_tok > 16u && !qwen4_is_stream_capturing(stream)) {
-        if (qwen4_try_dense_cublas_prefill(
-                stream, LOOPY_QTYPE_Q8_0, w_qs, w_scales, nullptr, nullptr,
-                n_rows, n_cols, x, n_tok, logits)) {
+    if (n_tok > 16u) {
+        if (!qwen4_is_stream_capturing(stream)) {
+            if (qwen4_try_dense_cublas_prefill(
+                    stream, LOOPY_QTYPE_Q8_0, w_qs, w_scales, nullptr, nullptr,
+                    n_rows, n_cols, x, n_tok, logits)) {
+                return;
+            }
+        } else if (qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, logits)) {
             return;
         }
     }
@@ -18613,10 +18726,14 @@ void launch_q8_0_gemm_packed(
     float* out
 ) {
     if (n_tok == 0u || n_rows == 0u || n_cols == 0u) return;
-    if (n_tok > 16u && !qwen4_is_stream_capturing(stream)) {
-        if (qwen4_try_dense_cublas_prefill(
-                stream, LOOPY_QTYPE_Q8_0, w_qs, w_scales, nullptr, nullptr,
-                n_rows, n_cols, x, n_tok, out)) {
+    if (n_tok > 16u) {
+        if (!qwen4_is_stream_capturing(stream)) {
+            if (qwen4_try_dense_cublas_prefill(
+                    stream, LOOPY_QTYPE_Q8_0, w_qs, w_scales, nullptr, nullptr,
+                    n_rows, n_cols, x, n_tok, out)) {
+                return;
+            }
+        } else if (qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, out)) {
             return;
         }
     }
@@ -18987,22 +19104,33 @@ void launch_qwen4_moe_routed_forward(
         const float* t_x = x + static_cast<size_t>(t_off) * d;
         float* t_out = moe_out + static_cast<size_t>(t_off) * d;
 
-        if (tc_tok > 16u && !capturing) {
-            if (qwen4_try_moe_mmq_prefill(
-                    stream, t_exp, t_w, tc_tok, top_k, n_experts, d, moe_ff, t_x,
-                    gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3,
-                    up_qtype, up_p0, up_p1, up_p2, up_p3,
-                    down_qtype, down_p0, down_p1, down_p2, down_p3,
-                    plan, slot_out, t_out)) {
-                continue;
-            }
-            if (qwen4_try_moe_cublas_prefill(
-                    stream, t_exp, t_w, tc_tok, top_k, n_experts, d, moe_ff, t_x,
-                    gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3,
-                    up_qtype, up_p0, up_p1, up_p2, up_p3,
-                    down_qtype, down_p0, down_p1, down_p2, down_p3,
-                    plan, slot_out, t_out)) {
-                continue;
+        if (tc_tok > 16u) {
+            if (capturing) {
+                if (qwen4_try_moe_mmq_graph_safe(
+                        stream, t_exp, t_w, tc_tok, top_k, n_experts, d, moe_ff, t_x,
+                        gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3,
+                        up_qtype, up_p0, up_p1, up_p2, up_p3,
+                        down_qtype, down_p0, down_p1, down_p2, down_p3,
+                        plan, slot_out, t_out)) {
+                    continue;
+                }
+            } else {
+                if (qwen4_try_moe_mmq_prefill(
+                        stream, t_exp, t_w, tc_tok, top_k, n_experts, d, moe_ff, t_x,
+                        gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3,
+                        up_qtype, up_p0, up_p1, up_p2, up_p3,
+                        down_qtype, down_p0, down_p1, down_p2, down_p3,
+                        plan, slot_out, t_out)) {
+                    continue;
+                }
+                if (qwen4_try_moe_cublas_prefill(
+                        stream, t_exp, t_w, tc_tok, top_k, n_experts, d, moe_ff, t_x,
+                        gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3,
+                        up_qtype, up_p0, up_p1, up_p2, up_p3,
+                        down_qtype, down_p0, down_p1, down_p2, down_p3,
+                        plan, slot_out, t_out)) {
+                    continue;
+                }
             }
         }
 
@@ -20947,8 +21075,15 @@ void launch_qwen4_shexp_swiglu_add(
 ) {
     if (n_tok == 0u || d == 0u || shexp_ff == 0u) return;
 
-    if (n_tok > 16u && !qwen4_is_stream_capturing(stream)) {
-        if (qwen4_try_shexp_cublas_prefill(
+    if (n_tok > 16u) {
+        if (!qwen4_is_stream_capturing(stream)) {
+            if (qwen4_try_shexp_cublas_prefill(
+                    stream, x, gate_inp_shexp, qtype,
+                    g_p0, g_p1, u_p0, u_p1, d_p0, d_p1,
+                    d, shexp_ff, n_tok, shexp_inter, out_accum)) {
+                return;
+            }
+        } else if (qwen4_try_shexp_mmq_x16_graph_safe(
                 stream, x, gate_inp_shexp, qtype,
                 g_p0, g_p1, u_p0, u_p1, d_p0, d_p1,
                 d, shexp_ff, n_tok, shexp_inter, out_accum)) {

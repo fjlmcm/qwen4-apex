@@ -117,6 +117,37 @@ pub struct Q4DfSelectArgs {
     pub pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Q4DfSampleInput {
+    pub temp: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: u32,
+    pub u_draft: [f32; 16],
+}
+
+impl Default for Q4DfSampleInput {
+    fn default() -> Self {
+        Self {
+            temp: 1.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            u_draft: [0.5; 16],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4DfSelectSampledArgs {
+    pub base: Q4DfSelectArgs,
+    pub sample_in: u64,
+    pub out_cand_ids: u64,
+    pub out_cand_probs: u64,
+}
+
 extern "C" {
     fn loopy_cuda_q4df_embed(stream: u64, args: *const Q4DfEmbedArgs) -> i32;
     fn loopy_cuda_q4df_tap_concat(stream: u64, args: *const Q4DfTapConcatArgs) -> i32;
@@ -124,6 +155,7 @@ extern "C" {
     fn loopy_cuda_q4df_grouped_conv(stream: u64, args: *const Q4DfConvArgs) -> i32;
     fn loopy_cuda_q4df_attn(stream: u64, args: *const Q4DfAttnArgs) -> i32;
     fn loopy_cuda_q4df_select(stream: u64, args: *const Q4DfSelectArgs) -> i32;
+    fn loopy_cuda_q4df_select_sampled(stream: u64, args: *const Q4DfSelectSampledArgs) -> i32;
 }
 
 pub fn embed(stream: &CudaStream, args: &Q4DfEmbedArgs) -> Result<()> {
@@ -148,4 +180,8 @@ pub fn attn(stream: &CudaStream, args: &Q4DfAttnArgs) -> Result<()> {
 
 pub fn select(stream: &CudaStream, args: &Q4DfSelectArgs) -> Result<()> {
     check_cuda(unsafe { loopy_cuda_q4df_select(stream.raw(), args) })
+}
+
+pub fn select_sampled(stream: &CudaStream, args: &Q4DfSelectSampledArgs) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_q4df_select_sampled(stream.raw(), args) })
 }

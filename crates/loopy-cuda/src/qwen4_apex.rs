@@ -325,6 +325,113 @@ extern "C" {
         src_page: u64,
         page_bytes: u64,
     ) -> i32;
+
+    fn loopy_cuda_q4a_spec_verify_sample_pq(
+        stream: u64,
+        target_logits: u64,
+        k_draft: u32,
+        vocab: u32,
+        draft_tokens: u64,
+        q_cand_ids: u64,
+        q_cand_probs: u64,
+        q_cand_k: u32,
+        draft_logits: u64,
+        param: u64,
+        u_acc: u64,
+        u_draw: u64,
+        logit_masks: u64,
+        mask_stride: u32,
+        hist_tokens: u64,
+        out_accept_flags: u64,
+        out_draw_tokens: u64,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_mtp_advance_state(
+        stream: u64,
+        state: u64,
+        sampled_tok_ptr: u64,
+        step_idx: u32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_ple_dilated_conv1d_add_ragged(
+        stream: u64,
+        normed: u64,
+        gated: u64,
+        conv_w_f16: u64,
+        ple_conv_state: u64,
+        seg_slots: u64,
+        seg_offsets: u64,
+        n_segs: u32,
+        channels: u32,
+        conv_kernel: u32,
+        dilation: u32,
+        batch_state_stride: u64,
+        res_hc: u64,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
+        stream: u64,
+        qkv_in: u64,
+        qkv_stride: u32,
+        conv_w: u64,
+        conv_state: u64,
+        seg_slots: u64,
+        seg_offsets: u64,
+        n_segs: u32,
+        h_k: u32,
+        h_v: u32,
+        head_k_dim: u32,
+        head_v_dim: u32,
+        conv_kernel: u32,
+        eps: f32,
+        batch_state_stride: u64,
+        q_out: u64,
+        k_out: u64,
+        v_out: u64,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_gdn_prefill_ragged(
+        stream: u64,
+        q: u64,
+        k: u64,
+        v: u64,
+        g: u64,
+        beta: u64,
+        ssm_state: u64,
+        gdn_bf16: u32,
+        seg_slots: u64,
+        seg_offsets: u64,
+        n_segs: u32,
+        n_tok: u32,
+        h_k: u32,
+        h_v: u32,
+        batch_state_stride: u64,
+        out: u64,
+        z: u64,
+        z_stride: u32,
+        z_offset: u32,
+        ssm_norm: u64,
+        eps: f32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_qsa_indexer_update_ragged(
+        stream: u64,
+        k_raw_in: u64,
+        indexer_k_norm: u64,
+        k_raw_ring: u64,
+        k_pool_pages: u64,
+        page_table: u64,
+        max_pages: u32,
+        seg_slots: u64,
+        seg_offsets: u64,
+        seg_start_pos: u64,
+        n_segs: u32,
+        indexer_head_dim: u32,
+        kpool: u32,
+        rope_dim: u32,
+        rope_theta: f32,
+        eps: f32,
+    ) -> i32;
 }
 
 #[inline]
@@ -802,4 +909,236 @@ pub fn copy_qsa_page(
         loopy_cuda_q4a_copy_qsa_page(stream.raw(), buf, dst_page, src_page, page_bytes)
     };
     chk(rc, "loopy_cuda_q4a_copy_qsa_page")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spec_verify_sample_pq(
+    stream: &CudaStream,
+    target_logits: u64,
+    k_draft: u32,
+    vocab: u32,
+    draft_tokens: u64,
+    q_cand_ids: u64,
+    q_cand_probs: u64,
+    q_cand_k: u32,
+    draft_logits: u64,
+    param: u64,
+    u_acc: u64,
+    u_draw: u64,
+    logit_masks: u64,
+    mask_stride: u32,
+    hist_tokens: u64,
+    out_accept_flags: u64,
+    out_draw_tokens: u64,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_spec_verify_sample_pq(
+            stream.raw(),
+            target_logits,
+            k_draft,
+            vocab,
+            draft_tokens,
+            q_cand_ids,
+            q_cand_probs,
+            q_cand_k,
+            draft_logits,
+            param,
+            u_acc,
+            u_draw,
+            logit_masks,
+            mask_stride,
+            hist_tokens,
+            out_accept_flags,
+            out_draw_tokens,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_spec_verify_sample_pq")
+}
+
+pub fn mtp_advance_state(
+    stream: &CudaStream,
+    state: u64,
+    sampled_tok_ptr: u64,
+    step_idx: u32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_mtp_advance_state(stream.raw(), state, sampled_tok_ptr, step_idx)
+    };
+    chk(rc, "loopy_cuda_q4a_mtp_advance_state")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ple_dilated_conv1d_add_ragged(
+    stream: &CudaStream,
+    normed: u64,
+    gated: u64,
+    conv_w_f16: u64,
+    ple_conv_state: u64,
+    seg_slots: u64,
+    seg_offsets: u64,
+    n_segs: u32,
+    channels: u32,
+    conv_kernel: u32,
+    dilation: u32,
+    batch_state_stride: u64,
+    res_hc: u64,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_ple_dilated_conv1d_add_ragged(
+            stream.raw(),
+            normed,
+            gated,
+            conv_w_f16,
+            ple_conv_state,
+            seg_slots,
+            seg_offsets,
+            n_segs,
+            channels,
+            conv_kernel,
+            dilation,
+            batch_state_stride,
+            res_hc,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_ple_dilated_conv1d_add_ragged")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv1d_silu_l2norm_ragged(
+    stream: &CudaStream,
+    qkv_in: u64,
+    qkv_stride: u32,
+    conv_w: u64,
+    conv_state: u64,
+    seg_slots: u64,
+    seg_offsets: u64,
+    n_segs: u32,
+    h_k: u32,
+    h_v: u32,
+    head_k_dim: u32,
+    head_v_dim: u32,
+    conv_kernel: u32,
+    eps: f32,
+    batch_state_stride: u64,
+    q_out: u64,
+    k_out: u64,
+    v_out: u64,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
+            stream.raw(),
+            qkv_in,
+            qkv_stride,
+            conv_w,
+            conv_state,
+            seg_slots,
+            seg_offsets,
+            n_segs,
+            h_k,
+            h_v,
+            head_k_dim,
+            head_v_dim,
+            conv_kernel,
+            eps,
+            batch_state_stride,
+            q_out,
+            k_out,
+            v_out,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prefill_ragged(
+    stream: &CudaStream,
+    q: u64,
+    k: u64,
+    v: u64,
+    g: u64,
+    beta: u64,
+    ssm_state: u64,
+    gdn_bf16: bool,
+    seg_slots: u64,
+    seg_offsets: u64,
+    n_segs: u32,
+    n_tok: u32,
+    h_k: u32,
+    h_v: u32,
+    batch_state_stride: u64,
+    out: u64,
+    z: u64,
+    z_stride: u32,
+    z_offset: u32,
+    ssm_norm: u64,
+    eps: f32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_gdn_prefill_ragged(
+            stream.raw(),
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_state,
+            u32::from(gdn_bf16),
+            seg_slots,
+            seg_offsets,
+            n_segs,
+            n_tok,
+            h_k,
+            h_v,
+            batch_state_stride,
+            out,
+            z,
+            z_stride,
+            z_offset,
+            ssm_norm,
+            eps,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_gdn_prefill_ragged")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer_update_ragged(
+    stream: &CudaStream,
+    k_raw_in: u64,
+    indexer_k_norm: u64,
+    k_raw_ring: u64,
+    k_pool_pages: u64,
+    page_table: u64,
+    max_pages: u32,
+    seg_slots: u64,
+    seg_offsets: u64,
+    seg_start_pos: u64,
+    n_segs: u32,
+    indexer_head_dim: u32,
+    kpool: u32,
+    rope_dim: u32,
+    rope_theta: f32,
+    eps: f32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_qsa_indexer_update_ragged(
+            stream.raw(),
+            k_raw_in,
+            indexer_k_norm,
+            k_raw_ring,
+            k_pool_pages,
+            page_table,
+            max_pages,
+            seg_slots,
+            seg_offsets,
+            seg_start_pos,
+            n_segs,
+            indexer_head_dim,
+            kpool,
+            rope_dim,
+            rope_theta,
+            eps,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_qsa_indexer_update_ragged")
 }

@@ -12,15 +12,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use loopy_core::{Sampler, SuffixDrafter, SuffixDrafterConfig};
+use loopy_core::{Sampler, SamplingParams, SuffixDrafter, SuffixDrafterConfig};
 use loopy_cuda::inkling2_dspark::{
     self as kd, DsBaseArgs, DsGemvArgs, DsMat, DsNormArgs, DsSeg, DsStep, DS_FMT_BF16,
     DS_FMT_NVFP4, DS_FMT_Q8_0, DS_MAX_TOK,
 };
 use loopy_cuda::qwen4_dflash::{
-    self as q4df, Q4DfAttnArgs, Q4DfConvArgs, Q4DfCtxStoreArgs, Q4DfEmbedArgs, Q4DfSelectArgs,
-    Q4DfTapConcatArgs, Q4DF_ATTN_SPLITS, Q4DF_MAX_LAYERS, Q4DF_MAX_TAPS, Q4DF_SELECTOR_RANK,
-    Q4DF_TOPK_CTAS, Q4DF_TOP_K,
+    self as q4df, Q4DfAttnArgs, Q4DfConvArgs, Q4DfCtxStoreArgs, Q4DfEmbedArgs, Q4DfSampleInput,
+    Q4DfSelectArgs, Q4DfSelectSampledArgs, Q4DfTapConcatArgs, Q4DF_ATTN_SPLITS, Q4DF_MAX_LAYERS,
+    Q4DF_MAX_TAPS, Q4DF_SELECTOR_RANK, Q4DF_TOPK_CTAS, Q4DF_TOP_K,
 };
 use loopy_cuda::{
     CudaBuffer, CudaDevice, CudaEvent, CudaGraphExec, CudaStream, GraphCapture, PinnedHostBuffer,
@@ -28,7 +28,7 @@ use loopy_cuda::{
 use loopy_gguf::{DFlash2Config, SafetensorsFile};
 
 use crate::cuda::gemma4::SamplingMode;
-use crate::cuda::qwen4::CudaQwen4Engine;
+use crate::cuda::qwen4::{CudaQwen4Engine, SpecDraftDist};
 use crate::error::{EngineError, Result};
 use crate::speculative::{GenerateConfig, GenerationOutput, SpecMode, SpecStats, StopReason};
 
@@ -322,7 +322,14 @@ pub struct CudaQwen4DFlash2Drafter {
     dbg_unary_buf: Option<Arc<CudaBuffer>>,
     dbg_scores_buf: Option<Arc<CudaBuffer>>,
 
+    // Full-distribution p/q sampled draft buffers (temp > 0 lossless rejection sampling)
+    sample_in_buf: Arc<CudaBuffer>,
+    host_sample_in: PinnedHostBuffer,
+    sampled_cand_ids_ptr: u64,
+    sampled_cand_probs_ptr: u64,
+
     draft_graph: Option<CudaGraphExec>,
+    draft_sampled_graph: Option<CudaGraphExec>,
 }
 
 impl CudaQwen4DFlash2Drafter {
@@ -538,6 +545,19 @@ impl CudaQwen4DFlash2Drafter {
             (None, None, None)
         };
 
+        let sample_in_buf = up.alloc(
+            std::mem::size_of::<Q4DfSampleInput>().max(64),
+            "q4df_sample_in",
+        )?;
+        let host_sample_in =
+            PinnedHostBuffer::alloc(std::mem::size_of::<Q4DfSampleInput>().max(64))?;
+        let sampled_cand_ids_ptr = up
+            .alloc(n_draft * Q4DF_TOP_K * 4, "q4df_sampled_cids")?
+            .dev_ptr();
+        let sampled_cand_probs_ptr = up
+            .alloc(n_draft * Q4DF_TOP_K * 4, "q4df_sampled_cprobs")?
+            .dev_ptr();
+
         let vram_bytes = up.bytes;
         let inject_stream = CudaStream::new()?;
         let taps_ready_ev = CudaEvent::new()?;
@@ -603,7 +623,12 @@ impl CudaQwen4DFlash2Drafter {
             dbg_cand_buf,
             dbg_unary_buf,
             dbg_scores_buf,
+            sample_in_buf,
+            host_sample_in,
+            sampled_cand_ids_ptr,
+            sampled_cand_probs_ptr,
             draft_graph: None,
+            draft_sampled_graph: None,
         })
     }
 
@@ -894,7 +919,7 @@ impl CudaQwen4DFlash2Drafter {
         Ok(())
     }
 
-    fn launch_draft(&self, stream: &CudaStream) -> Result<()> {
+    fn launch_draft(&self, stream: &CudaStream, sampled: bool) -> Result<()> {
         let bs = self.cfg.dflash_config.block_size as u32;
         let n_draft = bs - 1;
         let d = self.cfg.hidden_size as u32;
@@ -1211,32 +1236,50 @@ impl CudaQwen4DFlash2Drafter {
         };
         kd::gemv_splitk_preq(stream, &g_hp, self.gemv_splitk_ptr, q4df_gemv_split_k())?;
 
-        q4df::select(
-            stream,
-            &Q4DfSelectArgs {
-                st: st_ptr,
-                base: self.base_logits_ptr,
-                ids: self.ids_buf.dev_ptr(),
-                g: self.sel_g_ptr,
-                codebook_a: self.codebook_a,
-                codebook_b: self.codebook_b,
-                part_vals: self.part_vals_ptr,
-                part_ids: self.part_ids_ptr,
-                dbg_cand: self.dbg_cand_buf.as_ref().map_or(0, |b| b.dev_ptr()),
-                dbg_unary: self.dbg_unary_buf.as_ref().map_or(0, |b| b.dev_ptr()),
-                dbg_scores: self.dbg_scores_buf.as_ref().map_or(0, |b| b.dev_ptr()),
-                n_base: self.n_base as u32,
-                n_short: self.n_short_cap as u32,
-                n_draft,
-                rank: Q4DF_SELECTOR_RANK as u32,
-                top_k: Q4DF_TOP_K as u32,
-                n_ctas: Q4DF_TOPK_CTAS as u32,
-                vocab_size: self.vocab_size as u32,
-                pad: 0,
-            },
-        )?;
+        let sel_args = Q4DfSelectArgs {
+            st: st_ptr,
+            base: self.base_logits_ptr,
+            ids: self.ids_buf.dev_ptr(),
+            g: self.sel_g_ptr,
+            codebook_a: self.codebook_a,
+            codebook_b: self.codebook_b,
+            part_vals: self.part_vals_ptr,
+            part_ids: self.part_ids_ptr,
+            dbg_cand: self.dbg_cand_buf.as_ref().map_or(0, |b| b.dev_ptr()),
+            dbg_unary: self.dbg_unary_buf.as_ref().map_or(0, |b| b.dev_ptr()),
+            dbg_scores: self.dbg_scores_buf.as_ref().map_or(0, |b| b.dev_ptr()),
+            n_base: self.n_base as u32,
+            n_short: self.n_short_cap as u32,
+            n_draft,
+            rank: Q4DF_SELECTOR_RANK as u32,
+            top_k: Q4DF_TOP_K as u32,
+            n_ctas: Q4DF_TOPK_CTAS as u32,
+            vocab_size: self.vocab_size as u32,
+            pad: 0,
+        };
+        if sampled {
+            q4df::select_sampled(
+                stream,
+                &Q4DfSelectSampledArgs {
+                    base: sel_args,
+                    sample_in: self.sample_in_buf.dev_ptr(),
+                    out_cand_ids: self.sampled_cand_ids_ptr,
+                    out_cand_probs: self.sampled_cand_probs_ptr,
+                },
+            )?;
+        } else {
+            q4df::select(stream, &sel_args)?;
+        }
 
         Ok(())
+    }
+
+    pub fn sampled_cand_ptrs(&self) -> (u64, u64, u32) {
+        (
+            self.sampled_cand_ids_ptr,
+            self.sampled_cand_probs_ptr,
+            Q4DF_TOP_K as u32,
+        )
     }
 
     pub fn draft(&mut self, engine_stream: &CudaStream, anchor: u32) -> Result<(Vec<u32>, Vec<f32>)> {
@@ -1275,14 +1318,14 @@ impl CudaQwen4DFlash2Drafter {
         if self.opts.use_graph {
             if self.draft_graph.is_none() {
                 GraphCapture::begin(draft_stream)?;
-                let res = self.launch_draft(draft_stream);
+                let res = self.launch_draft(draft_stream, false);
                 let graph = GraphCapture::end_instantiate(draft_stream);
                 res?;
                 self.draft_graph = Some(graph?);
             }
             self.draft_graph.as_ref().unwrap().launch(draft_stream)?;
         } else {
-            self.launch_draft(draft_stream)?;
+            self.launch_draft(draft_stream, false)?;
         }
 
         let st_bytes = std::mem::size_of::<DsStep>();
@@ -1296,6 +1339,106 @@ impl CudaQwen4DFlash2Drafter {
         Ok((st.tok[..k].to_vec(), st.conf[..k].to_vec()))
     }
 
+    /// Samples a block of `block_size - 1` tokens from DFlash2's exact top-16 conditional
+    /// distribution `q` under `(temp, top_k, min_p, top_p)`, writing `(cand_ids, cand_probs)`
+    /// directly in GPU L2 for exact Leviathan/Chen `p/q` lossless rejection sampling!
+    pub fn draft_sampled(
+        &mut self,
+        engine_stream: &CudaStream,
+        anchor: u32,
+        sampling: &SamplingParams,
+        sampler: &mut Sampler,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        if self.n_ctx == 0 {
+            return Err(EngineError::InvalidArgument(
+                "dflash2 draft_sampled requires injected context".into(),
+            ));
+        }
+        if !self.inject_pending {
+            self.taps_ready_ev.record(engine_stream)?;
+            self.inject_stream.wait_event(&self.taps_ready_ev)?;
+        }
+        let draft_stream = &self.inject_stream;
+        if self.ids_dirty && !self.extras.is_empty() {
+            let bytes = self.host_ids.write_pod(&self.extras)?;
+            self.ids_buf
+                .upload_from_pinned_async(draft_stream, &self.host_ids, bytes)?;
+        }
+        self.ids_dirty = false;
+        {
+            let st = DsStep {
+                n_ctx: self.n_ctx as u32,
+                anchor,
+                prev: anchor,
+                inj_pos0: 0,
+                n_short: self.n_short() as u32,
+                ..DsStep::default()
+            };
+            let bytes = self.host_step.write_pod(&[st])?;
+            self.step_buf
+                .upload_from_pinned_async(draft_stream, &self.host_step, bytes)?;
+        }
+        let k = self.cfg.dflash_config.block_size - 1;
+        {
+            // Temperature-sharpened top-K proposal distribution `q`: stays on DFlash2's high-prob
+            // block trajectory while capturing 2..4-way target splits via exact min(1, p/q).
+            // 100% mathematically lossless because min(p, q) + max(0, p - q) == p for ANY valid q!
+            // Empirical sweet spot on Qwen4-35B-A3B DFlash2: q_temp ~ 0.35-0.38 across t=0.7..1.0.
+            let q_temp = if let Some(scale) = env_f32("LOOPY_QWEN4_DFLASH_PQ_TEMP_SCALE") {
+                (sampling.temperature * scale.clamp(0.05, 1.5)).max(1e-5)
+            } else {
+                (sampling.temperature * 0.55).min(0.38).max(1e-5)
+            };
+            let default_topk = if sampling.temperature >= 0.85 { 3 } else { 4 };
+            let pq_topk_cap = env_usize("LOOPY_QWEN4_DFLASH_PQ_TOPK")
+                .unwrap_or(default_topk)
+                .clamp(1, Q4DF_TOP_K) as u32;
+            let eff_topk = if sampling.top_k > 0 {
+                (sampling.top_k as u32).min(pq_topk_cap)
+            } else {
+                pq_topk_cap
+            };
+            let mut sinp = Q4DfSampleInput {
+                temp: q_temp,
+                top_p: sampling.top_p,
+                min_p: sampling.min_p.max(0.05),
+                top_k: eff_topk,
+                u_draft: [0.5f32; 16],
+            };
+            for u in sinp.u_draft.iter_mut().take(k) {
+                *u = sampler.next_uniform_f32();
+            }
+            let bytes = self.host_sample_in.write_pod(&[sinp])?;
+            self.sample_in_buf
+                .upload_from_pinned_async(draft_stream, &self.host_sample_in, bytes)?;
+        }
+
+        if self.opts.use_graph {
+            if self.draft_sampled_graph.is_none() {
+                GraphCapture::begin(draft_stream)?;
+                let res = self.launch_draft(draft_stream, true);
+                let graph = GraphCapture::end_instantiate(draft_stream);
+                res?;
+                self.draft_sampled_graph = Some(graph?);
+            }
+            self.draft_sampled_graph
+                .as_ref()
+                .unwrap()
+                .launch(draft_stream)?;
+        } else {
+            self.launch_draft(draft_stream, true)?;
+        }
+
+        let st_bytes = std::mem::size_of::<DsStep>();
+        self.step_buf
+            .download_to_pinned_async(draft_stream, &mut self.host_step, st_bytes)?;
+        draft_stream.synchronize()?;
+        self.taps_pending = false;
+        self.inject_pending = false;
+        let st = self.host_step.read_pod::<DsStep>()?;
+        Ok((st.tok[..k].to_vec(), st.conf[..k].to_vec()))
+    }
+
     pub fn draft_debug(&mut self, stream: &CudaStream, anchor: u32) -> Result<Q4DFlashDebugOut> {
         if !self.opts.debug_select {
             return Err(EngineError::InvalidArgument(
@@ -1305,7 +1448,7 @@ impl CudaQwen4DFlash2Drafter {
         self.wait_async_inject(stream)?;
         self.upload_ids(stream)?;
         self.upload_draft_step(stream, anchor)?;
-        self.launch_draft(stream)?;
+        self.launch_draft(stream, false)?;
         stream.synchronize()?;
 
         let bs = self.cfg.dflash_config.block_size;
@@ -1540,6 +1683,8 @@ where
     let async_inject = env_flag("LOOPY_QWEN4_DFLASH_ASYNC_INJECT", true);
     let draft_cost_ms = env_f32("LOOPY_QWEN4_DFLASH_DRAFT_COST").unwrap_or(0.25);
     let conf_pow = env_f32("LOOPY_QWEN4_DFLASH_CONF_POW").unwrap_or(1.60);
+    let pq_sample = !greedy && env_flag("LOOPY_QWEN4_PQ_SAMPLE", true);
+    let pq_conf_pow = env_f32("LOOPY_QWEN4_DFLASH_PQ_CONF_POW").unwrap_or(1.30);
     let suffix_min = env_usize("LOOPY_QWEN4_DFLASH_SUFFIX_MIN").unwrap_or(8);
     let mut suffix = env_flag("LOOPY_QWEN4_DFLASH_SUFFIX", false).then(|| {
         let mut s = SuffixDrafter::new(SuffixDrafterConfig {
@@ -1593,13 +1738,28 @@ where
             }
         }
 
+        let mut used_pq_sparse = false;
         if !used_suffix {
             let k_lim = max_k_cfg.min(max_verify_draft);
             if k_lim > 0 {
                 let td = Instant::now();
-                let (toks, confs) = drafter.draft(engine.dflash_stream(), cur_tok)?;
+                let (toks, confs) = if pq_sample {
+                    used_pq_sparse = true;
+                    drafter.draft_sampled(
+                        engine.dflash_stream(),
+                        cur_tok,
+                        &cfg.sampling,
+                        &mut sampler,
+                    )?
+                } else {
+                    drafter.draft(engine.dflash_stream(), cur_tok)?
+                };
                 run_stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-                let keep = select_dflash_draft_count(&confs, k_lim, draft_cost_ms, conf_pow);
+                let keep = if used_pq_sparse {
+                    select_dflash_draft_count(&confs, k_lim, draft_cost_ms, pq_conf_pow)
+                } else {
+                    select_dflash_draft_count(&confs, k_lim, draft_cost_ms, conf_pow)
+                };
                 draft = toks[..keep].to_vec();
             }
         }
@@ -1624,11 +1784,22 @@ where
                 (acc, out.token_ids[acc])
             }
         } else {
-            let (acc, tok, _gpu_ms) = engine.forward_verify_sampled_with_replay(
+            let dist = if used_pq_sparse {
+                let (cids, cprobs, ck) = drafter.sampled_cand_ptrs();
+                SpecDraftDist::SparseQ {
+                    cand_ids_dev: cids,
+                    cand_probs_dev: cprobs,
+                    k: ck,
+                }
+            } else {
+                SpecDraftDist::OneHot
+            };
+            let (acc, tok, _gpu_ms) = engine.forward_verify_sampled_pq_with_replay(
                 &window,
                 &cfg.sampling,
                 &mut sampler,
                 None,
+                dist,
             )?;
             (acc, tok)
         };

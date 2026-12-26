@@ -1252,6 +1252,195 @@ __global__ void __launch_bounds__(512) q4df_selector_walk_v2_kernel(Q4DfSelectAr
     }
 }
 
+// Sampled selector walk for full-distribution p/q lossless rejection sampling (temp > 0).
+// Computes the exact top-16 unary + pairwise scores conditioned on previously SAMPLED token
+// `s_prev`, applies (temp, top_k, min_p, top_p) filtering to form normalized `q[0..15]`,
+// samples `d_e ~ q` with `sample_in->u_draft[e]`, and writes `(out_cand_ids, out_cand_probs)`
+// directly in GPU L2 so `q4a_spec_verify_sample_pq` performs exact min(1, p/q) + residual!
+__global__ void __launch_bounds__(512) q4df_selector_walk_sampled_kernel(Q4DfSelectSampledArgs sa) {
+    LOOPY_PDL_ENTRY();
+    __shared__ float s_sel_val[Q4DF_TOP_K];
+    __shared__ uint32_t s_sel_id[Q4DF_TOP_K];
+    __shared__ float s_score[Q4DF_TOP_K];
+    __shared__ float s_ag[256];
+    __shared__ uint32_t s_prev;
+
+    const Q4DfSelectArgs a = sa.base;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    DsStep* st = q4df_p<DsStep>(a.st);
+    const Q4DfSampleInput* sinp = q4df_p<const Q4DfSampleInput>(sa.sample_in);
+    uint32_t* out_ids = q4df_p<uint32_t>(sa.out_cand_ids);
+    float* out_probs = q4df_p<float>(sa.out_cand_probs);
+    const uint32_t n_cand = a.n_ctas * Q4DF_TOP_K;
+    const uint16_t* A = q4df_p<const uint16_t>(a.codebook_a);
+    const uint16_t* B = q4df_p<const uint16_t>(a.codebook_b);
+    const float* g = q4df_p<const float>(a.g);
+    const uint32_t R = a.rank;
+
+    if (tid == 0u) {
+        s_prev = loopy_ld_act(&st->anchor);
+    }
+    __syncthreads();
+
+    const float temp = sinp->temp;
+    const float top_p = sinp->top_p;
+    const float min_p = sinp->min_p;
+    const uint32_t top_k = sinp->top_k;
+
+    for (uint32_t e = 0u; e < a.n_draft; ++e) {
+        const float* pvals = q4df_p<const float>(a.part_vals) + static_cast<size_t>(e) * n_cand;
+        const uint32_t* pids = q4df_p<const uint32_t>(a.part_ids) + static_cast<size_t>(e) * n_cand;
+        if (tid < Q4DF_TOP_K) {
+            s_sel_val[tid] = loopy_ld_act(pvals + tid);
+            s_sel_id[tid] = loopy_ld_act(pids + tid);
+        }
+        if (warp == 0u) {
+            const uint32_t prev = s_prev;
+            const uint4 a_u = (prev < a.vocab_size)
+                ? ds_ldw(reinterpret_cast<const uint4*>(A + static_cast<size_t>(prev) * R) + lane)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const float4* g4 = reinterpret_cast<const float4*>(g + static_cast<size_t>(e) * R) + (lane << 1);
+            const float4 g_lo = loopy_ld_act(g4);
+            const float4 g_hi = loopy_ld_act(g4 + 1);
+            s_ag[lane * 8u + 0u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.x & 0xFFFFu)), g_lo.x);
+            s_ag[lane * 8u + 1u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.x >> 16)), g_lo.y);
+            s_ag[lane * 8u + 2u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.y & 0xFFFFu)), g_lo.z);
+            s_ag[lane * 8u + 3u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.y >> 16)), g_lo.w);
+            s_ag[lane * 8u + 4u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.z & 0xFFFFu)), g_hi.x);
+            s_ag[lane * 8u + 5u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.z >> 16)), g_hi.y);
+            s_ag[lane * 8u + 6u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.w & 0xFFFFu)), g_hi.z);
+            s_ag[lane * 8u + 7u] = __fmul_rn(q4df_bf16_f32(static_cast<uint16_t>(a_u.w >> 16)), g_hi.w);
+        }
+        __syncthreads();
+
+        if (warp < a.top_k) {
+            const uint32_t cid = s_sel_id[warp];
+            if (cid < a.vocab_size) {
+                const uint4 b_u = ds_ldw(reinterpret_cast<const uint4*>(B + static_cast<size_t>(cid) * R) + lane);
+                float dot = __fmul_rn(s_ag[lane * 8u + 0u], q4df_bf16_f32(static_cast<uint16_t>(b_u.x & 0xFFFFu)));
+                dot = fmaf(s_ag[lane * 8u + 1u], q4df_bf16_f32(static_cast<uint16_t>(b_u.x >> 16)), dot);
+                dot = fmaf(s_ag[lane * 8u + 2u], q4df_bf16_f32(static_cast<uint16_t>(b_u.y & 0xFFFFu)), dot);
+                dot = fmaf(s_ag[lane * 8u + 3u], q4df_bf16_f32(static_cast<uint16_t>(b_u.y >> 16)), dot);
+                dot = fmaf(s_ag[lane * 8u + 4u], q4df_bf16_f32(static_cast<uint16_t>(b_u.z & 0xFFFFu)), dot);
+                dot = fmaf(s_ag[lane * 8u + 5u], q4df_bf16_f32(static_cast<uint16_t>(b_u.z >> 16)), dot);
+                dot = fmaf(s_ag[lane * 8u + 6u], q4df_bf16_f32(static_cast<uint16_t>(b_u.w & 0xFFFFu)), dot);
+                dot = fmaf(s_ag[lane * 8u + 7u], q4df_bf16_f32(static_cast<uint16_t>(b_u.w >> 16)), dot);
+                dot = q4df_warp_sum(dot);
+                if (lane == 0u) {
+                    s_score[warp] = __fadd_rn(s_sel_val[warp], dot);
+                }
+            } else if (lane == 0u) {
+                s_score[warp] = Q4DF_NEG_INF;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            // Sort <= 16 valid candidates descending by (score, -cid).
+            float ord_s[Q4DF_TOP_K];
+            uint32_t ord_id[Q4DF_TOP_K];
+            uint32_t n_valid = 0u;
+            for (uint32_t m = 0u; m < Q4DF_TOP_K; ++m) {
+                const uint32_t cid = s_sel_id[m];
+                if (cid < a.vocab_size && isfinite(s_score[m])) {
+                    ord_s[n_valid] = s_score[m];
+                    ord_id[n_valid] = cid;
+                    ++n_valid;
+                }
+            }
+            for (uint32_t i = 1u; i < n_valid; ++i) {
+                const float sv = ord_s[i];
+                const uint32_t si = ord_id[i];
+                int j = static_cast<int>(i) - 1;
+                while (j >= 0 && q4df_better(sv, si, ord_s[j], ord_id[j])) {
+                    ord_s[j + 1] = ord_s[j];
+                    ord_id[j + 1] = ord_id[j];
+                    --j;
+                }
+                ord_s[j + 1] = sv;
+                ord_id[j + 1] = si;
+            }
+
+            const size_t row_off = static_cast<size_t>(e) * Q4DF_TOP_K;
+            if (n_valid == 0u) {
+                for (uint32_t m = 0u; m < Q4DF_TOP_K; ++m) {
+                    out_ids[row_off + m] = 0xFFFFFFFFu;
+                    out_probs[row_off + m] = 0.0f;
+                }
+                st->tok[e] = 0u;
+                st->conf[e] = 0.0f;
+                s_prev = 0u;
+            } else {
+                // Greedy confidence at temp=1 for adaptive draft length calibration.
+                float sum_g = 0.0f;
+                for (uint32_t i = 0u; i < n_valid; ++i) {
+                    sum_g += expf(ord_s[i] - ord_s[0]);
+                }
+                const float g_conf = (sum_g > 0.0f) ? (1.0f / sum_g) : 0.0f;
+
+                float q_prob[Q4DF_TOP_K];
+                for (uint32_t m = 0u; m < Q4DF_TOP_K; ++m) q_prob[m] = 0.0f;
+
+                uint32_t chosen_tok = ord_id[0];
+                if (temp <= 0.0f || top_k == 1u) {
+                    q_prob[0] = 1.0f;
+                } else {
+                    const uint32_t n_k = (top_k > 0u && top_k < n_valid) ? top_k : n_valid;
+                    const float inv_t = 1.0f / temp;
+                    const float max_l = ord_s[0] * inv_t;
+                    const float minp_cut = (min_p > 0.0f && min_p < 1.0f)
+                        ? (max_l + logf(min_p))
+                        : Q4DF_NEG_INF;
+                    float w[Q4DF_TOP_K];
+                    float z = 0.0f;
+                    for (uint32_t i = 0u; i < n_k; ++i) {
+                        const float l = ord_s[i] * inv_t;
+                        const float wi = (i == 0u || l >= minp_cut) ? expf(l - max_l) : 0.0f;
+                        w[i] = wi;
+                        z += wi;
+                    }
+                    const float inv_z = (z > 0.0f) ? (1.0f / z) : 1.0f;
+                    float z_kept = 0.0f;
+                    float cum = 0.0f;
+                    const bool do_top_p = (top_p > 0.0f && top_p < 1.0f);
+                    for (uint32_t i = 0u; i < n_k; ++i) {
+                        if (i == 0u || !do_top_p || cum < top_p) {
+                            z_kept += w[i];
+                            cum += w[i] * inv_z;
+                        } else {
+                            w[i] = 0.0f;
+                        }
+                    }
+                    const float inv_zk = (z_kept > 0.0f) ? (1.0f / z_kept) : 1.0f;
+                    for (uint32_t i = 0u; i < n_k; ++i) {
+                        q_prob[i] = w[i] * inv_zk;
+                    }
+                    const float u = fminf(fmaxf(sinp->u_draft[e], 0.0f), 0.99999994f);
+                    float acc = 0.0f;
+                    for (uint32_t i = 0u; i < n_k; ++i) {
+                        if (q_prob[i] > 0.0f) {
+                            acc += q_prob[i];
+                            chosen_tok = ord_id[i];
+                            if (acc > u) break;
+                        }
+                    }
+                }
+
+                for (uint32_t m = 0u; m < Q4DF_TOP_K; ++m) {
+                    out_ids[row_off + m] = (m < n_valid) ? ord_id[m] : 0xFFFFFFFFu;
+                    out_probs[row_off + m] = (m < n_valid) ? q_prob[m] : 0.0f;
+                }
+                st->tok[e] = chosen_tok;
+                st->conf[e] = g_conf;
+                s_prev = chosen_tok;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host launchers
 // ---------------------------------------------------------------------------
@@ -1346,4 +1535,18 @@ extern "C" int32_t loopy_cuda_q4df_select(uint64_t stream, const Q4DfSelectArgs*
         return q4df_launch(q4df_selector_walk_v2_kernel, dim3(1), dim3(512), 0, stream, a);
     }
     return q4df_launch(q4df_selector_walk_kernel, dim3(1), dim3(256), 0, stream, a);
+}
+
+extern "C" int32_t loopy_cuda_q4df_select_sampled(uint64_t stream, const Q4DfSelectSampledArgs* args) {
+    const Q4DfSelectSampledArgs sa = *args;
+    const Q4DfSelectArgs a = sa.base;
+    if (a.n_draft == 0u || a.n_draft >= DS_MAX_TOK || a.top_k != Q4DF_TOP_K || a.rank != Q4DF_SELECTOR_RANK) return Q4DF_BAD;
+    if (a.n_ctas == 0u || a.n_ctas > Q4DF_TOPK_CTAS || a.n_short == 0u || a.n_base > a.n_short) return Q4DF_BAD;
+    if ((a.codebook_a & 15u) != 0u || (a.codebook_b & 15u) != 0u || (a.g & 15u) != 0u) return Q4DF_BAD;
+    if (sa.sample_in == 0u || sa.out_cand_ids == 0u || sa.out_cand_probs == 0u) return Q4DF_BAD;
+    int32_t err = q4df_launch(q4df_topk16_stage1_kernel, dim3(a.n_ctas, a.n_draft), dim3(256), 0, stream, a);
+    if (err != 0) return err;
+    err = q4df_launch(q4df_topk16_stage2_kernel, dim3(a.n_draft), dim3(256), 0, stream, a);
+    if (err != 0) return err;
+    return q4df_launch(q4df_selector_walk_sampled_kernel, dim3(1), dim3(512), 0, stream, sa);
 }

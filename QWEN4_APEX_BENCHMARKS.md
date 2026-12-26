@@ -4,7 +4,7 @@
 **Optional Drafter**: `RadixArk/Qwen4-35B-A3B-Dflash2` (`790 MB`)  
 **Baseline**: Unmodified `loopy v0.6.0` (`loopy_v060_r3_sm120a`, compiled with CUDA 12.8 `sm_120a`, with `LOOPY_QWEN4_HCUP_Q4_WAVE=2` for Driver 580 parity)  
 **Hardware Tested**:
-- **NVIDIA GeForce RTX 5090 (32,607 MiB)** — CUDA 12.8 `sm_120a`, Driver 580.76.05
+- **NVIDIA GeForce RTX 5090 (32,607 MiB)** — CUDA 12.8 `sm_120a`, Driver 580.76.05 (Wave 1–3) & Driver 595.71.05 (Wave 4)
 - **NVIDIA RTX PRO 6000 Blackwell Server Edition (97,887 MiB)** — CUDA 12.8 `sm_120a`
 
 ---
@@ -12,17 +12,23 @@
 ## 1. Key Engineering Upgrades (`qwen4-apex`)
 
 1. **Paged Quantized QSA KV (`--kv-bits 4 | 8 | 16`, 256-tok pages) + 32-tok `k_raw` Circular Ring + FP16 `k_pool` + `--mega-pool`**:
-   - Cuts QSA KV footprint from `26.25 KiB/tok` (FP16 + FP32 indexer) → `10.94 KiB/tok` (`FP8_64`) / `5.94 KiB/tok` (`NF4_64`), unlocking **full `1,010,585` (`1M+`) context + built-in MTP on a single 32 GB RTX 5090** (`31.70 GiB` VRAM) and **`11.23M` physical KV tokens** on a single 96 GB RTX PRO 6000.
+   - Cuts QSA KV footprint from `26.25 KiB/tok` (FP16 + FP32 indexer) → `10.94 KiB/tok` (`FP8_64`) / `5.94 KiB/tok` (`NF4_64`), unlocking **full `1M` (`1,000,089`–`1,010,585` tok) context + built-in MTP on a single 32 GB RTX 5090** (`31.70`–`31.89 GiB` VRAM) and **`11.23M` physical KV tokens** on a single 96 GB RTX PRO 6000.
    - `cudaMemGetInfo`-backed `--mega-pool` with safe headroom reservation eliminates OOM in hybrid serve mode.
-2. **High-Concurrency Continuous Batching (`QWEN4_MAX_BATCH_SEQS = 128`)**:
-   - CUDA-Graph-captured Tensor-Core `qwen4_mmq` / `qwen4_mmq_x16` (`n_tok > 16` + LM Head `n_tok >= 8`), `64`-token L2-warm LM-head slab (`60.6 MiB` inside 96 MiB L2 so `C=32/48/64` read LM-head weights once), deterministic zero-atomic `8/4/2`-split Paged GQA-8 attention, GPU L2 multinomial/penalty/bitmask sampler (4 B/slot D2H instead of 64 MB PCIe logit copy), and optional BF16 GDN recurrent state (`LOOPY_QWEN4_GDN_BF16=1`, halving GDN VRAM `60 → 30 MiB/slot` and HBM traffic `120 → 60 MiB/slot/step`).
-3. **100% Mathematically Lossless `temp > 0` Speculative Decoding (`MTP` & `DFlash2`)**:
-   - Custom-rewritten GPU L2 exact rejection sampling kernel (`q4a_spec_verify_sample_kernel`) + CUDA-Graph-captured sampled verify path unlocks `temp > 0` (`top_k`, `top_p`, `min_p`) speculative decoding for both built-in MTP and `--assistant <dflash2>` in `loopy serve`.
-4. **Native `0-Decode` Decision Engine (`POST /v1/decide`) + CoW/GDN Prefix Cache + `<0.05 ms` System-2 `<think>` Cascade**:
-   - CoW Paged QSA + GDN/PLE prefix snapshot sharing (`98.9%` hit rate on 2.9K rubrics), batched Tensor-Core LM Head + exact `248,320`-vocab GPU `LogSumExp` / margin / entropy calibration, and `<0.05 ms` D2D state rollback to System-2 `<think>` reasoning on low-confidence requests.
-5. **Blackwell Driver 580 Reliability & Unit Tests**:
-   - Defaulted Q4_0 HC-up collapse to the faster wave kernel (`wave_mode=2`, fixing Driver 580 `cudaErrorIllegalAddress` in `blk.40` MTP), routed `compact_kv` MTP refresh cleanly, and guarded single-slot BF16 GDN prefill.
-   - Verified **27/27 CUDA unit tests passing** (`qwen4_apex_tests` 3/3 + `qwen4_cuda_tests` 24/24, zero env vars).
+2. **Wave 4 — 1M Long-Context Acceleration (Tensor-Core FP16 Indexer + 2-Pass Coarse Top-K + 64-tok L2 Sub-Tiling)**:
+   - Custom-rewritten PTX `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` fused ReLU+sum Lightning Indexer (`q4a_qsa_indexer_score_paged_tc_kernel`, `16 × 64` SMEM tiles, active for `max_blocks >= 256` while short prompts `< 1K` keep full FP32 Q precision).
+   - 2-pass vectorized `float4` 12-bit coarse histogram + strictly ascending deterministic SMEM radix top-K (`q4a_qsa_indexer_select_topk_kernel` for `n_complete > 4096`), cutting global memory passes from 6 → 2 and eliminating `shift=24` SMEM atomic contention on both prefill AND decode!
+   - 64-token L2-hot indexer sub-tiling caps `qsa_block_scores` at `<= 16 MiB` at 1M context (resident inside RTX 5090's 96 MiB L2 cache) while doubling prefill `chunk_cap` (`256 → 512` at `>= 512K`, full `1024` at `256K`).
+   - Result on single 32 GB RTX 5090: **1M TTFT `540.3 s → 172.9 s` (`3.12×` faster)**, **1M decode `61.1 → 128.3 tok/s` (`2.10×` faster)**, **512K TTFT `121.4 s → 58.7 s` (`2.07×`)**, **256K TTFT `47.0 s → 26.4 s` (`1.78×`)** with 100% Needle recall!
+3. **Wave 4 — Packed Ragged Batch Prefill (`prefill_slots_packed`) + High-Concurrency Continuous Batching (`QWEN4_MAX_BATCH_SEQS = 128`)**:
+   - 4 custom-rewritten ragged stateful kernels (`ple_dilated_conv1d_add_ragged`, `gdn_conv1d_silu_l2norm_ragged`, `gdn_prefill_ragged` FP32/BF16, `qsa_indexer_update_ragged`) pack `B` concurrent multi-token requests into ONE 40-layer Tensor-Core forward pass (amortizing all `21.17 GiB` weights across all `B` requests) for `POST /v1/decide` (up to `C=64` batch admission), HTTP chat admission, and `bench --batch`.
+   - Combined with CUDA-Graph-captured Tensor-Core `qwen4_mmq` / `qwen4_mmq_x16`, `64`-token L2-warm LM-head slab, zero-atomic deterministic Split-KV Paged GQA-8 attention, GPU L2 multinomial/penalty/bitmask sampler, and optional BF16 GDN recurrent state (`LOOPY_QWEN4_GDN_BF16=1`).
+   - Result on RTX 5090: **`POST /v1/decide` jumps `197K → 674,902/hr` (`3.42×`) short and `155K → 538,293/hr` (`3.47×`) on 2.9K cached rubrics**; HTTP `C=64` reaches **`3,256.1 E2E tok/s`** (`3,565.4` dec, `TTFT = 115.8 ms`) at `t=0.0` and **`2,690.6 E2E tok/s`** (`+22.2%` vs Wave 3, `TTFT = 117.0 ms`) at `t=0.7`!
+4. **Wave 4 — 100% Mathematically Lossless `temp > 0` Speculative Decoding (`MTP` & Sharpened-TopK Full $p/q$ `DFlash2`)**:
+   - Custom-rewritten GPU L2 exact Leviathan/Chen rejection sampling kernel (`q4a_spec_verify_sample_pq_kernel`) with 2048-bit SMEM Bloom filter for $O(1)$ sparse top-16 $q$ lookup + CUDA-Graph-captured `q4df_selector_walk_sampled_kernel` (conditioning each DFlash2 pairwise step on the sampled predecessor).
+   - Temperature-sharpened top-K proposal $q$ (`q_temp <= 0.38`, 100% lossless since $\min(p, q) + \max(0, p - q) = p$ for any valid $q$) preserves DFlash2's parallel block trajectory while boosting Qwen4 official `temp=1.0, top_p=0.95, top_k=20` average speed by **`+10.0%`** across all 3 prompts (`394.3 → 433.8 tok/s`, `2.02×` vs Baseline) and reaching up to **`506.8 tok/s`** on Python coding at `temp=0.7`!
+5. **Reliability & Full CUDA Unit Test Suite (`30/30 PASS`)**:
+   - Fixed Driver 580 `cudaErrorIllegalAddress` in `blk.40` MTP (`wave_mode=2`), compact-KV MTP refresh, and single-slot BF16 GDN prefill; added process-level `GPU_TEST_LOCK` for race-free multi-test runs.
+   - Verified **30/30 CUDA unit tests passing** (`qwen4_apex_tests` 6/6 incl. Wave 4 packed prefill FP32/BF16 parity, 8,000-trial Monte-Carlo $p/q$ exact distribution proof, and Tensor-Core Indexer + `n_complete=8192` 2-pass top-K bit-exact tests + `qwen4_cuda_tests` 24/24, zero env vars).
 
 ---
 
@@ -97,5 +103,41 @@
 | `NF4_64 KV + GDN FP32` | `11/12` | `True` | `0` |
 | `FP8_64 KV + GDN BF16` (`BATCH_EXACT=0`) | `11/12` | `True` | `0` |
 | `FP8_64 KV + GDN BF16` (`BATCH_EXACT=1`) | `11/12` | `True` | `0` |
+| `FP8_64 KV + GDN BF16` (**Wave 4 Packed Prefill**) | `11/12` | `True` | `0` |
 
-*(Zero accuracy regression across all quantized KV and BF16 GDN modes; all 5 configurations missed only the identical no-CoT mental arithmetic prompt `2^12 - 96` in Q4_K_M.)*
+*(Zero accuracy regression across all quantized KV, BF16 GDN, and Wave 4 Packed Ragged Prefill modes; all 6 configurations missed only the identical no-CoT mental arithmetic prompt `2^12 - 96` in Q4_K_M.)*
+
+---
+
+## 5. Wave 4 Side-by-Side Upgrades on RTX 5090 (32 GB, Driver 595.71.05)
+
+### 5.1 Long-Context Needle-in-a-Haystack Acceleration (Wave 3 vs Wave 4)
+
+| Context | KV Format | Prompt Tokens | Wave 3 TTFT | **Wave 4 TTFT** | TTFT Speedup | Wave 3 Decode | **Wave 4 Decode** | Decode Speedup | Peak VRAM | Recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `256K` | `FP8_64` | `256,086` | `47.0 s` | **`26.4 s`** | **`1.78×`** | `131.9 tok/s` | **`192.1 tok/s`** | **`1.46×`** | `28,498 MiB` | **PASS** |
+| `256K` | `NF4_64` | `256,086` | `47.4 s` | **`26.8 s`** | **`1.77×`** | `144.6 tok/s` | **`177.2 tok/s`** | **`1.23×`** | `27,136 MiB` | **PASS** |
+| `512K` | `FP8_64` | `512,086` | `121.4 s` | **`58.7 s`** | **`2.07×`** | `78.7 tok/s` | **`155.6 tok/s`** | **`1.98×`** | `32,036 MiB` | **PASS** |
+| `512K` | `NF4_64` | `512,086` | `122.4 s` | **`59.7 s`** | **`2.05×`** | `93.4 tok/s` | **`131.8 tok/s`** | **`1.41×`** | `29,266 MiB` | **PASS** |
+| **`1M`** | **`NF4_64`** | **`1,000,089`** | `540.3 s` | **`172.9 s`** | **`3.12×`** | `61.1 tok/s` | **`128.3 tok/s`** | **`2.10×`** | **`31,894 MiB`** | **PASS** |
+
+### 5.2 Packed Ragged Batch Prefill (`POST /v1/decide` & HTTP `C=32/64`, Zero-Env-Var)
+
+| Workload (RTX 5090 32 GB, `FP8_64 + GDN BF16`) | Wave 3 (Serial Prefill) | **Wave 4 (Packed Ragged)** | Speedup |
+|---|---:|---:|---:|
+| `POST /v1/decide` Short (`131 tok`, `99` hit, `C=16`) | `197,300/hr` (`54.8/s`) | **`556,790/hr`** (`154.7/s`) | **`2.82×`** |
+| `POST /v1/decide` Short (`131 tok`, `99` hit, `C=32`) | — | **`614,625/hr`** (`170.7/s`) | **`3.12×`** |
+| **`POST /v1/decide` Short (`131 tok`, `99` hit, `C=64`)** | — | **`674,902/hr`** (`187.5/s`) | **`3.42×`** |
+| `POST /v1/decide` 2.9K Rubric (`98.9%` hit, `C=16`) | `155,159/hr` (`43.1/s`) | **`470,302/hr`** (`130.6/s`) | **`3.03×`** |
+| **`POST /v1/decide` 2.9K Rubric (`98.9%` hit, `C=32`)** | — | **`538,293/hr`** (`149.5/s`) | **`3.47×`** |
+| `POST /v1/decide` System-2 `<think>` Cascade | `8/8` (`100%`) | **`8/8` (`100%`)** | Parity |
+| HTTP Chat `C=32, temp=0.0` (Agg E2E / Avg TTFT) | `1,792.3 E2E` | **`2,199.3 E2E`** (`63.2 ms` TTFT) | **`+22.7%`** |
+| HTTP Chat `C=64, temp=0.0` (Agg E2E / Agg Dec / TTFT) | `2,475.5 E2E` | **`3,256.1 E2E`** (`3,565.4` dec, `115.8 ms`) | **`+31.5%`** |
+| HTTP Chat `C=64, temp=0.7` (Agg E2E / Agg Dec / TTFT) | `2,202.0 E2E` | **`2,690.6 E2E`** (`2,899.9` dec, `117.0 ms`) | **`+22.2%`** |
+
+### 5.3 DFlash2 `temp > 0` Sharpened-TopK Full $p/q$ Rejection Sampling (3-Prompt Avg, `max_tokens=256`, 100% Lossless)
+
+| Sampling Regime (`C=1`, DFlash2 + FP8 KV) | Wave 3 One-Hot (`PQ=0`) | **Wave 4 Sharpened-TopK $p/q$** | Gain vs Wave 3 |
+|---|---:|---:|---:|
+| `temp=1.0, top_p=0.95, top_k=20` (Qwen4 Official, 3-prompt avg) | `394.3 tok/s` (`[417.8, 337.4, 427.6]`) | **`433.8 tok/s`** (`[457.6, 386.1, 457.6]`, `s=0.35, k=3`) | **`+10.0%`** (all 3 prompts faster!) |
+| `temp=0.7, top_p=0.8, top_k=20` (3-prompt avg / Python code peak) | `422.1 tok/s` (peak `444.4`) | **`424.2 tok/s`** (peak **`506.8 tok/s`**, `s=0.55, k=4`) | **`+14.0%`** on code |

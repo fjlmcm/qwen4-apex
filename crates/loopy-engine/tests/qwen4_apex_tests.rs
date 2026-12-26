@@ -1,6 +1,11 @@
 #![cfg(not(target_os = "macos"))]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+// Serialize GPU tests within this process: shared device-wide cuBLAS/MMQ scratch
+// (`g_cublas_states[dev]`) is designed for single-worker-per-GPU serving, not concurrent
+// multi-stream Rust test threads on the same GPU.
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use loopy_core::{greedy_argmax, CpuQwen4Model, CpuQwen4State, SamplingParams};
 use loopy_cuda::qwen4_apex::{
@@ -54,6 +59,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn test_qwen4_apex_compact_kv_fp16_fp8_nf4_and_ring_parity() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let spec = qwen4_shaped_mini_spec();
     let bytes = build_mini_qwen4_gguf(&spec);
     let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("build mini qwen4"));
@@ -135,6 +141,7 @@ fn test_qwen4_apex_compact_kv_fp16_fp8_nf4_and_ring_parity() {
 
 #[test]
 fn test_qwen4_apex_batch_c32_paged_kv_gdn_bf16_and_gpu_l2_sampling() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let spec = qwen4_shaped_mini_spec();
     let bytes = build_mini_qwen4_gguf(&spec);
     let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("build mini qwen4"));
@@ -280,6 +287,7 @@ fn test_qwen4_apex_batch_c32_paged_kv_gdn_bf16_and_gpu_l2_sampling() {
 
 #[test]
 fn test_qwen4_apex_temp_gt_0_lossless_spec_and_decide_prefix_cache() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let spec = qwen4_shaped_mini_spec();
     let bytes = build_mini_qwen4_gguf(&spec);
     let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("build mini qwen4"));
@@ -403,5 +411,450 @@ fn test_qwen4_apex_temp_gt_0_lossless_spec_and_decide_prefix_cache() {
     assert_eq!(
         step_cas.slot_tokens[0].1, step_ref.slot_tokens[0].1,
         "cascade backup/restore must produce exact same next token as fresh prefill!"
+    );
+}
+
+#[test]
+fn test_qwen4_apex_wave4_packed_prefill_parity_fp32_and_bf16_gdn() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let spec = qwen4_shaped_mini_spec();
+    let bytes = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("build mini qwen4"));
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("weights"));
+
+    // 10 varying-length prompts spanning short dense (3, 7, 15) and sparse QSA (25, 37, 43).
+    let lens = [3usize, 7, 15, 25, 37, 43, 11, 29, 19, 33];
+    let prompts: Vec<Vec<u32>> = lens
+        .iter()
+        .enumerate()
+        .map(|(s, &len)| {
+            (0..len)
+                .map(|i| ((i * 13 + s * 17 + 7) % (spec.vocab_size - 8)) as u32)
+                .collect()
+        })
+        .collect();
+
+    for gdn_bf16 in [false, true] {
+        let opts = Qwen4BatchOptions {
+            kv_bits: Qwen4KvBits::Fp16,
+            mega_pool: false,
+            max_ctx: 512,
+            gdn_bf16,
+            prefix_cache_entries: 4,
+        };
+        let mut eng_serial = BatchQwen4Engine::from_weights_with_options(
+            Arc::clone(&weights),
+            BatchEngineConfig {
+                max_batch: 16,
+                initial_full_kv_capacity: 256,
+                ..BatchEngineConfig::default()
+            },
+            opts.clone(),
+        )
+        .expect("serial eng");
+        let mut eng_packed = BatchQwen4Engine::from_weights_with_options(
+            Arc::clone(&weights),
+            BatchEngineConfig {
+                max_batch: 16,
+                initial_full_kv_capacity: 256,
+                ..BatchEngineConfig::default()
+            },
+            opts,
+        )
+        .expect("packed eng");
+
+        let mut serial_first = Vec::with_capacity(prompts.len());
+        for (s, p) in prompts.iter().enumerate() {
+            let pf = eng_serial
+                .prefill_slot(s, p, 64, SamplingMode::Greedy)
+                .expect("serial pf");
+            serial_first.push(pf.next_token_id);
+        }
+
+        let reqs: Vec<(usize, &[u32], usize)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(s, p)| (s, p.as_slice(), 0usize))
+            .collect();
+        // Force multi-wave packed prefill with chunk_size = 64 across 222 total tokens!
+        let packed_first = eng_packed
+            .prefill_slots_packed_greedy(&reqs, 64)
+            .expect("packed pf");
+        assert_eq!(
+            packed_first, serial_first,
+            "packed prefill first tokens must match serial (gdn_bf16={gdn_bf16})"
+        );
+
+        // Verify recurrent GDN + PLE + Paged QSA KV states match across 6 decode steps!
+        let mut act_s: Vec<(usize, u32)> = serial_first.iter().copied().enumerate().collect();
+        let mut act_p: Vec<(usize, u32)> = packed_first.iter().copied().enumerate().collect();
+        for step in 0..6 {
+            let out_s = eng_serial.step_batch(&act_s).expect("step s");
+            let out_p = eng_packed.step_batch(&act_p).expect("step p");
+            assert_eq!(
+                out_p.slot_tokens, out_s.slot_tokens,
+                "packed vs serial decode mismatch at step {step} (gdn_bf16={gdn_bf16})"
+            );
+            act_s = out_s.slot_tokens;
+            act_p = out_p.slot_tokens;
+        }
+    }
+}
+
+#[test]
+fn test_qwen4_apex_wave4_pq_rejection_sampling_exact_distribution() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use loopy_cuda::qwen4_apex as q4a;
+    use loopy_cuda::{CudaDevice, CudaStream};
+
+    let dev = CudaDevice::new(0).expect("cuda dev");
+    let stream = CudaStream::new().expect("stream");
+    let vocab = 256usize;
+    let k_draft = 1usize;
+    let temp = 0.85f32;
+
+    // Construct non-trivial target logits p and slightly shifted draft logits q.
+    let mut target_logits = vec![0.0f32; (k_draft + 1) * vocab];
+    let mut draft_logits = vec![0.0f32; k_draft * vocab];
+    for r in 0..vocab {
+        let base = if r < 16 {
+            3.2 - 0.25 * (r as f32) + ((r * 7) % 5) as f32 * 0.12
+        } else {
+            -2.0 - 0.01 * (r as f32)
+        };
+        target_logits[r] = base;
+        target_logits[vocab + r] = base;
+        // Shifted draft distribution (some tokens over-estimated, some under-estimated)
+        let shift = if r % 2 == 0 { 0.35 } else { -0.30 };
+        draft_logits[r] = base + shift;
+    }
+
+    // Exact target probability vector p (temp=0.85, top_p=1.0, top_k=0)
+    let softmax = |xs: &[f32], t: f32| -> Vec<f32> {
+        let mx = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let ws: Vec<f32> = xs.iter().map(|&x| ((x - mx) / t).exp()).collect();
+        let z: f32 = ws.iter().sum();
+        ws.into_iter().map(|w| w / z).collect()
+    };
+    let p_exact = softmax(&target_logits[..vocab], temp);
+    let q_full = softmax(&draft_logits[..vocab], temp);
+
+    // Sparse top-16 q (as produced by DFlash2)
+    let mut top16_ids: Vec<u32> = (0..16u32).collect();
+    let q_sparse_raw = softmax(&draft_logits[..16], temp);
+    let mut q_sparse_full = vec![0.0f32; vocab];
+    for (i, &id) in top16_ids.iter().enumerate() {
+        q_sparse_full[id as usize] = q_sparse_raw[i];
+    }
+
+    let d_target = dev.alloc_uninit(target_logits.len() * 4, Some("pq_tlog")).unwrap();
+    let d_draft = dev.alloc_uninit(draft_logits.len() * 4, Some("pq_dlog")).unwrap();
+    let d_qids = dev.alloc_uninit(16 * 4, Some("pq_qids")).unwrap();
+    let d_qprobs = dev.alloc_uninit(16 * 4, Some("pq_qprobs")).unwrap();
+    let d_param = dev
+        .alloc_uninit(std::mem::size_of::<Q4aSampleParam>(), Some("pq_param"))
+        .unwrap();
+    let d_dtok = dev.alloc_uninit(4, Some("pq_dtok")).unwrap();
+    let d_uacc = dev.alloc_uninit(8, Some("pq_uacc")).unwrap();
+    let d_udraw = dev.alloc_uninit(8, Some("pq_udraw")).unwrap();
+    let d_acc = dev.alloc_uninit(4, Some("pq_acc")).unwrap();
+    let d_draw = dev.alloc_uninit(8, Some("pq_draw")).unwrap();
+
+    d_target.upload_pod_async(&stream, &target_logits).unwrap();
+    d_draft.upload_pod_async(&stream, &draft_logits).unwrap();
+    d_qids.upload_pod_async(&stream, &top16_ids).unwrap();
+    d_qprobs.upload_pod_async(&stream, &q_sparse_raw).unwrap();
+    let sp = Q4aSampleParam {
+        temp,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_k: 0,
+        ..Q4aSampleParam::default()
+    };
+    d_param.upload_pod_async(&stream, &[sp]).unwrap();
+
+    // Test BOTH Mode A (SparseQ, DFlash2) and Mode B (FullLogits, MTP) via 8,000 Monte-Carlo draws!
+    let n_trials = 8_000usize;
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u = || -> f32 {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+
+    for (mode_name, is_sparse, q_ref) in [
+        ("SparseQ (DFlash2)", true, &q_sparse_full),
+        ("FullLogits (MTP)", false, &q_full),
+    ] {
+        let mut counts = vec![0usize; vocab];
+        let mut accepted_cnt = 0usize;
+        let expected_acc: f32 = p_exact
+            .iter()
+            .zip(q_ref.iter())
+            .map(|(&p, &q)| p.min(q))
+            .sum();
+
+        for _ in 0..n_trials {
+            // Sample draft token d ~ q_ref
+            let u_d = next_u();
+            let mut acc_q = 0.0f32;
+            let mut d_tok = 0u32;
+            for (r, &qr) in q_ref.iter().enumerate() {
+                acc_q += qr;
+                if acc_q > u_d {
+                    d_tok = r as u32;
+                    break;
+                }
+            }
+            let u_a = [next_u(), 0.5f32];
+            let u_r = [next_u(), 0.5f32];
+            d_dtok.upload_pod_async(&stream, &[d_tok]).unwrap();
+            d_uacc.upload_pod_async(&stream, &u_a).unwrap();
+            d_udraw.upload_pod_async(&stream, &u_r).unwrap();
+
+            q4a::spec_verify_sample_pq(
+                &stream,
+                d_target.dev_ptr(),
+                1,
+                vocab as u32,
+                d_dtok.dev_ptr(),
+                if is_sparse { d_qids.dev_ptr() } else { 0 },
+                if is_sparse { d_qprobs.dev_ptr() } else { 0 },
+                if is_sparse { 16 } else { 0 },
+                if is_sparse { 0 } else { d_draft.dev_ptr() },
+                d_param.dev_ptr(),
+                d_uacc.dev_ptr(),
+                d_udraw.dev_ptr(),
+                0,
+                0,
+                0,
+                d_acc.dev_ptr(),
+                d_draw.dev_ptr(),
+            )
+            .unwrap();
+
+            let flag = d_acc.read_u32(&stream, 1).unwrap()[0];
+            let out_tok = if flag != 0 {
+                accepted_cnt += 1;
+                d_tok
+            } else {
+                d_draw.read_u32(&stream, 2).unwrap()[0]
+            };
+            counts[out_tok as usize] += 1;
+        }
+
+        let emp_acc = (accepted_cnt as f32) / (n_trials as f32);
+        assert!(
+            (emp_acc - expected_acc).abs() < 0.025,
+            "{mode_name}: emp_acc={emp_acc:.4} vs theoretical sum min(p,q)={expected_acc:.4}"
+        );
+
+        let mut l1 = 0.0f32;
+        let mut max_err = 0.0f32;
+        for r in 0..vocab {
+            let emp_p = (counts[r] as f32) / (n_trials as f32);
+            let err = (emp_p - p_exact[r]).abs();
+            l1 += err;
+            max_err = max_err.max(err);
+        }
+        assert!(
+            l1 < 0.08 && max_err < 0.02,
+            "{mode_name}: distribution mismatch vs exact target p! L1={l1:.4}, max_err={max_err:.4}"
+        );
+    }
+    top16_ids.clear();
+}
+
+#[test]
+fn test_qwen4_apex_wave4_tc_indexer_and_2pass_topk_long_context() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use loopy_cuda::qwen4_apex as q4a;
+    use loopy_cuda::{CudaDevice, CudaStream};
+
+    let dev = CudaDevice::new(0).expect("cuda dev");
+    let stream = CudaStream::new().expect("stream");
+
+    let n_tok = 64usize;
+    let n_heads = 4usize;
+    let hd = 128usize;
+    let kpool = 4usize;
+    let n_top_pool = 128usize;
+    let max_blocks = 8192usize; // > 4096 triggers BOTH Tensor-Core scorer AND 2-pass coarse 12-bit top-K!
+    let start_pos = (max_blocks - 16) * kpool; // n_complete in [8176 .. 8192]
+    let rope_dim = 64u32;
+    let rope_theta = 10_000_000.0f32;
+    let eps = 1e-6f32;
+
+    let mut q_host = vec![0.0f32; n_tok * n_heads * hd];
+    let mut q_norm = vec![1.0f32; hd];
+    let mut k_pool_f32 = vec![0.0f32; max_blocks * hd];
+    let mut k_pool_f16 = vec![0u16; max_blocks * hd];
+
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut next_f = || -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((rng >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    };
+    for v in &mut q_host {
+        *v = next_f();
+    }
+    for (i, v) in q_norm.iter_mut().enumerate() {
+        *v = 0.8 + 0.003 * (i as f32);
+    }
+    for b in 0..max_blocks {
+        for i in 0..hd {
+            let v = next_f() * 0.5;
+            let h = half::f16::from_f32(v);
+            k_pool_f16[b * hd + i] = h.to_bits();
+            k_pool_f32[b * hd + i] = h.to_f32();
+        }
+    }
+
+    let d_q = dev.alloc_uninit(q_host.len() * 4, Some("tc_q")).unwrap();
+    let d_qn = dev.alloc_uninit(q_norm.len() * 4, Some("tc_qn")).unwrap();
+    let d_kp = dev.alloc_uninit(k_pool_f16.len() * 2, Some("tc_kp")).unwrap();
+    let d_scores = dev.alloc_zeroed(n_tok * max_blocks * 4, Some("tc_sc")).unwrap();
+    let d_top = dev.alloc_zeroed(n_tok * n_top_pool * 4, Some("tc_top")).unwrap();
+
+    d_q.upload_pod_async(&stream, &q_host).unwrap();
+    d_qn.upload_pod_async(&stream, &q_norm).unwrap();
+    d_kp.upload_pod_async(&stream, &k_pool_f16).unwrap();
+
+    // 1. Run Tensor-Core FP16 MMA indexer score kernel!
+    q4a::qsa_indexer_score_paged(
+        &stream,
+        d_q.dev_ptr(),
+        d_qn.dev_ptr(),
+        d_kp.dev_ptr(),
+        0,
+        0,
+        0,
+        n_tok as u32,
+        n_heads as u32,
+        hd as u32,
+        kpool as u32,
+        n_top_pool as u32,
+        rope_dim,
+        rope_theta,
+        eps,
+        start_pos as u32,
+        0,
+        0,
+        0,
+        0,
+        max_blocks as u32,
+        d_scores.dev_ptr(),
+    )
+    .unwrap();
+
+    // 2. Run 2-pass vectorized coarse 12-bit histogram select_topk on n_complete > 4096!
+    q4a::qsa_indexer_select_topk(
+        &stream,
+        d_scores.dev_ptr(),
+        n_tok as u32,
+        kpool as u32,
+        n_top_pool as u32,
+        max_blocks as u32,
+        start_pos as u32,
+        0,
+        0,
+        0,
+        d_top.dev_ptr(),
+    )
+    .unwrap();
+
+    let gpu_scores = d_scores.read_f32(&stream, n_tok * max_blocks).unwrap();
+    let gpu_top_u32 = d_top.read_u32(&stream, n_tok * n_top_pool).unwrap();
+
+    // Verify Tensor-Core scores against CPU reference on sampled rows (0, 7, 15, 16, 31, 63).
+    let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
+    for &tok in &[0usize, 7, 15, 16, 31, 63] {
+        let pos = start_pos + tok;
+        let n_complete = ((pos + 1) / kpool).min(max_blocks);
+        // Compute CPU RMSNorm + partial iMRoPE for all 4 heads
+        let mut q_rot = vec![0.0f32; n_heads * hd];
+        for h in 0..n_heads {
+            let src = &q_host[(tok * n_heads + h) * hd..(tok * n_heads + h + 1) * hd];
+            let sq: f32 = src.iter().map(|&x| x * x).sum();
+            let inv = 1.0f32 / (sq / (hd as f32) + eps).sqrt();
+            let dst = &mut q_rot[h * hd..(h + 1) * hd];
+            for i in 0..hd {
+                dst[i] = src[i] * inv * q_norm[i];
+            }
+            let half = (rope_dim / 2) as usize;
+            for j in 0..half {
+                let inv_freq = 1.0f32 / rope_theta.powf(2.0 * (j as f32) / (rope_dim as f32));
+                let ang = (pos as f32) * inv_freq;
+                let (s, c) = ang.sin_cos();
+                let x0 = dst[j];
+                let x1 = dst[j + half];
+                dst[j] = x0 * c - x1 * s;
+                dst[j + half] = x0 * s + x1 * c;
+            }
+        }
+
+        let mut max_err = 0.0f32;
+        for b in 0..n_complete {
+            let kb = &k_pool_f32[b * hd..(b + 1) * hd];
+            let mut tot = 0.0f32;
+            for h in 0..n_heads {
+                let qh = &q_rot[h * hd..(h + 1) * hd];
+                let dot: f32 = qh.iter().zip(kb.iter()).map(|(&a, &k)| a * k).sum();
+                tot += dot.max(0.0);
+            }
+            let expected = tot * inv_sqrt_d;
+            let got = gpu_scores[tok * max_blocks + b];
+            max_err = max_err.max((got - expected).abs());
+        }
+        assert!(
+            max_err < 3e-2,
+            "TC indexer tok={tok} max_abs_diff={max_err} exceeds FP16 tolerance!"
+        );
+
+        // Verify 2-pass coarse 12-bit top-K matches CPU exact ascending-index tie-broken top-K bit-for-bit!
+        let row_sc = &gpu_scores[tok * max_blocks..tok * max_blocks + n_complete];
+        let mut pairs: Vec<(u32, usize)> = row_sc
+            .iter()
+            .enumerate()
+            .map(|(b, &s)| (if s > 0.0 { s.to_bits() } else { 0u32 }, b))
+            .collect();
+        pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut expected_top: Vec<u32> = pairs[..n_top_pool].iter().map(|&(_, b)| b as u32).collect();
+        expected_top.sort_unstable(); // Kernel emits in ascending block index order!
+        let got_top = &gpu_top_u32[tok * n_top_pool..(tok + 1) * n_top_pool];
+        assert_eq!(
+            got_top,
+            expected_top.as_slice(),
+            "2-pass coarse 12-bit top-K must be 100% bit-exact for tok={tok} (n_complete={n_complete})"
+        );
+    }
+
+    // 3. Pathological all-identical scores stress test (> 4096 ties -> fallback must stay bit-exact!).
+    let all_same = vec![1.5f32; max_blocks];
+    d_scores.upload_pod_async(&stream, &all_same).unwrap();
+    q4a::qsa_indexer_select_topk(
+        &stream,
+        d_scores.dev_ptr(),
+        1,
+        kpool as u32,
+        n_top_pool as u32,
+        max_blocks as u32,
+        (max_blocks * kpool - 1) as u32,
+        0,
+        0,
+        0,
+        d_top.dev_ptr(),
+    )
+    .unwrap();
+    let tie_top = d_top.read_u32(&stream, n_top_pool).unwrap();
+    let expected_tie: Vec<u32> = (0..n_top_pool as u32).collect();
+    assert_eq!(
+        tie_top, expected_tie,
+        "all-tie >4096 fallback must pick ascending blocks 0..n_top_pool bit-for-bit!"
     );
 }

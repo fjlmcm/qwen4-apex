@@ -110,12 +110,28 @@ typedef struct {
     uint32_t pad;
 } Q4DfSelectArgs;
 
+typedef struct {
+    float temp;
+    float top_p;
+    float min_p;
+    uint32_t top_k;
+    float u_draft[16];    // per-position uniform RNG draws in [0, 1)
+} Q4DfSampleInput;
+
+typedef struct {
+    Q4DfSelectArgs base;
+    uint64_t sample_in;      // const Q4DfSampleInput* on device
+    uint64_t out_cand_ids;   // uint32_t [n_draft][16] on device
+    uint64_t out_cand_probs; // float [n_draft][16] on device (normalized sum = 1)
+} Q4DfSelectSampledArgs;
+
 int32_t loopy_cuda_q4df_embed(uint64_t stream, const Q4DfEmbedArgs* args);
 int32_t loopy_cuda_q4df_tap_concat(uint64_t stream, const Q4DfTapConcatArgs* args);
 int32_t loopy_cuda_q4df_ctx_kv_store(uint64_t stream, const Q4DfCtxStoreArgs* args);
 int32_t loopy_cuda_q4df_grouped_conv(uint64_t stream, const Q4DfConvArgs* args);
 int32_t loopy_cuda_q4df_attn(uint64_t stream, const Q4DfAttnArgs* args);
 int32_t loopy_cuda_q4df_select(uint64_t stream, const Q4DfSelectArgs* args);
+int32_t loopy_cuda_q4df_select_sampled(uint64_t stream, const Q4DfSelectSampledArgs* args);
 
 #ifdef __cplusplus
 }

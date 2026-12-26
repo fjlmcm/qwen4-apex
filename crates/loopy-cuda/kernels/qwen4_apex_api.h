@@ -295,6 +295,118 @@ int32_t loopy_cuda_q4a_copy_qsa_page(
     uint64_t page_bytes
 );
 
+// 10. GPU L2 Full-Distribution (p/q) Lossless Speculative Rejection Sampling.
+// Supports Mode A (sparse top-K q: q_cand_ids + q_cand_probs + q_cand_k <= 64, e.g. DFlash2),
+// Mode B (full-vocab draft_logits [k_draft, vocab], e.g. MTP blk.40), or Mode C (one-hot fallback).
+int32_t loopy_cuda_q4a_spec_verify_sample_pq(
+    uint64_t stream,
+    uint64_t target_logits,     // [k_draft + 1, vocab] f32
+    uint32_t k_draft,
+    uint32_t vocab,
+    uint64_t draft_tokens,      // [k_draft] u32
+    uint64_t q_cand_ids,        // optional [k_draft, q_cand_k] u32 (0 = unused)
+    uint64_t q_cand_probs,      // optional [k_draft, q_cand_k] f32 (0 = unused)
+    uint32_t q_cand_k,          // <= 64 (0 = unused)
+    uint64_t draft_logits,      // optional [k_draft, vocab] f32 (0 = unused)
+    uint64_t param,             // 1x Q4aSampleParam
+    uint64_t u_acc,             // [k_draft] f32 in [0, 1)
+    uint64_t u_draw,            // [k_draft + 1] f32 in [0, 1)
+    uint64_t logit_masks,       // optional [k_draft + 1, mask_stride] u32 or 0
+    uint32_t mask_stride,
+    uint64_t hist_tokens,
+    uint64_t out_accept_flags,  // [k_draft] u32
+    uint64_t out_draw_tokens    // [k_draft + 1] u32
+);
+
+// 10b. 1-thread GPU state advance after MTP sampled draft token.
+int32_t loopy_cuda_q4a_mtp_advance_state(
+    uint64_t stream,
+    uint64_t state,             // DeviceStepState*
+    uint64_t sampled_tok_ptr,   // const uint32_t* (1 elem)
+    uint32_t step_idx
+);
+
+// 11. Packed Ragged Batch Prefill Kernels (pack B multi-token slots into ONE 40-layer pass!).
+int32_t loopy_cuda_q4a_ple_dilated_conv1d_add_ragged(
+    uint64_t stream,
+    uint64_t normed,            // [n_tok, channels] f32
+    uint64_t gated,             // [n_tok, channels] f32
+    uint64_t conv_w_f16,        // [channels, conv_kernel] f16
+    uint64_t ple_conv_state,    // [max_slots, batch_state_stride] f32
+    uint64_t seg_slots,         // [n_segs] u32
+    uint64_t seg_offsets,       // [n_segs + 1] u32
+    uint32_t n_segs,
+    uint32_t channels,
+    uint32_t conv_kernel,
+    uint32_t dilation,
+    uint64_t batch_state_stride,
+    uint64_t res_hc             // [n_tok, channels] f32 in-place
+);
+
+int32_t loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
+    uint64_t stream,
+    uint64_t qkv_in,            // [n_tok, qkv_stride] f32
+    uint32_t qkv_stride,
+    uint64_t conv_w,            // [conv_ch, conv_kernel] f32
+    uint64_t conv_state,        // [max_slots, batch_state_stride] f32
+    uint64_t seg_slots,         // [n_segs] u32
+    uint64_t seg_offsets,       // [n_segs + 1] u32
+    uint32_t n_segs,
+    uint32_t h_k,
+    uint32_t h_v,
+    uint32_t head_k_dim,
+    uint32_t head_v_dim,
+    uint32_t conv_kernel,
+    float eps,
+    uint64_t batch_state_stride,
+    uint64_t q_out,
+    uint64_t k_out,
+    uint64_t v_out
+);
+
+int32_t loopy_cuda_q4a_gdn_prefill_ragged(
+    uint64_t stream,
+    uint64_t q,
+    uint64_t k,
+    uint64_t v,
+    uint64_t g,
+    uint64_t beta,
+    uint64_t ssm_state,         // [max_slots, batch_state_stride] f32 or bf16
+    uint32_t gdn_bf16,          // 0 = f32 state, 1 = bf16 state
+    uint64_t seg_slots,         // [n_segs] u32
+    uint64_t seg_offsets,       // [n_segs + 1] u32
+    uint32_t n_segs,
+    uint32_t n_tok,
+    uint32_t h_k,
+    uint32_t h_v,
+    uint64_t batch_state_stride,
+    uint64_t out,
+    uint64_t z,
+    uint32_t z_stride,
+    uint32_t z_offset,
+    uint64_t ssm_norm,
+    float eps
+);
+
+int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
+    uint64_t stream,
+    uint64_t k_raw_in,          // [n_tok, indexer_head_dim] f32
+    uint64_t indexer_k_norm,    // [indexer_head_dim] f32
+    uint64_t k_raw_ring,        // [max_slots, 32, indexer_head_dim] f32
+    uint64_t k_pool_pages,      // [num_pages, 64, indexer_head_dim] f16
+    uint64_t page_table,        // [max_slots, max_pages] u32
+    uint32_t max_pages,
+    uint64_t seg_slots,         // [n_segs] u32
+    uint64_t seg_offsets,       // [n_segs + 1] u32
+    uint64_t seg_start_pos,     // [n_segs] u32
+    uint32_t n_segs,
+    uint32_t indexer_head_dim,
+    uint32_t kpool,
+    uint32_t rope_dim,
+    float rope_theta,
+    float eps
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -103,11 +103,23 @@ pub struct RuntimeOpts {
     /// Tier-2 Pinned Host DRAM Radix KV Cache capacity in GiB for Muse Glimmer (`0` = disabled; falls back to `LOOPY_GLIMMER_HOST_KV_GB`).
     #[arg(long, value_name = "GB")]
     pub kv_host_cache_gb: Option<f32>,
+
+    /// Optional standalone Qwen4 PLE / engram table GGUF override (e.g., Unsloth `engram-Q8_0.gguf_file` or `engram-BF16.gguf_file`; falls back to `LOOPY_QWEN4_PLE`).
+    #[arg(long, value_name = "PATH")]
+    pub ple: Option<std::path::PathBuf>,
 }
 
 impl RuntimeOpts {
     pub fn draft_shortlist_or(&self, default: usize) -> usize {
         self.draft_shortlist.unwrap_or(default)
+    }
+
+    pub fn resolved_ple(&self) -> Option<std::path::PathBuf> {
+        self.ple.clone().or_else(|| {
+            std::env::var_os("LOOPY_QWEN4_PLE")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
     }
 
     /// Errors if `--kv-offload` was given for an engine that has no K/V offload.
@@ -136,6 +148,7 @@ impl Default for RuntimeOpts {
             mega_pool: false,
             lora: Vec::new(),
             kv_host_cache_gb: None,
+            ple: None,
         }
     }
 }
@@ -291,7 +304,7 @@ impl LoadedRuntime {
 
 /// Detects model architecture family from GGUF `general.architecture`.
 pub fn detect_model_arch(model_path: &Path) -> anyhow::Result<ModelArch> {
-    let gguf = GgufFile::open(model_path)?;
+    let gguf = GgufFile::open_primary_header(model_path)?;
     Ok(detect_architecture(&gguf)?)
 }
 
@@ -348,7 +361,12 @@ impl LoadedQwen4Runtime {
     ) -> anyhow::Result<Self> {
         let t0 = Instant::now();
         let device = Device::system_default()?;
-        let weights = Arc::new(Qwen4Weights::load_from_gguf(device, model_path)?);
+        let ple_path = opts.resolved_ple();
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_with_ple(
+            device,
+            model_path,
+            ple_path.as_deref(),
+        )?);
         let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
         let kv_cap = ctx_size
             .or_else(|| std::env::var("LOOPY_QWEN4_KV_CAP").ok().and_then(|v| v.trim().parse::<usize>().ok()))

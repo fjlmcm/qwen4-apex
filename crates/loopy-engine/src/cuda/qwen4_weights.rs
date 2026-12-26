@@ -262,8 +262,15 @@ impl Qwen4MatrixWeight {
                 p2: 0,
                 p3: 0,
             }),
+            Self::BF16 { view, .. } => Ok(CudaQwen4MoeWeightView {
+                qtype: CudaQuantType::BF16,
+                p0: view.dev_ptr(),
+                p1: 0,
+                p2: 0,
+                p3: 0,
+            }),
             other => Err(EngineError::Unsupported(format!(
-                "Qwen4 routed MoE experts require Q4_K/Q6_K/Q8_0/Q4_0, got {:?}",
+                "Qwen4 routed MoE experts require Q4_K/Q6_K/Q8_0/Q4_0/BF16, got {:?}",
                 other.qtype()
             ))),
         }
@@ -273,6 +280,7 @@ impl Qwen4MatrixWeight {
         match self {
             Self::Q8_0(p) => Some((CudaQuantType::Q8_0, p.qs.dev_ptr(), p.scales.dev_ptr())),
             Self::Q4_0(p) => Some((CudaQuantType::Q4_0, p.qs.dev_ptr(), p.scales.dev_ptr())),
+            Self::BF16 { view, .. } => Some((CudaQuantType::BF16, view.dev_ptr(), 0)),
             _ => None,
         }
     }
@@ -463,17 +471,20 @@ struct Qwen4Uploader {
     raw_scratch: Option<Arc<CudaBuffer>>,
     owned_bufs: Vec<Arc<CudaBuffer>>,
     vram_bytes: u64,
-    mmap_file_backed: bool,
-    ple_range: Option<Range<usize>>,
+    shard_file_backed: Vec<bool>,
+    ple_loc: Option<(usize, Range<usize>)>,
 }
 
 impl Qwen4Uploader {
     fn new(device: CudaDevice, gguf: &GgufFile) -> Result<Self> {
         let stream = CudaStream::new()?;
-        let mmap_file_backed = is_file_backed_mmap(gguf.raw_bytes());
-        let ple_range = gguf.tensor("per_layer_token_embd.weight").map(|info| {
-            let start = info.abs_offset(gguf.data_offset());
-            start..start.saturating_add(info.byte_size)
+        let shard_file_backed: Vec<bool> = (0..gguf.shard_count())
+            .map(|i| is_file_backed_mmap(gguf.shard_raw_bytes(i)))
+            .collect();
+        let ple_loc = gguf.tensor("per_layer_token_embd.weight").map(|info| {
+            let sidx = gguf.tensor_shard_index(info);
+            let start = gguf.tensor_abs_offset(info);
+            (sidx, start..start.saturating_add(info.byte_size))
         });
         Ok(Self {
             device,
@@ -482,19 +493,23 @@ impl Qwen4Uploader {
             raw_scratch: None,
             owned_bufs: Vec::new(),
             vram_bytes: 0,
-            mmap_file_backed,
-            ple_range,
+            shard_file_backed,
+            ple_loc,
         })
     }
 
     fn evict_tensor_pages(&self, gguf: &GgufFile, raw: &[u8]) {
-        if self.mmap_file_backed {
-            evict_uploaded_tensor_pages(
-                gguf.raw_bytes(),
-                raw,
-                self.ple_range.as_ref(),
-                self.mmap_file_backed,
-            );
+        for (sidx, &backed) in self.shard_file_backed.iter().enumerate() {
+            if !backed {
+                continue;
+            }
+            let keep = self
+                .ple_loc
+                .as_ref()
+                .and_then(|(ps, r)| if *ps == sidx { Some(r) } else { None });
+            if evict_uploaded_tensor_pages(gguf.shard_raw_bytes(sidx), raw, keep, true) > 0 {
+                break;
+            }
         }
     }
 
@@ -1175,13 +1190,31 @@ impl Qwen4Uploader {
             };
 
             let merged_ba_name = format!("blk.{layer_idx}.ssm_beta_alpha.weight");
-            let beta_alpha = if gguf.tensor(&merged_ba_name).is_some() {
-                Qwen4GdnBetaAlpha::Merged(self.upload_matrix_2d(
-                    gguf,
-                    &merged_ba_name,
-                    d,
-                    2 * h_v,
-                )?)
+            let beta_alpha = if let Some(ba_info) = gguf.tensor(&merged_ba_name) {
+                if ba_info.dims[0] as usize != d || ba_info.dims[1] as usize != 2 * h_v {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "tensor '{merged_ba_name}' dims {:?} != [{d}, {}]",
+                        ba_info.dims,
+                        2 * h_v
+                    )));
+                }
+                // Keep tiny ssm_beta_alpha ([2048, 64] = 512 KiB/layer, 15 MiB total) in exact F32
+                // so all fused GDN conv+beta_alpha and MTP tree3 kernels fire even on Unsloth/bartowski
+                // Q8_0 / UD-Q6_K_XL / UD-Q8_K_XL quants where it is stored as Q8_0 or BF16.
+                let mat = if ba_info.ggml_type == GgmlType::F32 {
+                    self.upload_matrix_2d(gguf, &merged_ba_name, d, 2 * h_v)?
+                } else {
+                    let f32s = gguf.dequantize_tensor(&merged_ba_name)?;
+                    let view = self.upload_f32_slice(&f32s, &merged_ba_name)?;
+                    let byte_size = std::mem::size_of_val(f32s.as_slice());
+                    Qwen4MatrixWeight::F32 {
+                        view,
+                        n_rows: 2 * h_v,
+                        n_cols: d,
+                        byte_size,
+                    }
+                };
+                Qwen4GdnBetaAlpha::Merged(mat)
             } else {
                 let beta = self.upload_matrix_2d(
                     gguf,
@@ -1512,7 +1545,15 @@ impl Qwen4Uploader {
 
 impl Qwen4Weights {
     pub fn load_from_gguf(device: CudaDevice, path: impl AsRef<Path>) -> Result<Self> {
-        let gguf = Arc::new(GgufFile::open(path)?);
+        Self::load_from_gguf_with_ple(device, path, None)
+    }
+
+    pub fn load_from_gguf_with_ple(
+        device: CudaDevice,
+        path: impl AsRef<Path>,
+        ple_path: Option<&Path>,
+    ) -> Result<Self> {
+        let gguf = Arc::new(GgufFile::open_with_ple(path, ple_path)?);
         Self::load_from_gguf_file(device, gguf)
     }
 
@@ -1635,27 +1676,45 @@ impl Qwen4Weights {
         // Ensure all repack kernels complete before dropping raw_scratch.
         up.stream.synchronize()?;
 
-        // Evict dead GPU-weight mmap pages from Linux page cache and keep the host-resident
-        // PLE table warm + MADV_RANDOM so 23 GiB RAM hosts suffer zero NVMe page faults.
+        // Evict dead GPU-weight mmap pages from Linux page cache across ALL shards and keep
+        // the host-resident PLE table warm + MADV_RANDOM so host RAM suffers zero NVMe thrashing.
         let mut ple_gpu = None;
-        if let Some(ple_range) = up.ple_range.clone() {
-            let t_opt = std::time::Instant::now();
-            let fadv_evicted = if let Some(file) = gguf.backing_file() {
-                evict_file_cache_outside(file, gguf.file_len(), ple_range.clone())
+        let t_opt = std::time::Instant::now();
+        let mut fadv_evicted = 0usize;
+        let mut madv_evicted = 0usize;
+        let mut warmed_bytes = 0usize;
+        for sidx in 0..gguf.shard_count() {
+            let shard_raw = gguf.shard_raw_bytes(sidx);
+            let is_ple_shard = up.ple_loc.as_ref().is_some_and(|(ps, _)| *ps == sidx);
+            if is_ple_shard {
+                let ple_range = up.ple_loc.as_ref().unwrap().1.clone();
+                if let Some(file) = gguf.shard_file(sidx) {
+                    fadv_evicted += evict_file_cache_outside(file, shard_raw.len(), ple_range.clone());
+                }
+                let rep = optimize_mmap_for_host_table(shard_raw, ple_range);
+                madv_evicted += rep.evicted_bytes;
+                warmed_bytes += rep.warmed_bytes;
             } else {
-                0
-            };
-            let rep = optimize_mmap_for_host_table(gguf.raw_bytes(), ple_range.clone());
+                if let Some(file) = gguf.shard_file(sidx) {
+                    fadv_evicted += evict_file_cache_outside(file, shard_raw.len(), 0..0);
+                }
+                if up.shard_file_backed[sidx] {
+                    madv_evicted += evict_uploaded_tensor_pages(shard_raw, shard_raw, None, true);
+                }
+            }
+        }
+        if let Some((ple_shard_idx, ple_range)) = up.ple_loc.clone() {
             if std::env::var_os("LOOPY_VERBOSE").is_some() {
                 eprintln!(
-                    "[loopy] mmap optimize {:.2}s (fadvise {:.1} GiB, madvise {:.1} GiB, warmed {:.1} GiB)",
+                    "[loopy] mmap optimize {:.2}s (shards={}, fadvise {:.1} GiB, madvise {:.1} GiB, warmed {:.1} GiB)",
                     t_opt.elapsed().as_secs_f64(),
+                    gguf.shard_count(),
                     fadv_evicted as f64 / (1u64 << 30) as f64,
-                    rep.evicted_bytes as f64 / (1u64 << 30) as f64,
-                    rep.warmed_bytes as f64 / (1u64 << 30) as f64
+                    madv_evicted as f64 / (1u64 << 30) as f64,
+                    warmed_bytes as f64 / (1u64 << 30) as f64
                 );
             }
-            ple_gpu = Self::try_pin_ple(&mut up, &gguf, &config, ple_range);
+            ple_gpu = Self::try_pin_ple(&mut up, &gguf, &config, ple_shard_idx, ple_range);
         }
 
         Ok(Self {
@@ -1766,6 +1825,7 @@ impl Qwen4Weights {
         up: &mut Qwen4Uploader,
         gguf: &GgufFile,
         config: &Qwen4Config,
+        ple_shard_idx: usize,
         ple_range: Range<usize>,
     ) -> Option<Qwen4PleGpu> {
         if std::env::var("LOOPY_QWEN4_PLE_GPU").is_ok_and(|v| v == "0") {
@@ -1773,9 +1833,13 @@ impl Qwen4Weights {
         }
         let table = gguf.tensor("per_layer_token_embd.weight")?;
         let ggml_type = match table.ggml_type {
-            GgmlType::F32 | GgmlType::F16 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
-                table.ggml_type as i32
-            }
+            GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::BF16
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q8_0
+            | GgmlType::IQ4_NL => table.ggml_type as i32,
             _ => return None,
         };
         if table.dims.len() < 2 || table.dims[0] as usize != config.ple_head_dim {
@@ -1803,7 +1867,7 @@ impl Qwen4Weights {
             None => 1.0,
         };
 
-        let raw = gguf.raw_bytes();
+        let raw = gguf.shard_raw_bytes(ple_shard_idx);
         let ps = 4096usize;
         let base = raw.as_ptr() as usize;
         let addr = base + ple_range.start;

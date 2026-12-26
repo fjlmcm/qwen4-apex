@@ -866,7 +866,7 @@ pub fn collect_models_report(dir: &Path) -> ModelsReport {
                 .unwrap_or("")
                 .to_string();
             let arch = if ext == "gguf" {
-                GgufFile::open(&path)
+                GgufFile::open_primary_header(&path)
                     .ok()
                     .and_then(|g| g.get_str("general.architecture").map(|s| s.to_string()))
             } else {

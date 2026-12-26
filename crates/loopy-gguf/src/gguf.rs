@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 
@@ -240,24 +240,174 @@ impl Backing {
     }
 }
 
-/// Zero-copy GGUF v3 reader backed by `memmap2::Mmap` or an owned byte buffer.
-pub struct GgufFile {
+struct GgufShard {
     backing: Backing,
     file: Option<File>,
+    data_offset: usize,
+}
+
+/// Zero-copy GGUF v3 reader backed by `memmap2::Mmap` or an owned byte buffer.
+///
+/// Transparently supports multi-shard split GGUFs (`split.count > 1`, e.g.,
+/// `*-00001-of-00002.gguf`) and optional standalone PLE/engram overlay files
+/// (via [`GgufFile::open_with_ple`]).
+pub struct GgufFile {
+    shards: Vec<GgufShard>,
     version: u32,
     alignment: usize,
-    data_offset: usize,
     metadata: HashMap<String, GgufValue>,
     tensors: Vec<TensorInfo>,
+    tensor_shards: Vec<usize>,
     tensor_index: HashMap<String, usize>,
+}
+
+/// Parses a llama.cpp-style split GGUF filename (`<prefix>-00001-of-00002.gguf`) and returns
+/// `(prefix, index_width, count_width, ext)` so sibling shards `2..=split_count` can be resolved.
+fn parse_split_filename(path: &Path) -> Option<(String, usize, usize, String)> {
+    let fname = path.file_name()?.to_str()?;
+    let (stem, ext) = fname.rsplit_once('.')?;
+    let (before_of, count_str) = stem.rsplit_once("-of-")?;
+    if count_str.is_empty() || !count_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, idx_str) = before_of.rsplit_once('-')?;
+    if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((
+        prefix.to_string(),
+        idx_str.len(),
+        count_str.len(),
+        ext.to_string(),
+    ))
+}
+
+fn split_sibling_path(
+    primary: &Path,
+    shard_idx_zero_based: u32,
+    split_count: u32,
+) -> Option<PathBuf> {
+    let (prefix, idx_w, cnt_w, ext) = parse_split_filename(primary)?;
+    let num = shard_idx_zero_based + 1;
+    let name = format!("{prefix}-{num:0idx_w$}-of-{split_count:0cnt_w$}.{ext}");
+    let parent = primary.parent().unwrap_or_else(|| Path::new(""));
+    Some(parent.join(name))
 }
 
 impl GgufFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_ple(path, None)
+    }
+
+    /// Opens only the primary GGUF file header/metadata without loading sibling split shards.
+    /// Useful for fast metadata/architecture detection before `--ple` overlay resolution.
+    pub fn open_primary_header(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_single(path.as_ref())
+    }
+
+    /// Opens a single-file or multi-shard split GGUF, optionally overlaying tensors from a
+    /// standalone PLE / engram GGUF file (such as Unsloth's `engram-Q8_0.gguf_file` or
+    /// `engram-BF16.gguf_file`).
+    ///
+    /// When `ple_path` is provided and the final split shard (e.g., `-00002-of-00002.gguf`) is
+    /// absent on disk, the missing final shard is skipped (matching `llama.cpp --ple` behavior)
+    /// and its `per_layer_token_embd.weight` is supplied by `ple_path`.
+    pub fn open_with_ple(path: impl AsRef<Path>, ple_path: Option<&Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut gguf = Self::open_single(path)?;
+
+        let split_count = gguf.get_u32("split.count").unwrap_or(1);
+        let split_no = gguf.get_u32("split.no").unwrap_or(0);
+        if split_count > 1 {
+            if split_no != 0 {
+                return Err(GgufError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "GGUF '{}' is split shard {}/{split_count}; open shard 1 ({}-00001-of-{split_count:05}.gguf) instead",
+                        path.display(),
+                        split_no + 1,
+                        parse_split_filename(path)
+                            .map(|(p, _, _, _)| p)
+                            .unwrap_or_else(|| "model".to_string()),
+                    ),
+                )));
+            }
+
+            for idx in 1..split_count {
+                let sib = split_sibling_path(path, idx, split_count).ok_or_else(|| {
+                    GgufError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "GGUF '{}' has split.count={split_count} but filename does not match '*-00001-of-{split_count:05}.gguf'",
+                            path.display()
+                        ),
+                    ))
+                })?;
+                if !sib.exists() {
+                    // Unsloth split GGUFs place only `per_layer_token_embd.weight` in the final
+                    // shard; allow skipping it when `--ple` explicitly supplies the table.
+                    if ple_path.is_some() && idx + 1 == split_count {
+                        continue;
+                    }
+                    return Err(GgufError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "missing split GGUF shard {}/{split_count}: '{}'",
+                            idx + 1,
+                            sib.display()
+                        ),
+                    )));
+                }
+                let shard_gguf = Self::open_single(&sib)?;
+                if let Some(sno) = shard_gguf.get_u32("split.no") {
+                    if sno != idx {
+                        return Err(GgufError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "split GGUF '{}' has split.no={sno}, expected {idx}",
+                                sib.display()
+                            ),
+                        )));
+                    }
+                }
+                gguf.merge_shard(shard_gguf, false)?;
+            }
+        }
+
+        if let Some(ple_p) = ple_path {
+            let ple_gguf = Self::open_single(ple_p)?;
+            gguf.merge_shard(ple_gguf, true)?;
+        }
+
+        Ok(gguf)
+    }
+
+    fn open_single(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         // Safety: GGUF files are opened read-only and treated as immutable backing storage.
         let mmap = unsafe { Mmap::map(&file)? };
         Self::parse(Backing::Mmap(mmap), Some(file))
+    }
+
+    fn merge_shard(&mut self, mut other: Self, allow_override: bool) -> Result<()> {
+        let shard_idx = self.shards.len();
+        self.shards.push(other.shards.remove(0));
+        for info in other.tensors {
+            if let Some(&existing_idx) = self.tensor_index.get(&info.name) {
+                if allow_override {
+                    self.tensors[existing_idx] = info;
+                    self.tensor_shards[existing_idx] = shard_idx;
+                } else {
+                    return Err(GgufError::DuplicateTensor(info.name));
+                }
+            } else {
+                let new_idx = self.tensors.len();
+                self.tensor_index.insert(info.name.clone(), new_idx);
+                self.tensors.push(info);
+                self.tensor_shards.push(shard_idx);
+            }
+        }
+        Ok(())
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
@@ -394,14 +544,18 @@ impl GgufFile {
             }
         }
 
+        let tensor_shards = vec![0usize; tensors.len()];
         Ok(Self {
-            backing,
-            file,
+            shards: vec![GgufShard {
+                backing,
+                file,
+                data_offset,
+            }],
             version,
             alignment,
-            data_offset,
             metadata,
             tensors,
+            tensor_shards,
             tensor_index,
         })
     }
@@ -414,29 +568,72 @@ impl GgufFile {
         self.alignment
     }
 
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn shard_data_offset(&self, shard_idx: usize) -> usize {
+        self.shards[shard_idx].data_offset
+    }
+
+    pub fn shard_raw_bytes(&self, shard_idx: usize) -> &[u8] {
+        self.shards[shard_idx].backing.as_slice()
+    }
+
+    pub fn shard_file(&self, shard_idx: usize) -> Option<&File> {
+        self.shards[shard_idx].file.as_ref()
+    }
+
     pub fn data_offset(&self) -> usize {
-        self.data_offset
+        self.shards[0].data_offset
     }
 
     pub fn file_len(&self) -> usize {
-        self.backing.as_slice().len()
+        self.shards[0].backing.as_slice().len()
     }
 
     pub fn raw_bytes(&self) -> &[u8] {
-        self.backing.as_slice()
+        self.shards[0].backing.as_slice()
     }
 
-    /// Underlying read-only file handle when opened from disk via `GgufFile::open`.
+    /// Underlying read-only file handle for shard 0 when opened from disk via `GgufFile::open`.
     pub fn backing_file(&self) -> Option<&File> {
-        self.file.as_ref()
+        self.shards[0].file.as_ref()
     }
 
     pub fn gguf_data_slice(&self) -> &[u8] {
-        &self.backing.as_slice()[self.data_offset..]
+        &self.shards[0].backing.as_slice()[self.shards[0].data_offset..]
     }
 
     pub fn data_ptr(&self) -> *const u8 {
         self.gguf_data_slice().as_ptr()
+    }
+
+    /// Returns the backing shard index that stores `info`'s payload bytes.
+    pub fn tensor_shard_index(&self, info: &TensorInfo) -> usize {
+        if self.shards.len() <= 1 {
+            return 0;
+        }
+        let base = self.tensors.as_ptr() as usize;
+        let ptr = info as *const TensorInfo as usize;
+        let elem_sz = std::mem::size_of::<TensorInfo>();
+        if ptr >= base
+            && ptr < base + self.tensors.len() * elem_sz
+            && (ptr - base).is_multiple_of(elem_sz)
+        {
+            let idx = (ptr - base) / elem_sz;
+            return self.tensor_shards[idx];
+        }
+        self.tensor_index
+            .get(&info.name)
+            .map(|&idx| self.tensor_shards[idx])
+            .unwrap_or(0)
+    }
+
+    /// Byte offset of `info`'s payload from the start of its owning shard file.
+    pub fn tensor_abs_offset(&self, info: &TensorInfo) -> usize {
+        let sidx = self.tensor_shard_index(info);
+        self.shards[sidx].data_offset + info.byte_offset as usize
     }
 
     pub fn metadata(&self) -> &HashMap<String, GgufValue> {
@@ -491,8 +688,10 @@ impl GgufFile {
     }
 
     pub fn tensor_data(&self, info: &TensorInfo) -> &[u8] {
-        let start = info.byte_offset as usize;
-        &self.gguf_data_slice()[start..start + info.byte_size]
+        let sidx = self.tensor_shard_index(info);
+        let shard = &self.shards[sidx];
+        let start = shard.data_offset + info.byte_offset as usize;
+        &shard.backing.as_slice()[start..start + info.byte_size]
     }
 
     pub fn tensor_bytes_by_name(&self, name: &str) -> Result<&[u8]> {
@@ -918,5 +1117,97 @@ mod header_limit_tests {
         // Without the depth limit this recursed 200,000 frames deep and overflowed the stack.
         let err = open_err(nested_array_file(200_000));
         assert!(matches!(err, GgufError::ArrayTooDeep { .. }), "{err}");
+    }
+
+    fn build_mini_shard(
+        split_no: Option<u32>,
+        split_count: Option<u32>,
+        tensors: &[(&str, &[f32])],
+    ) -> Vec<u8> {
+        let mut n_kv = 0u64;
+        if split_no.is_some() {
+            n_kv += 1;
+        }
+        if split_count.is_some() {
+            n_kv += 1;
+        }
+        let mut b = header(tensors.len() as u64, n_kv);
+        if let Some(no) = split_no {
+            push_key(&mut b, "split.no");
+            b.extend_from_slice(&4u32.to_le_bytes()); // U32
+            b.extend_from_slice(&no.to_le_bytes());
+        }
+        if let Some(cnt) = split_count {
+            push_key(&mut b, "split.count");
+            b.extend_from_slice(&4u32.to_le_bytes()); // U32
+            b.extend_from_slice(&cnt.to_le_bytes());
+        }
+        let mut off = 0u64;
+        for (name, vals) in tensors {
+            push_key(&mut b, name);
+            b.extend_from_slice(&1u32.to_le_bytes()); // ndims=1
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // F32
+            b.extend_from_slice(&off.to_le_bytes());
+            let sz = (vals.len() * 4) as u64;
+            off += (sz + 31) & !31;
+        }
+        while !b.len().is_multiple_of(32) {
+            b.push(0);
+        }
+        let data_start = b.len();
+        let mut cur_off = 0usize;
+        for (_, vals) in tensors {
+            while b.len() < data_start + cur_off {
+                b.push(0);
+            }
+            for &v in *vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            cur_off += (vals.len() * 4 + 31) & !31;
+        }
+        b
+    }
+
+    #[test]
+    fn split_gguf_and_ple_overlay_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "loopy_gguf_split_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let s1 = dir.join("Qwen4-Test-00001-of-00002.gguf");
+        let s2 = dir.join("Qwen4-Test-00002-of-00002.gguf");
+        let ple_override = dir.join("Qwen4-engram-override.gguf_file");
+
+        std::fs::write(&s1, build_mini_shard(Some(0), Some(2), &[("blk.0.w", &[1.0, 2.0, 3.0, 4.0])])).unwrap();
+        std::fs::write(&s2, build_mini_shard(Some(1), Some(2), &[("per_layer_token_embd.weight", &[10.0, 20.0, 30.0, 40.0])])).unwrap();
+        std::fs::write(&ple_override, build_mini_shard(None, None, &[("per_layer_token_embd.weight", &[99.0, 98.0, 97.0, 96.0])])).unwrap();
+
+        // 1. Auto-discover both split shards via GgufFile::open.
+        let g = GgufFile::open(&s1).unwrap();
+        assert_eq!(g.shard_count(), 2);
+        assert_eq!(g.dequantize_tensor("blk.0.w").unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(g.dequantize_tensor("per_layer_token_embd.weight").unwrap(), vec![10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(g.tensor_shard_index(g.tensor("blk.0.w").unwrap()), 0);
+        assert_eq!(g.tensor_shard_index(g.tensor("per_layer_token_embd.weight").unwrap()), 1);
+
+        // 2. Overlay --ple when shard 2 is present (replaces bundled table).
+        let g_ov = GgufFile::open_with_ple(&s1, Some(&ple_override)).unwrap();
+        assert_eq!(g_ov.shard_count(), 3);
+        assert_eq!(g_ov.dequantize_tensor("blk.0.w").unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(g_ov.dequantize_tensor("per_layer_token_embd.weight").unwrap(), vec![99.0, 98.0, 97.0, 96.0]);
+        assert_eq!(g_ov.tensor_shard_index(g_ov.tensor("per_layer_token_embd.weight").unwrap()), 2);
+
+        // 3. Remove shard 2: open() fails, open_with_ple() succeeds!
+        std::fs::remove_file(&s2).unwrap();
+        assert!(GgufFile::open(&s1).is_err());
+        let g_missing_s2 = GgufFile::open_with_ple(&s1, Some(&ple_override)).unwrap();
+        assert_eq!(g_missing_s2.shard_count(), 2);
+        assert_eq!(g_missing_s2.dequantize_tensor("per_layer_token_embd.weight").unwrap(), vec![99.0, 98.0, 97.0, 96.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

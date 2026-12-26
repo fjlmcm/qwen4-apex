@@ -549,7 +549,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let req_parallel = args.parallel.unwrap_or(16).clamp(1, QWEN4_MAX_BATCH_SEQS);
                     let device = Device::system_default()?;
                     let total_vram = device.info().total_global_mem_bytes;
-                    let weights = Arc::new(Qwen4Weights::load_from_gguf(device, &model_path)?);
+                    let ple_path = args.runtime_opts.resolved_ple();
+                    let weights = Arc::new(Qwen4Weights::load_from_gguf_with_ple(
+                        device,
+                        &model_path,
+                        ple_path.as_deref(),
+                    )?);
                     let tokenizer = Arc::new(Tokenizer::from_gguf(weights.gguf())?);
                     let q_kv_bits = Qwen4KvBits::resolve(
                         args.runtime_opts.kv_bits,

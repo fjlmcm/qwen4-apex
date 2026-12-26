@@ -227,7 +227,15 @@ fn resolve_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
 
 impl Qwen4Weights {
     pub fn load_from_gguf(device: MetalDevice, path: impl AsRef<Path>) -> Result<Self> {
-        let gguf = Arc::new(GgufFile::open(path)?);
+        Self::load_from_gguf_with_ple(device, path, None)
+    }
+
+    pub fn load_from_gguf_with_ple(
+        device: MetalDevice,
+        path: impl AsRef<Path>,
+        ple_path: Option<&Path>,
+    ) -> Result<Self> {
+        let gguf = Arc::new(GgufFile::open_with_ple(path, ple_path)?);
         Self::load_from_gguf_file(device, gguf)
     }
 

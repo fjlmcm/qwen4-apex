@@ -368,6 +368,28 @@ pub fn dequantize_row_q5_0(src: &[u8], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// Q5_1: 24 bytes / 32 elements = `f16 d`, `f16 m`, `u8 qh[4]`, `u8 qs[16]`.
+pub fn dequantize_row_q5_1(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::Q5_1, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * 24..(b + 1) * 24];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let m = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let byte = blk[8 + j];
+            let xh_0 = ((qh >> j) << 4) & 0x10;
+            let xh_1 = (qh >> (j + 12)) & 0x10;
+            let x0 = ((byte & 0x0F) | (xh_0 as u8)) as f32;
+            let x1 = ((byte >> 4) | (xh_1 as u8)) as f32;
+            out[j] = x0 * d + m;
+            out[j + 16] = x1 * d + m;
+        }
+    }
+    Ok(())
+}
+
 /// Q8_0: 34 bytes / 32 elements = `f16 d` + `i8 qs[32]`.
 pub fn dequantize_row_q8_0(src: &[u8], dst: &mut [f32]) -> Result<()> {
     let nb = validate_row_buffers(GgmlType::Q8_0, src.len(), dst.len())?;
@@ -1059,6 +1081,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         GgmlType::Q4_0 => dequantize_row_q4_0(src, dst),
         GgmlType::Q4_1 => dequantize_row_q4_1(src, dst),
         GgmlType::Q5_0 => dequantize_row_q5_0(src, dst),
+        GgmlType::Q5_1 => dequantize_row_q5_1(src, dst),
         GgmlType::Q8_0 => dequantize_row_q8_0(src, dst),
         GgmlType::Q2_K => dequantize_row_q2_k(src, dst),
         GgmlType::Q3_K => dequantize_row_q3_k(src, dst),

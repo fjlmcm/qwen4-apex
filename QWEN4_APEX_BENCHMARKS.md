@@ -141,3 +141,28 @@
 |---|---:|---:|---:|
 | `temp=1.0, top_p=0.95, top_k=20` (Qwen4 Official, 3-prompt avg) | `394.3 tok/s` (`[417.8, 337.4, 427.6]`) | **`433.8 tok/s`** (`[457.6, 386.1, 457.6]`, `s=0.35, k=3`) | **`+10.0%`** (all 3 prompts faster!) |
 | `temp=0.7, top_p=0.8, top_k=20` (3-prompt avg / Python code peak) | `422.1 tok/s` (peak `444.4`) | **`424.2 tok/s`** (peak **`506.8 tok/s`**, `s=0.55, k=4`) | **`+14.0%`** on code |
+
+---
+
+## 6. High-Fidelity Split-GGUF + `--ple` Support (`unsloth/UD-Q6_K_XL` + `engram-Q8_0`, RTX PRO 6000 96 GB)
+
+Added native multi-shard split GGUF loading (`-00001-of-0000N.gguf`), `--ple <engram.gguf_file>` standalone PLE table overlay (`LOOPY_QWEN4_PLE` fallback), `BF16` / `Q5_1` / `IQ4_NL` zero-copy GPU PLE gather, automatic exact `F32` promotion of `ssm_beta_alpha` (`15 MiB` total so all fused GDN & MTP `tree3` kernels fire on Unsloth/bartowski `Q8_0`/`UD-Q6_K_XL`/`UD-Q8_K_XL`), and native `BF16` routed MoE / shared-expert CUDA paths.
+
+**Model Tested**: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q6_K_XL` (`28.36 GiB` trunk + `Q8_0` MTP, KLD `0.0269` vs BF16 — higher fidelity than official Alibaba `FP8` `~0.039–0.043`) + `--ple engram-Q8_0.gguf_file` (`20.27 GiB` pinned host-RAM zero-copy GPU gather, **0 VRAM**).  
+**Hardware**: Single NVIDIA RTX PRO 6000 Blackwell Server Edition (`97,887 MiB`, Driver `595.71.05`).
+
+| Benchmark (`UD-Q6_K_XL` + `engram-Q8_0`, RTX PRO 6000 96 GB) | Measured Result | Notes |
+|---|---|---|
+| **Zero-Copy Pinned PLE + Base VRAM** | **`31,559 MiB`** (`30.82 GiB`) | `20.27 GiB` `Q8_0` Engram pinned in `0.87–1.25 s` (**0 VRAM**) |
+| **`C=1` MTP (`t=0.0 / t=0.7 / t=1.0`, `mt=256`)** | **`462.3 / 289.3 / 279.9 tok/s`** | `38.5–38.8 ms` TTFT (`+14.7%` vs Wave 3 PRO 6000 `Q4_K_M` `403.2`) |
+| **`C=1` DFlash2 (`t=0.0 / t=0.7 / t=1.0`, `mt=256`)** | **`522.2` (peak `591.3`) / `342.6` / `325.5 tok/s`** | `38.1–39.9 ms` TTFT (`+25.0%` @ `t=0`, `+14.8%` @ `t=1.0` vs Wave 3 `Q4_K_M`) |
+| **Mega-Pool Physical KV (`C=128`, `GDN BF16`)** | **`5.45M` FP8** (`5,447,168`) / **`10.04M` NF4** (`10,036,480`) | `95.5 GiB` VRAM, zero OOM |
+| **HTTP Batching `C=32 / 64 / 128` (`t=0.0`, `mt=128`)** | **`1,730.9` / `2,574.5` / `3,380.3` E2E** (`3,727.2` dec @ `C=128`) | `133–137 ms` TTFT (`+13.1%` E2E vs Wave 3 PRO 6000 `Q4_K_M` `2,987.9`) |
+| **HTTP Batching `C=64 / 96 / 128` (`t=0.7`, `mt=128`)** | **`2,092.4` / `2,481.7` / `2,810.1` E2E** (`2,818.9` NF4) | `3,066.2` FP8 / `3,104.0` NF4 agg dec @ `C=128` |
+| **`POST /v1/decide` Short (`C=32 / C=64`)** | **`558,670` / `590,814 decisions/hr`** (`164.1/s`) | `label_mass = 0.999` (`2.87×` vs Wave 3 PRO 6000 `205.6K/hr`) |
+| **`POST /v1/decide` 2.9K Rubric (`98.9%` hit, `C=32 / C=64`)** | **`492,266` / `524,080 decisions/hr`** (`145.6/s`) | `256/256` (`100%`) @ `C=32`, `8/8` (`100%`) System-2 cascade |
+| **Long-Context `512K FP8` Needle (50% depth)** | **`63.47 s` TTFT · `159.5 tok/s` dec · `38,999 MiB`** | **PASS** (`APEX-512K-73914`) |
+| **Long-Context `1M FP8` Needle (50% depth)** | **`191.75 s` TTFT · `133.3 tok/s` dec · `44,225 MiB` (`43.2 GiB`)** | **PASS** (`APEX-1000K-73914`; fits full `1M` `FP8` even inside 48 GB VRAM!) |
+| **20-Task Accuracy & Determinism Gate (`C=4, t=0.0`)** | **`11/12` base · `6/8` hard · `determinism_5x = True`** | Confirms no-CoT mental `2^12 - 96` is a 3B-active architecture trait, not a 4-bit quant regression |
+
+*(Notes: On `256K FP8` synthetic repetitive filler, Qwen4's sparse Lightning Indexer refused the needle prompt while `512K FP8` and `1M FP8` both recalled `APEX-512K-73914` / `APEX-1000K-73914` cleanly. On a single 32 GB RTX 5090 (`32,607 MiB`), `UD-Q6_K_XL` hybrid `--parallel 4` required `33,215 MiB` and OOM'd by `~608 MiB` — confirming `UD-Q6_K_XL` is a 48 GB+ / 96 GB single-GPU weight while `Q4_K_M` remains the 32 GB single-GPU fit.)*

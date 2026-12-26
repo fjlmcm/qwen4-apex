@@ -1444,6 +1444,23 @@ __global__ void qwen4_dequant_q4_0_to_f16_kernel(
     dst_u4[idx] = make_uint4(h0.u32, h1.u32, h2.u32, h3.u32);
 }
 
+// 1 thread per uint4 (8 BF16 -> 8 __halfs = 1 uint4).
+__global__ void qwen4_dequant_bf16_to_f16_kernel(
+    const uint4* __restrict__ src_u4,
+    uint4* __restrict__ dst_u4,
+    size_t total_u4
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_u4) return;
+    const uint4 v = __ldg(&src_u4[idx]);
+    Half2U32 h0, h1, h2, h3;
+    h0.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.x & 0xFFFFu), qwen4_bf16_to_f32(v.x >> 16));
+    h1.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.y & 0xFFFFu), qwen4_bf16_to_f32(v.y >> 16));
+    h2.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.z & 0xFFFFu), qwen4_bf16_to_f32(v.z >> 16));
+    h3.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.w & 0xFFFFu), qwen4_bf16_to_f32(v.w >> 16));
+    dst_u4[idx] = make_uint4(h0.u32, h1.u32, h2.u32, h3.u32);
+}
+
 // 16 threads per Q4_K super-block (256 elems -> 32 uint4s), ZERO I2F via __byte_perm + __hfma2.
 __global__ void qwen4_dequant_q4_k_to_f16_kernel(
     const uint4* __restrict__ qs,
@@ -12879,6 +12896,15 @@ __device__ __forceinline__ float qwen4_moe_dot_row_warp_px(
             const size_t gi = row_blk + b;
             acc += dot_cuda_q4_block_smem_f32(__ldg(&qs[gi]), __ldg(&scales[gi]), xs + b * 32u);
         }
+    } else if (qtype == LOOPY_QTYPE_BF16) {
+        const uint32_t cols8 = cols >> 3;
+        const uint4* w8 = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint16_t*>(p0) + row_idx * cols
+        );
+        const float4* xs4 = reinterpret_cast<const float4*>(xs);
+        for (uint32_t j = lane; j < cols8; j += 32u) {
+            acc += qwen4_dot_bf16x8_f4(__ldg(&w8[j]), xs4[j * 2u], xs4[j * 2u + 1u]);
+        }
     }
     return warp_reduce_sum(acc);
 }
@@ -12949,6 +12975,20 @@ __device__ __forceinline__ float qwen4_moe_dot_row_warp_h2(
             acc += dot_cuda_q4_block_smem_h2(
                 __ldg(&qs[gi]), __ldg(&scales[gi]), x_h2 + b * 16u
             );
+        }
+    } else if (qtype == LOOPY_QTYPE_BF16) {
+        const uint32_t cols8 = cols >> 3;
+        const uint4* w8 = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint16_t*>(p0) + row_idx * cols
+        );
+        for (uint32_t j = lane; j < cols8; j += 32u) {
+            const uint4 wv = __ldg(&w8[j]);
+            Half2U32 h0, h1, h2, h3;
+            h0.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.x & 0xFFFFu), qwen4_bf16_to_f32(wv.x >> 16));
+            h1.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.y & 0xFFFFu), qwen4_bf16_to_f32(wv.y >> 16));
+            h2.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.z & 0xFFFFu), qwen4_bf16_to_f32(wv.z >> 16));
+            h3.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.w & 0xFFFFu), qwen4_bf16_to_f32(wv.w >> 16));
+            acc += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, x_u4[j]);
         }
     }
     return warp_reduce_sum(acc);
@@ -13090,6 +13130,27 @@ __device__ __forceinline__ void qwen4_moe_accum_row_ktile_warp_h2(
                 }
                 a[ti] = fmaf(d, acc_t, a[ti]);
             }
+        }
+    } else if (qtype == LOOPY_QTYPE_BF16) {
+        const uint4* w8 = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint16_t*>(p0) + row_idx * total_cols + k_off
+        );
+        const uint32_t t8 = tile_cols >> 3;
+        for (uint32_t j = lane; j < t8; j += 32u) {
+            const uint4 wv = __ldg(&w8[j]);
+            Half2U32 h0, h1, h2, h3;
+            h0.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.x & 0xFFFFu), qwen4_bf16_to_f32(wv.x >> 16));
+            h1.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.y & 0xFFFFu), qwen4_bf16_to_f32(wv.y >> 16));
+            h2.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.z & 0xFFFFu), qwen4_bf16_to_f32(wv.z >> 16));
+            h3.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.w & 0xFFFFu), qwen4_bf16_to_f32(wv.w >> 16));
+            a[0] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[j]);
+            if (tc > 1u) a[1] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[tu4 + j]);
+            if (tc > 2u) a[2] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[2u * tu4 + j]);
+            if (tc > 3u) a[3] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[3u * tu4 + j]);
+            if (tc > 4u) a[4] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[4u * tu4 + j]);
+            if (tc > 5u) a[5] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[5u * tu4 + j]);
+            if (tc > 6u) a[6] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[6u * tu4 + j]);
+            if (tc > 7u) a[7] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[7u * tu4 + j]);
         }
     }
 }
@@ -17067,6 +17128,17 @@ __global__ void qwen4_moe_dequant_chunk_mat_to_f16_kernel(
         h2.h2 = __hmul2(lop3_unpack_q4_pair_bias(word >> 8), d2);
         h3.h2 = __hmul2(lop3_unpack_q4_pair_bias(word >> 12), d2);
         reinterpret_cast<uint4*>(exp_dst)[tid] = make_uint4(h0.u32, h1.u32, h2.u32, h3.u32);
+    } else if (qtype == LOOPY_QTYPE_BF16) {
+        const size_t u4_per_mat = static_cast<size_t>(rows) * (cols / 8u);
+        if (tid >= u4_per_mat) return;
+        const size_t src_u4 = exp_id * u4_per_mat + tid;
+        const uint4 v = __ldg(&reinterpret_cast<const uint4*>(p0)[src_u4]);
+        Half2U32 h0, h1, h2, h3;
+        h0.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.x & 0xFFFFu), qwen4_bf16_to_f32(v.x >> 16));
+        h1.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.y & 0xFFFFu), qwen4_bf16_to_f32(v.y >> 16));
+        h2.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.z & 0xFFFFu), qwen4_bf16_to_f32(v.z >> 16));
+        h3.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.w & 0xFFFFu), qwen4_bf16_to_f32(v.w >> 16));
+        reinterpret_cast<uint4*>(exp_dst)[tid] = make_uint4(h0.u32, h1.u32, h2.u32, h3.u32);
     }
 }
 
@@ -17616,6 +17688,8 @@ uint32_t qwen4_dequant_mat_grid_x(int qtype, uint32_t rows, uint32_t cols) {
         work = static_cast<size_t>(rows) * (cols / 16u);
     } else if (qtype == LOOPY_QTYPE_Q4_0) {
         work = static_cast<size_t>(rows) * (cols / 8u);
+    } else if (qtype == LOOPY_QTYPE_BF16) {
+        work = static_cast<size_t>(rows) * (cols / 8u);
     }
     return static_cast<uint32_t>((work + 255u) / 256u);
 }
@@ -18031,6 +18105,12 @@ bool qwen4_dequant_shexp_mat_to_f16(
         qwen4_dequant_q4_0_to_f16_kernel<<<static_cast<uint32_t>((total_words + 255u) / 256u), 256, 0, stream>>>(
             reinterpret_cast<const uint32_t*>(p0), reinterpret_cast<const __half*>(p1),
             reinterpret_cast<uint4*>(w_f16), total_words
+        );
+        return true;
+    } else if (qtype == LOOPY_QTYPE_BF16) {
+        const size_t total_u4 = static_cast<size_t>(rows) * (cols / 8u);
+        qwen4_dequant_bf16_to_f16_kernel<<<static_cast<uint32_t>((total_u4 + 255u) / 256u), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(p0), reinterpret_cast<uint4*>(w_f16), total_u4
         );
         return true;
     }

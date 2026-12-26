@@ -1151,7 +1151,12 @@ fn execute_qwen4_bench(
         // again (16 GB of RAM holds one copy).
         let t_load = Instant::now();
         let device = Device::system_default()?;
-        let weights = Arc::new(Qwen4Weights::load_from_gguf(device, &args.model)?);
+        let ple_path = args.runtime_opts.resolved_ple();
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_with_ple(
+            device,
+            &args.model,
+            ple_path.as_deref(),
+        )?);
         let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
         let batch_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         if !run_single {

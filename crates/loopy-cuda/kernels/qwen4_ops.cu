@@ -7261,6 +7261,9 @@ __global__ void qwen4_ple_gather_kernel(
     }
     __syncthreads();
 
+    static constexpr int8_t kvalues_iq4nl[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
     for (uint32_t e = threadIdx.x; e < head_dim; e += blockDim.x) {
         float v = 0.0f;
         if (ggml_type == 6) {  // Q5_0: half d, u8 qh[4], u8 qs[16]
@@ -7277,10 +7280,33 @@ __global__ void qwen4_ple_gather_kernel(
                 q = static_cast<int32_t>((blk[6 + jj] >> 4) | (((qh >> (jj + 16u)) & 1u) << 4));
             }
             v = static_cast<float>(q - 16) * d;
+        } else if (ggml_type == 7) {  // Q5_1: half d, half m, u8 qh[4], u8 qs[16]
+            const uint8_t* blk = s_ple_row + (e >> 5) * 24u;
+            const uint32_t j = e & 31u;
+            const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+            const float m = __half2float(*reinterpret_cast<const __half*>(blk + 2));
+            const uint32_t qh = static_cast<uint32_t>(blk[4]) | (static_cast<uint32_t>(blk[5]) << 8)
+                | (static_cast<uint32_t>(blk[6]) << 16) | (static_cast<uint32_t>(blk[7]) << 24);
+            uint32_t q;
+            if (j < 16u) {
+                q = (blk[8 + j] & 0x0Fu) | (((qh >> j) & 1u) << 4);
+            } else {
+                const uint32_t jj = j - 16u;
+                q = (blk[8 + jj] >> 4) | (((qh >> (jj + 16u)) & 1u) << 4);
+            }
+            v = fmaf(static_cast<float>(q), d, m);
         } else if (ggml_type == 8) {  // Q8_0: half d, i8 qs[32]
             const uint8_t* blk = s_ple_row + (e >> 5) * 34u;
             const float d = __half2float(*reinterpret_cast<const __half*>(blk));
             v = static_cast<float>(reinterpret_cast<const int8_t*>(blk + 2)[e & 31u]) * d;
+        } else if (ggml_type == 20) {  // IQ4_NL: half d, u8 qs[16]
+            const uint8_t* blk = s_ple_row + (e >> 5) * 18u;
+            const uint32_t j = e & 31u;
+            const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+            const uint32_t nib = (j < 16u) ? (blk[2 + j] & 0x0Fu) : (blk[2 + (j - 16u)] >> 4);
+            v = static_cast<float>(kvalues_iq4nl[nib]) * d;
+        } else if (ggml_type == 30) {  // BF16
+            v = __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(s_ple_row)[e]) << 16);
         } else if (ggml_type == 1) {
             v = __half2float(reinterpret_cast<const __half*>(s_ple_row)[e]);
         } else {

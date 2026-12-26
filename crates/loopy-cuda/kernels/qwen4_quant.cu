@@ -6139,7 +6139,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_up_collapse_q4_0_ntok_kernel(
 static inline int qwen4_hcup_q4_wave_mode() {
     static const int v = [] {
         const char* e = getenv("LOOPY_QWEN4_HCUP_Q4_WAVE");
-        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
+        return (e != nullptr && e[0] != '\0') ? atoi(e) : 2;
     }();
     return v;
 }
@@ -6250,12 +6250,7 @@ extern "C" int loopy_cuda_qwen4_hc_up_collapse_q4_0(
             reinterpret_cast<const float*>(xn), reinterpret_cast<float*>(cur_out));
         return static_cast<int>(cudaGetLastError());
     }
-    auto kern = pf ? qwen4_hc_up_collapse_q4_0_1tok_kernel<true> : qwen4_hc_up_collapse_q4_0_1tok_kernel<false>;
-    loopy_launch_pdl(kern, d / 2u, 64u * hc, smem, st,
-        reinterpret_cast<const uint4*>(w_qs), reinterpret_cast<const __half*>(w_scales), hc, d, hc_lr,
-        reinterpret_cast<const float*>(lo_inject), reinterpret_cast<float*>(inject_out),
-        reinterpret_cast<const float*>(xn), reinterpret_cast<float*>(cur_out));
-    return static_cast<int>(cudaGetLastError());
+    return -1;
 }
 
 extern "C" int loopy_cuda_qwen4_hc_up_collapse_q4_0_ntok(
@@ -18704,6 +18699,9 @@ void launch_lm_head_q8_0_logits(
         } else if (qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, logits)) {
             return;
         }
+    } else if (n_tok >= 8u
+               && qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, logits)) {
+        return;
     }
     dim3 grid((n_rows + 7u) / 8u, n_tok);
     const int px = (qwen4_px_flags() & 4) ? 1 : 0;

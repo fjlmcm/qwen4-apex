@@ -867,7 +867,25 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_os = "macos"))]
-enum ActiveQwen4Slot<'a> {
+#[allow(dead_code)]
+struct ActiveQwen4Slot<'a> {
+    tx: UnboundedSender<StreamEvent>,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    sampling: SamplingParams,
+    sampler: Sampler,
+    generated_tokens: Vec<u32>,
+    next_tok: u32,
+    emitted: usize,
+    decoder: TokenStreamDecoder<'a>,
+    stop_buf: StopBuffer,
+    ttft_ms: f64,
+    decode_start: Instant,
+    _guard: ActiveMetricGuard,
+}
+
+#[cfg(not(target_os = "macos"))]
+enum ActiveQwen4SlotState<'a> {
     Chat {
         tx: UnboundedSender<StreamEvent>,
         prompt_tokens: usize,
@@ -1163,7 +1181,7 @@ fn run_qwen4_batch_drain(
 ) {
     let max_batch = engine.max_batch();
     let max_ctx = engine.max_ctx();
-    let mut slots: Vec<Option<ActiveQwen4Slot<'_>>> = (0..max_batch).map(|_| None).collect();
+    let mut slots: Vec<Option<ActiveQwen4SlotState<'_>>> = (0..max_batch).map(|_| None).collect();
 
     loop {
         while let Ok(job) = rx.try_recv() {
@@ -1279,7 +1297,7 @@ fn run_qwen4_batch_drain(
                                         .cascade_max_tokens
                                         .min(max_ctx.saturating_sub(prompt_len + 2))
                                         .max(1);
-                                    slots[slot_idx] = Some(ActiveQwen4Slot::Cascade {
+                                    slots[slot_idx] = Some(ActiveQwen4SlotState::Cascade {
                                         tx: job.tx,
                                         prompt_tokens_len: prompt_len,
                                         cached_tokens,
@@ -1436,7 +1454,7 @@ fn run_qwen4_batch_drain(
                         continue;
                     }
 
-                    *slot_opt = Some(ActiveQwen4Slot::Chat {
+                    *slot_opt = Some(ActiveQwen4SlotState::Chat {
                         tx: job.tx,
                         prompt_tokens: job.prompt_tokens.len(),
                         max_tokens: job.max_tokens,
@@ -1469,7 +1487,7 @@ fn run_qwen4_batch_drain(
 
         for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
             match slot_opt {
-                Some(ActiveQwen4Slot::Chat {
+                Some(ActiveQwen4SlotState::Chat {
                     tx,
                     next_tok,
                     sampling,
@@ -1495,7 +1513,7 @@ fn run_qwen4_batch_drain(
                     sample_params.push(build_q4a_sample_param(sampling, rng_u));
                     mask_arcs.push(mask_arc);
                 }
-                Some(ActiveQwen4Slot::Cascade { next_tok, .. }) => {
+                Some(ActiveQwen4SlotState::Cascade { next_tok, .. }) => {
                     active_pairs.push((slot_idx, *next_tok));
                     sample_params.push(Q4aSampleParam::default());
                     mask_arcs.push(None);
@@ -1524,7 +1542,7 @@ fn run_qwen4_batch_drain(
             let hists: Vec<&[u32]> = active_pairs
                 .iter()
                 .map(|&(sl, _)| match slots[sl].as_ref() {
-                    Some(ActiveQwen4Slot::Chat { generated_tokens, .. }) => {
+                    Some(ActiveQwen4SlotState::Chat { generated_tokens, .. }) => {
                         generated_tokens.as_slice()
                     }
                     _ => &[][..],
@@ -1540,7 +1558,7 @@ fn run_qwen4_batch_drain(
             Ok(pairs) => {
                 for (slot_idx, tok) in pairs {
                     match slots[slot_idx].take() {
-                        Some(ActiveQwen4Slot::Cascade {
+                        Some(ActiveQwen4SlotState::Cascade {
                             tx,
                             prompt_tokens_len,
                             cached_tokens,
@@ -1610,7 +1628,7 @@ fn run_qwen4_batch_drain(
                                 }));
                                 let _ = engine.reset_slot(slot_idx);
                             } else {
-                                slots[slot_idx] = Some(ActiveQwen4Slot::Cascade {
+                                slots[slot_idx] = Some(ActiveQwen4SlotState::Cascade {
                                     tx,
                                     prompt_tokens_len,
                                     cached_tokens,
@@ -1626,7 +1644,7 @@ fn run_qwen4_batch_drain(
                                 });
                             }
                         }
-                        Some(ActiveQwen4Slot::Chat {
+                        Some(ActiveQwen4SlotState::Chat {
                             tx,
                             prompt_tokens,
                             max_tokens,
@@ -1719,7 +1737,7 @@ fn run_qwen4_batch_drain(
                                 });
                                 let _ = engine.reset_slot(slot_idx);
                             } else {
-                                slots[slot_idx] = Some(ActiveQwen4Slot::Chat {
+                                slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
                                     tx,
                                     prompt_tokens,
                                     max_tokens,
@@ -1744,12 +1762,12 @@ fn run_qwen4_batch_drain(
             Err(err) => {
                 for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
                     match slot_opt.take() {
-                        Some(ActiveQwen4Slot::Chat { tx, .. }) => {
+                        Some(ActiveQwen4SlotState::Chat { tx, .. }) => {
                             metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             let _ = tx.send(StreamEvent::Error(err.clone()));
                             let _ = engine.reset_slot(slot_idx);
                         }
-                        Some(ActiveQwen4Slot::Cascade { spec, .. }) => {
+                        Some(ActiveQwen4SlotState::Cascade { spec, .. }) => {
                             metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             let _ = spec.reply_tx.send(Err(err.clone()));
                             let _ = engine.reset_slot(slot_idx);

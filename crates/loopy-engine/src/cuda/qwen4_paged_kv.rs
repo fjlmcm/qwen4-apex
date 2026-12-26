@@ -303,13 +303,15 @@ impl Qwen4PagedQsaPool {
             * kv_bits.page_bytes_per_layer(cfg.n_kv_heads, cfg.head_dim, cfg.indexer_head_dim, has_idx);
 
         let total_vram = device.info().total_global_mem_bytes;
-        let used_vram = device.allocated_bytes() as usize;
-        let avail_vram = total_vram.saturating_sub(used_vram).saturating_sub(reserve_bytes);
+        let real_free_vram = loopy_cuda::inkling2_prefill::mem_info()
+            .map(|(free_b, _)| free_b as usize)
+            .unwrap_or_else(|_| total_vram.saturating_sub(device.allocated_bytes() as usize));
+        let avail_vram = real_free_vram.saturating_sub(reserve_bytes);
         let max_fit_pages = (avail_vram / bytes_per_page.max(1)).max(1);
 
         let req_pages = min_pages.max(max_pages_per_slot);
         let total_pages = if mega_pool {
-            max_fit_pages.max(max_slots)
+            max_fit_pages.max(1)
         } else {
             req_pages.min(max_fit_pages).max(1)
         };

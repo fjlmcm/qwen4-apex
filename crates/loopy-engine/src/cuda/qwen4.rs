@@ -7799,7 +7799,8 @@ impl CudaQwen4Engine {
             .dev_ptr();
         let last_idx = (n_batch - 1) as u64;
         let h_cur_ptr = h_saved_ptr + last_idx * (cfg.hc_dim() * 4) as u64;
-        let batched = mtp_batch2_enabled() && self.scratch.max_tok >= n_batch as usize;
+        let batched =
+            !self.compact_kv && mtp_batch2_enabled() && self.scratch.max_tok >= n_batch as usize;
         if batched {
             self.encode_mtp_refresh_and_draft_ntok(
                 n_batch,

@@ -35,8 +35,9 @@ use crate::speculative::StopReason;
 /// Maximum concurrent request slots supported by `BatchQwen4Engine` (`qwen4-apex`).
 pub const QWEN4_MAX_BATCH_SEQS: usize = 128;
 
-/// Chunk size (in tokens) for L2-warm LM-head logits + GPU sampling (`32 * 248320 * 4 = 31.8 MiB`).
-const QWEN4_L2_LOGITS_CHUNK: usize = 32;
+/// Chunk size (in tokens) for L2-warm LM-head logits + GPU sampling (`64 * 248320 * 4 = 60.6 MiB`,
+/// fits inside RTX 5090's 96 MiB L2 cache so C=32/48/64 read the 540 MB LM-head weights only ONCE!).
+const QWEN4_L2_LOGITS_CHUNK: usize = 64;
 
 /// Dense QSA split count used for small-batch parity.
 const QWEN4_DENSE_ATTN_SPLITS: u32 = 16;
@@ -717,8 +718,9 @@ impl BatchQwen4Engine {
             None
         };
 
-        // Reserve ~1.1 GiB VRAM headroom for CUDA Graph allocations, 96 MiB MMQ scratch, and 32 MiB L2 logits.
-        let reserve_bytes = env_usize("LOOPY_QWEN4_VRAM_RESERVE_MIB", 1152) * 1024 * 1024;
+        // Reserve ~2.0 GiB true free VRAM headroom (`cudaMemGetInfo`) for CUDA Graph allocations,
+        // 96 MiB MMQ graph scratch, and 60.6 MiB L2 logits slab so `--mega-pool` never OOMs.
+        let reserve_bytes = env_usize("LOOPY_QWEN4_VRAM_RESERVE_MIB", 2048) * 1024 * 1024;
         let init_per_slot_pages = config
             .initial_full_kv_capacity
             .max(Q4A_PAGE_TOKENS)
@@ -902,9 +904,9 @@ impl BatchQwen4Engine {
             self.prefix_cache.misses += 1;
             return Ok(0);
         };
-        let snap = self.prefix_cache.get(idx).unwrap();
-        let matched = snap.tokens.len();
+        let matched = self.prefix_cache.get(idx).unwrap().tokens.len();
         self.ensure_ple_hist_capacity(matched + 64)?;
+        let snap = self.prefix_cache.get(idx).unwrap();
 
         // 1. Bind CoW-shared QSA pages (0 bytes copied!).
         self.qsa_pool.bind_shared_pages(slot, &snap.qsa_pages);
@@ -1214,23 +1216,20 @@ impl BatchQwen4Engine {
 
     #[inline]
     fn attn_splits_for_toks(n_tok: usize, bucket: usize) -> u32 {
-        if n_tok > 16 || bucket == 0 {
+        if bucket == 0 || n_tok > 64 {
             return 1;
         }
-        let target = match bucket {
-            1 => 2u32,
-            2 => 4u32,
-            _ => 4u32,
-        };
-        if n_tok >= 9 {
-            1
-        } else if n_tok >= 5 {
-            target.min(2)
-        } else if n_tok >= 2 {
-            target.min(4)
+        let cap = ((MAX_VERIFY_TOKENS * MAX_ATTN_SPLITS) / n_tok.max(1)).clamp(1, MAX_ATTN_SPLITS) as u32;
+        let target = if n_tok <= 1 {
+            QWEN4_DENSE_ATTN_SPLITS
+        } else if n_tok <= 16 {
+            if bucket >= 2 { 8 } else { 4 }
+        } else if n_tok <= 32 {
+            if bucket >= 2 { 4 } else { 2 }
         } else {
-            QWEN4_DENSE_ATTN_SPLITS.min(MAX_ATTN_SPLITS as u32)
-        }
+            if bucket >= 2 { 2 } else { 1 }
+        };
+        target.min(cap).max(1)
     }
 
     // -----------------------------------------------------------------------
@@ -2543,7 +2542,7 @@ impl BatchQwen4Engine {
 
         if gdn_bf16 {
             // BF16 recurrent state storage + FP32 register compute (2x less VRAM & HBM BW!).
-            if batch_slots_ptr != 0 || n_tok == 1 {
+            if batch_slots_ptr != 0 {
                 q4a::gdn_recurrence_bf16_batched(
                     stream,
                     scratch.gdn_q.dev_ptr(),
@@ -2956,10 +2955,12 @@ impl BatchQwen4Engine {
                         sub_u32(batch_pos_ptr),
                         top_blocks_ptr,
                     )?;
-                    let sp_splits = if n_sparse > 16 {
+                    let sp_cap = ((MAX_VERIFY_TOKENS * MAX_ATTN_SPLITS) / (n_sparse as usize).max(1))
+                        .clamp(1, MAX_ATTN_SPLITS) as u32;
+                    let sp_splits = if n_sparse > 64 {
                         1
                     } else {
-                        attn_splits.clamp(1, MAX_ATTN_SPLITS as u32)
+                        attn_splits.clamp(1, sp_cap)
                     };
                     let (po, pml) = if sp_splits > 1 {
                         (
@@ -3006,10 +3007,12 @@ impl BatchQwen4Engine {
         }
 
         if n_dense_clamped > 0 {
-            let d_splits = if n_dense_clamped > 16 {
+            let d_cap = ((MAX_VERIFY_TOKENS * MAX_ATTN_SPLITS) / (n_dense_clamped as usize).max(1))
+                .clamp(1, MAX_ATTN_SPLITS) as u32;
+            let d_splits = if n_dense_clamped > 64 {
                 1
             } else {
-                attn_splits.clamp(1, MAX_ATTN_SPLITS as u32)
+                attn_splits.clamp(1, d_cap)
             };
             let (po, pml) = if d_splits > 1 {
                 (

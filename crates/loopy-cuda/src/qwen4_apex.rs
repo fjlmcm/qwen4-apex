@@ -332,7 +332,10 @@ fn chk(code: i32, op: &'static str) -> Result<()> {
     if code == 0 {
         Ok(())
     } else {
-        Err(CudaError::Runtime { op, code })
+        Err(CudaError::Runtime {
+            code,
+            message: format!("{op} failed"),
+        })
     }
 }
 

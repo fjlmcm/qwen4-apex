@@ -640,7 +640,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         );
                     }
                     let base_spec = if dflash.is_some()
-                        && matches!(spec_mode, SpecMode::Auto | SpecMode::Mtp { .. })
+                        && matches!(spec_mode, loopy_engine::SpecMode::Auto | loopy_engine::SpecMode::Mtp { .. })
                     {
                         format!("dflash2({})", spec_mode.name())
                     } else {

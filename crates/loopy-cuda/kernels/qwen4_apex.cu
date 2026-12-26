@@ -1370,7 +1370,10 @@ __global__ void __launch_bounds__(256, 3) q4a_gdn_recurrence_bf16_b1cta_kernel(
     const uint32_t hk = hv % h_k;
     const float scale = rsqrtf(128.0f);
 
-    uint16_t* st_base = ssm_state_bf16 + static_cast<size_t>(loopy_ld_act(&batch_slots[b])) * batch_state_stride;
+    const size_t slot_off = (batch_slots != nullptr)
+        ? (static_cast<size_t>(loopy_ld_act(&batch_slots[b])) * batch_state_stride)
+        : 0u;
+    uint16_t* st_base = ssm_state_bf16 + slot_off;
     uint2* st_u2 = reinterpret_cast<uint2*>(st_base);
     const float4 kv_in = loopy_ld_act(&reinterpret_cast<const float4*>(k + (static_cast<size_t>(b) * h_k + hk) * 128u)[lane]);
     const float4 qv_in = loopy_ld_act(&reinterpret_cast<const float4*>(q + (static_cast<size_t>(b) * h_k + hk) * 128u)[lane]);

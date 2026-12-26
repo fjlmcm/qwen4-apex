@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification & demo for Glimmer-Apex v0.3.0 Native Decision Engine (POST /v1/decide).
+"""End-to-end verification & demo for Qwen4-Apex v0.1.0 Native Decision Engine (POST /v1/decide).
 
 Covers:
   1. System-1 0-Decode calibrated classification (`tier == "system1_0decode"`, `completion_tokens == 0`)
@@ -14,7 +14,7 @@ import time
 import urllib.request
 
 API_BASE = os.environ.get("LOOPY_API_BASE", "http://127.0.0.1:8000").rstrip("/")
-MODEL = os.environ.get("LOOPY_MODEL", "Muse-Glimmer-1.5-30B-Apex")
+MODEL = os.environ.get("LOOPY_MODEL", "Qwen4-35B-A3B-UD-Q6_K_XL-Apex")
 API_KEY = os.environ.get("LOOPY_API_KEY", "")
 
 

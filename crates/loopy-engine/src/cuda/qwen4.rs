@@ -1380,7 +1380,7 @@ struct Qwen4Scratch {
 }
 
 impl Qwen4Scratch {
-    fn alloc(device: &CudaDevice, cfg: &Qwen4Config, max_tok: usize) -> Result<Self> {
+    fn alloc(device: &CudaDevice, cfg: &Qwen4Config, max_tok: usize, has_mtp: bool) -> Result<Self> {
         let max_tok = max_tok.max(MAX_VERIFY_TOKENS);
         let d = cfg.hidden_size;
         let hc = cfg.hc_count;
@@ -1414,7 +1414,7 @@ impl Qwen4Scratch {
         };
 
         let (mtp_eh_concat, mtp_h_saved, mtp_h_draft, mtp_tok_ids, host_mtp_tok_ids) =
-            if cfg.has_mtp() {
+            if has_mtp {
                 (
                     Some(device.alloc_uninit(
                         (max_tok * hc * 2 * d * 4).max(16),
@@ -2009,7 +2009,7 @@ impl CudaQwen4Engine {
             None
         };
 
-        let scratch = Qwen4Scratch::alloc(&device, cfg, max_scratch_tok)?;
+        let scratch = Qwen4Scratch::alloc(&device, cfg, max_scratch_tok, weights.has_mtp())?;
         let debug_taps = if std::env::var("LOOPY_QWEN4_DEBUG_TAPS").is_ok_and(|v| v == "1") {
             let n = (2 * cfg.n_trunk_layers) * cfg.hc_dim() + cfg.hidden_size;
             Some(device.alloc_zeroed(n * 4, Some("qwen4_debug_taps"))?)
@@ -2739,7 +2739,8 @@ impl CudaQwen4Engine {
                 )));
             }
             self.stream.synchronize()?;
-            self.scratch = Qwen4Scratch::alloc(&self.device, self.weights.config(), target)?;
+            self.scratch =
+                Qwen4Scratch::alloc(&self.device, self.weights.config(), target, self.weights.has_mtp())?;
             self.ensure_dflash_taps_capacity(target)?;
             self.invalidate_graphs();
         }

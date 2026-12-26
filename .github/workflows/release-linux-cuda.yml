@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing release tag (e.g. v0.5.0) to update binary assets and tag GHCR image"
+        description: "Optional existing release tag (e.g. v0.1.0) to update binary assets and tag GHCR image"
         required: false
         default: ""
       force_rebuild:
         description: "Force rebuild even if release asset already exists"
         required: false
-        default: "true"
+        default: "false"
 
 permissions:
   contents: write
@@ -48,10 +48,10 @@ jobs:
           fi
           echo "exists=false" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout glimmer-apex
+      - name: Checkout qwen4-apex
         uses: actions/checkout@v4
 
-      - name: Install CUDA 13.0 Toolkit (NVCC + Runtime + Profiler + cuBLAS)
+      - name: Install CUDA 12.8 Toolkit (NVCC + Runtime + Profiler + cuBLAS)
         if: steps.check_asset.outputs.exists != 'true'
         run: |
           set -euo pipefail
@@ -61,21 +61,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config \
-            cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-profiler-api-13-0 libcublas-dev-13-0
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-profiler-api-12-8 libcublas-dev-12-8
 
       - name: Install Rust stable toolchain
         if: steps.check_asset.outputs.exists != 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Compile multi-arch CUDA binary (A100 sm_80 | 3090 sm_86 | 4090/L4 sm_89 | H100/H200 sm_90 | 5090/PRO 6000 sm_120a)
+      - name: Compile multi-arch CUDA binary (A100/A800 sm_80 | 3090 sm_86 | 4090/L40S sm_89 | H100/H800 sm_90 | 5090/PRO 6000 sm_120a)
         if: steps.check_asset.outputs.exists != 'true'
         env:
-          CUDA_HOME: /usr/local/cuda-13.0
-          PATH: /usr/local/cuda-13.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          CUDA_HOME: /usr/local/cuda-12.8
+          PATH: /usr/local/cuda-12.8/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           LOOPY_CUDA_ARCHS: "80,86,89,90,120a"
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo build --release --locked --features cuda --bin loopy
+          cargo build --release --locked -p loopy-cli --bin loopy
           strip target/release/loopy
           mkdir -p dist
           cp target/release/loopy dist/loopy-linux-x64
@@ -87,7 +87,7 @@ jobs:
         if: steps.check_asset.outputs.exists != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: glimmer-apex-linux-x64-cuda13
+          name: qwen4-apex-linux-x64-cuda128
           path: |
             dist/loopy-linux-x64.gz
             dist/SHA256SUMS.txt
@@ -140,8 +140,10 @@ jobs:
             fi
             sleep 5
           done
-          # Verify dynamic linking (libcudart.so.13, libcublas.so.13) and built-in Glimmer model registry
+          # Verify dynamic linking (libcudart.so.12, libcublas.so.12) and Qwen4-Apex CLI flags/registry
           docker run --rm "${IMAGE_REPO}:${REL_TAG}" --version
-          docker run --rm "${IMAGE_REPO}:${REL_TAG}" models | grep -q "glimmer-1.5-30b-nvfp4"
+          docker run --rm "${IMAGE_REPO}:${REL_TAG}" models | grep -q "qwen4-35b-ud-q6_k_xl"
+          docker run --rm "${IMAGE_REPO}:${REL_TAG}" serve --help | grep -q -- "--ple"
+          docker run --rm "${IMAGE_REPO}:${REL_TAG}" serve --help | grep -q -- "--no-mtp"
           docker push "${IMAGE_REPO}:${REL_TAG}"
           docker push "${IMAGE_REPO}:latest"

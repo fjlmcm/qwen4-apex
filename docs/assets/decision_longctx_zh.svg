@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 444" width="960" height="444" role="img" aria-label="Qwen4-Apex 百万上下文加速与 0-Decode 决策引擎实测">
+  <defs>
+    <linearGradient id="bgD" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
+    <linearGradient id="eG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+    <linearGradient id="cG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+    <linearGradient id="pG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#c084fc"/></linearGradient>
+    <linearGradient id="kG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
+    <linearGradient id="tG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient>
+    <linearGradient id="sG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+  </defs>
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .title { font-size: 18px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 11px; fill: #94a3b8; }
+    .pt { font-size: 13px; font-weight: 700; fill: #e2e8f0; }
+    .ps { font-size: 10.2px; fill: #94a3b8; }
+    .lbl { font-size: 11px; font-weight: 600; fill: #cbd5e1; }
+    .lbl-d { font-size: 10.8px; fill: #94a3b8; }
+    .val { font-size: 10.6px; font-weight: 700; fill: #f8fafc; }
+  </style>
+  <rect x="2" y="2" width="956" height="440" rx="14" fill="url(#bgD)" stroke="#263244" stroke-width="1.5"/>
+  <text x="32" y="34" class="font title">Qwen4-Apex v0.1.0 · 百万上下文 (1M) 加速与原生 0-Decode 决策引擎</text>
+  <text x="32" y="53" class="font sub">FP16 Tensor-Core 索引器 + 2-Pass 粗排 Top-K（1M TTFT 提速 3.12x）· Packed Ragged POST /v1/decide（高达 67.5万/h）</text>
+
+  <rect x="24" y="68" width="448" height="338" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="40" y="90" class="font pt">1. 真 1M (100万) 上下文捞针解码与 TTFT（全员 PASS）</text>
+  <text x="40" y="106" class="font ps">1,000,089 tokens · 50% 深度精准召回 · FP8/NF4 分页 KV</text>
+
+  <text x="40" y="132" class="font lbl">RTX 4090 48G · UD-Q6 1M FP8 (43.0 GiB)</text>
+  <rect x="40" y="138" width="194" height="15" rx="4" fill="url(#kG)"/>
+  <text x="242" y="150" class="mono val" fill="#fbcfe8">156.7 tok/s · TTFT 238.5s</text>
+
+  <text x="40" y="176" class="font lbl">PRO 6000 96G · UD-Q6 1M FP8 (43.2 GiB)</text>
+  <rect x="40" y="182" width="166" height="15" rx="4" fill="url(#eG)"/>
+  <text x="214" y="194" class="mono val" fill="#34d399">133.3 tok/s · TTFT 191.8s</text>
+
+  <text x="40" y="220" class="font lbl">RTX 5090 32G · Q4 1M NF4 (Wave 4 · 31.9G)</text>
+  <rect x="40" y="226" width="160" height="15" rx="4" fill="url(#cG)"/>
+  <text x="208" y="238" class="mono val" fill="#38bdf8">128.3 tok/s · TTFT 172.9s (3.12x!)</text>
+
+  <text x="40" y="264" class="font lbl">H800 PCIe 80G · UD-Q6 1M FP8 (43.2 GiB)</text>
+  <rect x="40" y="270" width="115" height="15" rx="4" fill="url(#pG)"/>
+  <text x="163" y="282" class="mono val" fill="#e9d5ff">92.2 tok/s · TTFT 330.7s</text>
+
+  <text x="40" y="308" class="font lbl">A800-SXM4 80G · Q4 1M FP8 (36.3 GiB)</text>
+  <rect x="40" y="314" width="93" height="15" rx="4" fill="url(#tG)"/>
+  <text x="141" y="326" class="mono val" fill="#99f6e4">74.8 tok/s · TTFT 415.9s</text>
+
+  <text x="40" y="352" class="font lbl-d">RTX 5090 32G · Q4 1M NF4 (优化前 Wave 3)</text>
+  <rect x="40" y="358" width="76" height="15" rx="4" fill="url(#sG)"/>
+  <text x="124" y="370" class="mono lbl-d">61.1 tok/s · TTFT 540.3s</text>
+
+  <rect x="488" y="68" width="448" height="338" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="90" class="font pt">2. 原生 0-Decode 决策引擎 POST /v1/decide（次/小时）</text>
+  <text x="504" y="106" class="font ps">Packed Ragged 打包预填充 + 98.9% 前缀命中 + &lt;0.05ms 级联</text>
+
+  <text x="504" y="132" class="font lbl">RTX 5090 32G · Q4_K_M (短文 / 2.9K规则)</text>
+  <rect x="504" y="138" width="154" height="15" rx="4" fill="url(#cG)"/>
+  <text x="666" y="150" class="mono val" fill="#38bdf8">674,902/h (187.5/s) · 53.8万/h 规则</text>
+
+  <text x="504" y="176" class="font lbl">PRO 6000 96G · UD-Q6 (短文 / 2.9K规则)</text>
+  <rect x="504" y="182" width="135" height="15" rx="4" fill="url(#eG)"/>
+  <text x="647" y="194" class="mono val" fill="#34d399">590,814/h (164.1/s) · 52.4万/h 规则</text>
+
+  <text x="504" y="220" class="font lbl">H800 PCIe 80G · UD-Q6 (短文 / 2.9K规则)</text>
+  <rect x="504" y="226" width="99" height="15" rx="4" fill="url(#pG)"/>
+  <text x="611" y="238" class="mono val" fill="#e9d5ff">432,057/h (120.0/s) · 35.8万/h 规则</text>
+
+  <text x="504" y="264" class="font lbl">RTX 4090 48G · UD-Q6 (短文 / 2.9K规则)</text>
+  <rect x="504" y="270" width="92" height="15" rx="4" fill="url(#kG)"/>
+  <text x="604" y="282" class="mono val" fill="#fbcfe8">403,035/h (112.0/s) · 36.3万/h 规则</text>
+
+  <text x="504" y="308" class="font lbl">A800-SXM4 80G · Q4 (短文 / 2.9K规则)</text>
+  <rect x="504" y="314" width="83" height="15" rx="4" fill="url(#tG)"/>
+  <text x="595" y="326" class="mono val" fill="#99f6e4">361,663/h (100.5/s) · 28.0万/h 规则</text>
+
+  <text x="504" y="352" class="font lbl-d">优化前串行预填充 (5090 Wave 3)</text>
+  <rect x="504" y="358" width="45" height="15" rx="4" fill="url(#sG)"/>
+  <text x="557" y="370" class="mono lbl-d">197,300/h (慢 3.42x!)</text>
+
+  <text x="480" y="427" text-anchor="middle" class="mono" font-size="9.6" fill="#94a3b8">全 5 档显卡 512K FP8 捞针 100% PASS: 5090 58.7s/155.6 · PRO 6000 63.5s/159.5 · 48G 84.6s/179.2 · H800 106.3s/121.9 · A800 139.4s/97.0</text>
+</svg>

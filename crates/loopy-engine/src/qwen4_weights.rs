@@ -235,6 +235,15 @@ impl Qwen4Weights {
         path: impl AsRef<Path>,
         ple_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_from_gguf_with_options(device, path, ple_path, true)
+    }
+
+    pub fn load_from_gguf_with_options(
+        device: MetalDevice,
+        path: impl AsRef<Path>,
+        ple_path: Option<&Path>,
+        _load_mtp: bool,
+    ) -> Result<Self> {
         let gguf = Arc::new(GgufFile::open_with_ple(path, ple_path)?);
         Self::load_from_gguf_file(device, gguf)
     }

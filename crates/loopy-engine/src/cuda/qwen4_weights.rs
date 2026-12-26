@@ -1545,7 +1545,7 @@ impl Qwen4Uploader {
 
 impl Qwen4Weights {
     pub fn load_from_gguf(device: CudaDevice, path: impl AsRef<Path>) -> Result<Self> {
-        Self::load_from_gguf_with_ple(device, path, None)
+        Self::load_from_gguf_with_options(device, path, None, true)
     }
 
     pub fn load_from_gguf_with_ple(
@@ -1553,11 +1553,32 @@ impl Qwen4Weights {
         path: impl AsRef<Path>,
         ple_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_from_gguf_with_options(device, path, ple_path, true)
+    }
+
+    pub fn load_from_gguf_with_options(
+        device: CudaDevice,
+        path: impl AsRef<Path>,
+        ple_path: Option<&Path>,
+        load_mtp: bool,
+    ) -> Result<Self> {
         let gguf = Arc::new(GgufFile::open_with_ple(path, ple_path)?);
-        Self::load_from_gguf_file(device, gguf)
+        Self::load_from_gguf_file_with_options(device, gguf, load_mtp)
     }
 
     pub fn load_from_gguf_file(device: CudaDevice, gguf: Arc<GgufFile>) -> Result<Self> {
+        Self::load_from_gguf_file_with_options(device, gguf, true)
+    }
+
+    pub fn load_from_gguf_file_with_options(
+        device: CudaDevice,
+        gguf: Arc<GgufFile>,
+        load_mtp: bool,
+    ) -> Result<Self> {
+        let env_no_mtp = std::env::var("LOOPY_QWEN4_NO_MTP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        let load_mtp = load_mtp && !env_no_mtp;
         let config = Qwen4Config::from_gguf(&gguf)?;
         let param_stats = config.estimate_params(&gguf);
         let d = config.hidden_size;
@@ -1639,7 +1660,7 @@ impl Qwen4Weights {
             trunk_layers.push(up.load_layer(&gguf, &config, i)?);
         }
 
-        let mtp = if config.has_mtp() {
+        let mtp = if load_mtp && config.has_mtp() {
             let m = config.n_trunk_layers;
             let enorm = up.upload_1d_f32(&gguf, &format!("blk.{m}.nextn.enorm.weight"), d)?;
             let hnorm =

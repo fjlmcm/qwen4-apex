@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Optional auto-pull before launching (comma- or space-separated built-in aliases, hf:// URIs, or https:// URLs).
-# Example:
-#   LOOPY_PULL_MODELS="glimmer-1.5-30b-nvfp4,glimmer-1.5-30b-dflash-nvfp4"
+# Examples:
+#   32 GB GPU:      LOOPY_PULL_MODELS="qwen4-35b"
+#   48 GB-96 GB:    LOOPY_PULL_MODELS="qwen4-35b-ud-q6_k_xl,qwen4-35b-engram-q8_0"
 if [[ -n "${LOOPY_PULL_MODELS:-}" ]]; then
   for item in ${LOOPY_PULL_MODELS//,/ }; do
     [[ -z "$item" ]] && continue

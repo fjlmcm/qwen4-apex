@@ -1,118 +1,105 @@
-# Glimmer-Apex
+# Qwen4-Apex
 
-**Meta Muse Glimmer 1.5 (30B) 向け ゼロ Python・カスタム再構築（リライト）CUDA + Rust 推論＆ネイティブ意思決定エンジン（`16 GB – 96 GB` NVIDIA GPU 対応）**
+**`32 GB – 96 GB` NVIDIA GPU 向け Qwen4-35B-A3B ゼロ Python・カスタム再構築（リライト）CUDA + Rust 推論＆ネイティブ意思決定エンジン**
 
-[![Release](https://img.shields.io/badge/Release-v0.6.0-f59e0b.svg)](https://github.com/fjlmcm/glimmer-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.1.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2096G%2020.43M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Container](https://img.shields.io/badge/GHCR-ghcr.io%2Ffjlmcm%2Fglimmer--apex-10b981.svg)](#クイックスタート)
+[![CUDA 12.8](https://img.shields.io/badge/CUDA%2012.8-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
+[![Context](https://img.shields.io/badge/Context-32G%201M%20%C2%B7%2048G%201M%20FP8%20%C2%B7%2096G%2011.23M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Container](https://img.shields.io/badge/GHCR-ghcr.io%2Ffjlmcm%2Fqwen4--apex-10b981.svg)](#クイックスタート)
 
 [English](README.md) | [简体中文](README_zh.md) | **日本語**
 
-**`glimmer-apex`** は、Python / PyTorch 依存を一切排除し、**16 GB 普及帯 GPU** からコンシューマ単機・マルチ GPU・48 GB 大容量カード・データセンター GPU まで **Meta Muse Glimmer 1.5 (30B)** の性能をハードウェア限界（Roofline）まで引き出す **カスタム再構築（リライト）CUDA + Rust 推論＆意思決定エンジン**です（[`loopy`](https://github.com/itsthecsguy/loopy) をベースに大幅拡張）。**単一バイナリ**で OpenAI/Anthropic 互換の画像・動画対応生成サーバー（`POST /v1/chat/completions`）と、ネイティブ `0-Decode` マルチモーダル・動画フラッシュ審査エンジン（`POST /v1/decide`）の両方を提供します。
+**`qwen4-apex`** は、[`loopy`](https://github.com/itsthecsguy/loopy) を基盤に深くリファクタリング＆カスタム再構築（リライト）した、スタンドアロン・ゼロ Python の **CUDA + Rust** 推論＆意思決定エンジンです。**Qwen4-35B-A3B**（Gated DeltaNet + 疎 Lightning-Indexer QSA + Engram PLE MoE）の性能を **32 GB RTX 5090**、**48 GB RTX 4090 / Ada**、**80 GB A800 / H800**、**96 GB RTX PRO 6000** で極限まで引き出します。単一バイナリで OpenAI（`/v1/chat/completions`）、Anthropic（`/v1/messages`）、GPU ビットマスク `JSON Schema`、ネイティブ `0-Decode` 意思決定 API（`POST /v1/decide`）を提供します。
 
 ---
 
-## 主な実機検証パフォーマンス一覧（`v0.6.0` · 全 5 世代 10 構成 GPU 実測）
+## 主な成果一覧（`v0.1.0` · 全 4 世代アーキテクチャ・5 構成実機検証済）
 
-| 機能領域 | 実機 GPU ベンチマーク結果 | コア CUDA / Rust 技術革新 |
+| 機能 | 実機ベンチマーク結果 | 主要カーネル・エンジン最適化 |
 | :--- | :--- | :--- |
-| **コンシューマ VRAM で `100%` ロスレス `1M` プール＆`496K` 実測** | **`16 GB`**：`128K` + ViT + MP4（`15.4 GiB`）または `487K` テキスト<br>**`24G / 32G`**：フル `1M` + ViT（`22.5` / `26.8 GiB`；テキスト単体 `26.3 GiB` FP8 / `23.2 GiB` NF4）；**`32K→496K` ニードル `100%`**（5090 `128K` **`175.9 tok/s`**、**`496K` `92.9 tok/s`**）<br>**`48G / 80G / 96G`**：`706万`（4090 48G）· `867万`（H800/A800 FP8）· **`2,043万` 物理 KV**（PRO 6000 96G NF4） | 39層 SWA コンパクト環状バッファ ＋ 13層 Global ページド `FP8`/`NF4_64`（**スパース破棄ゼロ**）＋ ハードウェア `cvt.rn.f16x2.e4m3x2` ＋ `BK=32` 32分割 Split-KV（`128K` 通常デコード **`3.63倍`**・プリフィル **`+70.5%`**）＋ Tier-2 ホスト KV（`17.1倍`） |
-| **決定的・超高速投機＆GPU ツリーサンプリング** | RTX 5090 `NVFP4`：CLI 6課題平均 **`292.5 tok/s`**（ピーク `392.1`）、改修 **`1,392.0`** *(Copy-Lookup)*；**`temp=0.7` `205.7 tok/s`（`+58.6%`）**、Meta 公式 `temp=1.0` **`196.5 tok/s`**；**`8K` MultiSpec `+64%..+95%`** | 96-CTA マルチノード GQA-16 投機ツリー FA2 ＋ **192-CTA 並列 Flash-Merge（`+11.8%`）** ＋ GPU 内ツリーサンプリング（39 MB/step D2H 転送ゼロ）＋ 無劣化 `131K` ドラフタ頭（同一経路 `t=0` `30/30` 完全一致・**32課題 Python＆数学スモーク `32/32 = 100%`**） |
-| **単一 GPU `2,820 E2E / 2,865 dec tok/s` 高並列バッチ** | **PRO 6000 96G `NVFP4`** *(短プロンプト `mt=256`)*：`C=96` **`2,440.7 E2E / 2,485.2 dec`**、**`C=128` `2,819.9 E2E / 2,865.0 dec tok/s`**<br>**RTX 5090**：`pp512` **`8,437.7 tok/s`** · `C=64` **`2,073.4`** (`Q4_K` `mt=256+`) / **`1,858.8 · 1,932.2 dec`** (`NVFP4` `mt=128`)；**H800**：`1,357.1 / 1,376.9`；**A800**：`1,096.9 / 1,112.3` | 再量子化劣化ゼロの `GGML_TYPE_NVFP4` → Blackwell `sm_120a` `mxf4nvf4` Tensor Core 直結 ＋ 単一パス `nvfp4_quant` ＋ `128` スロット CUDA Graph ＋ 16-tok CoW Radix キャッシュ（TTFT `38.7倍`） |
-| **ネイティブ ATEM ツール呼出＆ゼロ FFmpeg 動画理解** | **`OpenEvals / Pi` `262K` 3ターン ATEM ツール呼出 `100%` 合格**（5090/H800/A800、2ターン目 Radix 命中 `47 ms`）；単一画像 **`110.5 ms`** · MP4 動画 **`459.2 ms`** · 9枚画像 **`948.3 ms`** | Meta 公式 `chat_template.jinja` 準拠 `<atem:function_calls>` フォーマッタ＆ストリーミング XML パーサ ＋ BF16 MMA FA2 50層 ViT ＋ 純 Rust 製 MP4/GIF `Conv3d` パイプライン |
-| **ネイティブ `0-Decode` 意思決定（`POST /v1/decide`）** | **短文分類**：**`554K 件/時`**（PRO 6000 `C=64`）· **`545K 件/時`**（5090 `C=32`）· **`287K 件/時`**（H800）<br>**`4.6K` 規約＋ViT**：**`206,971 件/時`**（最短 `53.4 ms`、4090 48G `C=96`）<br>**MP4 1秒フラッシュ動画**：**`10,288 本/時`**（`440.6 ms`、`8/8 = 100%`、5090） | `0-Decode` チャネル早送り ＋ 直交 `A..P` コードブック ＋ Sparse Gather LM Head ＋ GPU L2 内 `202K` 語彙 `LogSumExp`/エントロピー校正 ＋ `< 1 µs` System-2 ロールバック・カスケード |
-| **`100%` `JSON Schema` ＆ホット Multi-LoRA** | `C=32` バッチ **`1,262.4 tok/s`**（`32/32 = 100%` スキーマ準拠、速度低下わずか `3.58%`）· リクエスト単位 Multi-LoRA **`< 0.05 ms` 切替** | `VocabByteTrie`（`97%` UTF-8 枝刈り）＋ GPU L2 ビットマスク FSM · 同一バッチ異種混在 BF16 `--lora` · 直交制御ベクトル `--cvec` · ゼロ NCCL `--tp 2` |
+| **準ロスレス `UD-Q6_K_XL`（`> 公式 FP8`）+ `0-VRAM` `Q8_0` Engram** | **`unsloth/UD-Q6_K_XL`**（`KLD = 0.0269`、公式 FP8 `~0.039` より高精度）+ `20.27 GiB` `Q8_0` Engram（**0 VRAM**）：<br>• **単一 32 GB RTX 5090（`--no-mtp`）**：**`587.9`**（最大 `647.2`）/ **`441.9`**（`t=0.7`）/ **`424.3 tok/s`**（`t=1.0`、`31.8 GiB`）<br>• **単一 48 GB RTX 4090**：**`349.2 tok/s`** + フル **`1M FP8`**（`43.0 GiB`）<br>• **RTX PRO 6000 (96 GB)**：**`522.2 tok/s`** + `C=128` **`3,380 E2E / 3,727 dec`** | マルチシャード分割 GGUF 自動検出 + ホストピン留めメモリ `--ple` ゼロコピー GPU Gather（`BF16`/`Q8_0`/`Q5_1`/`IQ4_NL`）+ 微小 `ssm_beta_alpha` の厳密 `F32` 昇格 + 32 GB 単機対応 `--no-mtp` |
+| **単一 GPU フル `1M` 文脈（`3.12×` 高速化・ニードル合格）** | **RTX 5090（32 GB, `Q4_K_M` `NF4_64`）**：`1,000,089` tok を **`31.89 GiB`** に収容、TTFT **`172.9 s`**（`3.12×`）、デコード **`128.3 tok/s`**（`2.10×`）— **PASS**<br>**4090 48G / PRO 6000 / H800 / A800（`FP8_64`）**：**`1M FP8` 全構成 PASS**（`156.7` / `133.3` / `92.2` / `74.8 tok/s`）<br>**Mega-Pool KV**：48G `2.02M` · H800 `7.26M` · A800 `8.48M` · PRO 6000 **`10.04M–11.23M`** | 256-tok ページド `FP8_64`/`NF4_64` QSA KV + 32-tok `k_raw` リング + カスタム再構築 PTX `mma.sync.aligned.m16n8k16` **FP16 Tensor-Core Lightning Indexer** + 2-Pass 粗選 Top-K + 64-tok L2 サブタイリング |
+| **`100%` 数学的ロスレス `temp > 0` 投機デコード（`2.04×`）** | **RTX 5090（`Q4_K_M` DFlash2）**：`t=0` **`632.2`** · `t=0.7` **`441.5`**（最大 `506.8`）· 公式 `t=1.0` **`438.4 tok/s`**（ベースライン比 **`2.04×`**）<br>**RTX 5090（`UD-Q6 --no-mtp` DFlash2）**：`t=0` **`587.9`** · `t=0.7` **`441.9`** · `t=1.0` **`424.3 tok/s`** | GPU L2 厳密 Leviathan/Chen 棄却サンプリング + `2048`-bit SMEM ブルームフィルタ + Sharpened-TopK $p/q$ 提案分布（8,000 試行モンテカルロ単体テスト検証済） |
+| **`3,380–3,954 tok/s` 高並列バッチ処理（`C = 128`）** | **PRO 6000 (96 GB)**：`UD-Q6 C=128` **`3,380.3 E2E / 3,727.2 dec`**（`Q4 bench`: **`3,953.5`**）<br>**RTX 5090 (32 GB)**：`Q4 C=64` **`3,256.1 E2E / 3,565.4 dec`**（`t=0.7` `2,690.6 E2E`）<br>**H800 (80 GB)**：`2,645.6 E2E` · **A800 (80 GB)**：`2,304.6 E2E` | 4 種のカスタム再構築 **Packed Ragged バッチプリフィル**カーネル + `128` スロット CUDA Graph + BF16 GDN 状態 + GPU L2 サンプリング＆JSON ビットマスク |
+| **ネイティブ `0-Decode` 意思決定エンジン（`POST /v1/decide`）** | **RTX 5090（`Q4_K_M`）**：短文 **`674,902/h`**（`187.5/s`）· 2.9K 規約 **`538,293/h`**（**`3.47×`**）<br>**PRO 6000（`UD-Q6`）**：**`590,814/h`** · **`524,080/h`**<br>**H800 / 4090-48G / A800**：**`432K/h` · `403K/h` · `362K/h`**（`8/8 = 100%` System-2 連携） | Packed Ragged `0-Decode` プリフィル + `98.9%` Radix キャッシュ共有 + L2 厳密確率較正 + `< 0.05 ms` System-2 `<think>` ロールバック連携 |
 
 ---
 
 ## クイックスタート
 
-### 方法 A — 自動最適化デプロイスクリプト（`16G / 24G / 32G / 48G / 96G` GPU を自動判別）
+### 方法 A — ワンコマンド自動デプロイ（`32G / 48G / 80G / 96G` 自動判別）
 
 ```bash
-git clone https://github.com/fjlmcm/glimmer-apex.git && cd glimmer-apex
+git clone https://github.com/fjlmcm/qwen4-apex.git && cd qwen4-apex
 
-# 1. 汎用生成・画像＆MP4/GIF動画理解・JSON Schema・ハイブリッドモード（標準）：
+# 1. 自動モード（48G–96G: UD-Q6_K_XL + Q8_0 Engram、32G: Q4_K_M + DFlash2）:
 ./scripts/deploy_local_gpu.sh
 
-# 2. 専任意思決定＆動画フラッシュ審査 Mega-Pool モード（POST /v1/decide）：
-DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
+# 2. 単一 32 GB RTX 5090 準ロスレスモード（--no-mtp + DFlash2）:
+QUALITY=ud-q6 ./scripts/deploy_local_gpu.sh
 
-# 3. よく使うオプション：
-USE_QAT_NVFP4=1 KV_HOST_CACHE_GB=8 ./scripts/deploy_local_gpu.sh   # Blackwell QAT NVFP4 + 8GB ホスト DRAM Tier-2 KV
-KV_BITS=4 ./scripts/deploy_local_gpu.sh                            # 単一 24GB GPU でフル 1M コンテキスト＋ViT 解放
-GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh                         # デュアル 24GB GPU ゼロ NCCL TP=2
+# 3. 専用 0-Decode 意思決定エンジンモード（POST /v1/decide）:
+DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
 ```
 
-### 方法 B — ビルド不要の Linux `x86_64` プリビルドバイナリ（`CUDA 13` · `sm_80 / 86 / 89 / 90 / 120a`）
+### 方法 B — コンパイル不要の公式プリビルド Linux `x86_64` バイナリ（`CUDA 12.8` · `sm_80 / 86 / 89 / 90 / 120a`）
 
 ```bash
-curl -fsSLO https://github.com/fjlmcm/glimmer-apex/releases/latest/download/loopy-linux-x64.gz
+curl -fsSLO https://github.com/fjlmcm/qwen4-apex/releases/latest/download/loopy-linux-x64.gz
+curl -fsSLO https://github.com/fjlmcm/qwen4-apex/releases/latest/download/SHA256SUMS.txt
+grep "loopy-linux-x64.gz$" SHA256SUMS.txt | sha256sum -c -
 gunzip -f loopy-linux-x64.gz && chmod +x loopy-linux-x64
 
-# Blackwell（RTX 5090 / RTX PRO 6000）— 公式 QAT NVFP4 + DFlash-2：
-./loopy-linux-x64 pull glimmer-nvfp4 && ./loopy-linux-x64 pull glimmer-dflash-nvfp4
-./loopy-linux-x64 serve glimmer-nvfp4 --ctx-size 262144 --host 0.0.0.0 --port 8000
-
-# 24GB–96GB GPU（RTX 3090 / 4090 / L40S / A100 / H100 / H200）— INT4-Q4_K + DFlash-2：
-./loopy-linux-x64 pull glimmer-1.5-30b && ./loopy-linux-x64 pull glimmer-dflash
-./loopy-linux-x64 serve glimmer-1.5-30b --ctx-size 262144 --host 0.0.0.0 --port 8000
+# 48 GB–96 GB GPU（準ロスレス UD-Q6_K_XL + 0-VRAM Q8_0 Engram + 1M FP8）:
+./loopy-linux-x64 pull qwen4-35b-ud-q6_k_xl && ./loopy-linux-x64 pull qwen4-35b-engram-q8_0
+LOOPY_QWEN4_GDN_BF16=1 ./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
+  --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file \
+  --kv-bits 8 --mega-pool --parallel 64 --ctx-size 1048576 --host 0.0.0.0 --port 8000
 ```
 
-### 方法 C — Docker / GHCR コンテナ ＆ Hugging Face Jobs
+### 方法 C — Docker / GitHub Container Registry
 
 ```bash
 docker run --gpus all -p 8000:8000 -v ./models:/models \
-  -e LOOPY_PULL_MODELS="glimmer-nvfp4,glimmer-dflash-nvfp4" \
-  ghcr.io/fjlmcm/glimmer-apex:latest \
-  serve glimmer-nvfp4 --ctx-size 262144 --host 0.0.0.0 --port 8000
+  -e LOOPY_PULL_MODELS="qwen4-35b-ud-q6_k_xl,qwen4-35b-engram-q8_0" \
+  -e LOOPY_QWEN4_PLE="/models/engram-Q8_0.gguf_file" \
+  -e LOOPY_QWEN4_GDN_BF16="1" \
+  ghcr.io/fjlmcm/qwen4-apex:latest \
+  serve qwen4-35b-ud-q6_k_xl --kv-bits 8 --mega-pool --parallel 64 --ctx-size 1048576 --host 0.0.0.0 --port 8000
 ```
 
 ---
 
-## 用途別かんたん GPU ＆ モード選びガイド
+## どの GPU とモードを選ぶべき？（用途別ガイド）
 
-| あなたの利用シーン | おすすめの GPU | 推奨モードと理由（平易な解説） | 起動コマンド |
+*（ホスト RAM の目安：Engram テーブルを 0 VRAM で常駐させるため、`Q4_K_M` は 32 GB 以上、`UD-Q6_K_XL` は 64 GB 以上のシステムメモリを推奨します。）*
+
+| 主な利用シーン | 最適な GPU | おすすめ構成と理由 | 実行コマンド |
 | :--- | :--- | :--- | :--- |
-| **個人メイン機 ／ 1〜15人の小規模チーム**<br>*開発、画像・動画 QA、コードベース全体や長編資料の読解* | **`RTX 5090 (32 GB)`** | **汎用生成モード（標準）**：ほぼ待ち時間ゼロで応答し、最初からフル 100万トークンの記憶容量と画像・動画理解が有効。 | `./scripts/deploy_local_gpu.sh` |
-| **大量の投稿・画像・ショート動画審査ゲートウェイ**<br>*長文規約に基づき何百万件もの投稿・商品画像・MP4動画を高速審査* | **`48 GB 大容量 GPU`** *(`48G 4090/4090D`, `L40S`, `6000 Ada`)* または **`RTX 5090`** | **専任意思決定モード（`/v1/decide`）**：48G 単機で1日約 **500万件**の短文審査（`53 ms`）と **706万トークン**の大容量メモリを両立；5090 単機で約 **24.7万本/日** のMP4動画フラッシュ審査を実現。 | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh`<br>*(706万KVは `KV_BITS=4` 追加)* |
-| **「まず審査し、通過分を JSON でリライト」2段階処理**<br>*20〜80並列、2千〜2万語 ＋ 3〜9枚画像* | **`48 GB 大容量 GPU`** | **ハイブリッド大容量モード**：**1つのプロセス**で `/v1/decide` 審査と `100%` スキーマ準拠 `/v1/chat/completions` リライトを同時処理（`340万` 共有 KV プール）。 | `MEGA_KV_POOL=1 ./scripts/deploy_local_gpu.sh` |
-| **定番の単一 `24 GB` カード ／ デュアル `24 GB` 機** | **`RTX 4090 / 3090 (24 GB)`** | 単機でも `KV_BITS=4` でフル 100万コンテキスト＋画像・動画認識が動作。2枚刺し機は `GLIMMER_TP=2` で 48GB 空間に合体。 | 単機1M：`KV_BITS=4 ./scripts/deploy_local_gpu.sh`<br>2枚合体：`GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh` |
-| **普及帯の `16 GB` カードで 30B 画像＋動画モデルを稼働** | **`16 GB GPU`**<br>*(`RTX 4060 Ti 16G`, `4080 16G`, `5060 Ti 16G`, `A4000`)* | **自動 `16 GB` 混合精度モード**：16GB VRAM に 30B 本体＋画像・MP4動画理解＋`128K` 記憶（テキストのみなら `487K`）を完全収容。 | 画像・動画：`./scripts/deploy_local_gpu.sh`<br>長文テキスト：`ENABLE_VISION=0 ./scripts/deploy_local_gpu.sh` |
+| **個人のコーディング・推論で最高品質を追求**<br>*単一デスクトップ機で公式 FP8 を超える忠実度と爆速応答* | **`RTX 5090 (32 GB)`** | **`UD-Q6_K_XL` + `DFlash2`（`--no-mtp`）** — **424–647 tok/s** の超高速生成を保ちながら、準ロスレス品質を単一 32 GB カード内に収容（`31.8 GiB`、最大 `128K`）。 | `QUALITY=ud-q6 ./scripts/deploy_local_gpu.sh` |
+| **少人数チーム（5–40名）、100万トークン読解、大量モデレーション** | **`RTX 5090 (32 GB)`** | **`Q4_K_M` + `DFlash2`** — 単一 32 GB で **1M 文脈**（`128 tok/s`）、**64 並列チャット**（`3,256 E2E`）、または **毎時 67.5 万件**の `/v1/decide` 審査を実現。 | `./scripts/deploy_local_gpu.sh` |
+| **品質・1M FP8 長文脈・チーム並列を 1 枚で両立する万能機** | **`RTX 4090 48 GB`** *（または `L40S` / `6000 Ada`）* | **`UD-Q6_K_XL` + `Q8_0` Engram** — 準ロスレス品質で **フル 1M FP8 文脈（`43 GiB`・`157 tok/s`）**、**64 並列（`1,985 E2E`）**、**毎時 40.3 万件判定**を 1 枚でこなします。 | `./scripts/deploy_local_gpu.sh` |
+| **企業向け高並列 API・数百万トークン共有 KV プール** | **`RTX PRO 6000 (96 GB)`**<br>または **`H800 / H100 (80 GB)`** | **`UD-Q6_K_XL` + `Q8_0` Engram** — **128 並列**（PRO 6000 `3,380 E2E` / H800 `2,646 E2E`）、**5.45M–10.04M** KV プール、**毎時 43万–59万件判定**。*（H800 PCIe の単流は内蔵 MTP が最速のため `ENABLE_DFLASH=0` 推奨）* | PRO 6000: `./scripts/deploy_local_gpu.sh`<br>H800: `ENABLE_DFLASH=0 ./scripts/deploy_local_gpu.sh` |
+| **既存の Ampere データセンター GPU 活用（`A100 / A800 80 GB`）** | **`A800 / A100 (80 GB)`** | **`Q4_K_M`（内蔵 MTP）** — 既存 `sm_80` 環境で **128 並列（`2,305 E2E`）**、**8.48M NF4 KV**、フル **1M FP8**、**毎時 36.2 万件判定**を解放。 | `QUALITY=q4 ENABLE_DFLASH=0 ./scripts/deploy_local_gpu.sh` |
 
 ---
 
-## 単一バイナリ内のデュアルエンジン構成
+## ベンチマーク＆実機マトリクス
 
-### エンジン 1：汎用生成・マルチモーダル動画・`JSON Schema`（`POST /v1/chat/completions`）
+![Qwen4-Apex 実機ベンチマーク概要](docs/assets/hero_benchmarks_ja.svg)
 
-![Glimmer-Apex 汎用生成＆マルチスロット投機ベンチマーク](docs/assets/hero_benchmarks_ja.svg)
+![Qwen4-Apex 複数世代 GPU 実機マトリクス](docs/assets/multi_gpu_matrix_ja.svg)
 
-- **96-CTA 投機ツリー FA2 ＋ 192-CTA 並列 Merge ＋ GPU ツリーサンプリング**：RTX 5090 で CLI 6課題平均 **`292.5 tok/s`（`+11.8%`）**、**`temp=0.7` `205.7 tok/s`（`+58.6%`）**、Meta 公式 `temp=1.0` **`196.5 tok/s`**、`496K` (~500K) ニードル **`92.9 tok/s`（`100%`）**、`8K` Split-KV MultiSpec **`+64%..+95%`**、32課題 Python＆数学スモークテスト **`32/32 = 100%`** を実証。
-- **PRO 6000 96G `2,820 E2E / 2,865 dec tok/s` ＆ ネイティブ ATEM ツール呼出 ＆ `100%` `JSON Schema` / Multi-LoRA**：PRO 6000 `C=128`（短プロンプト `mt=256`）**`2,819.9 E2E / 2,865.0 dec tok/s`**（`C=96`: `2,440.7 / 2,485.2`）＋ **`2,043万` NF4 KV プール**、`pp512` **`8,437.7 tok/s`**、`OpenEvals / Pi` `262K` ATEM `100%` 合格、`C=32` `json_schema` **`1,262.4 tok/s`**、`< 0.05 ms` 同一バッチ Multi-LoRA に対応。
+![Qwen4-Apex 1M 長文脈と意思決定エンジン](docs/assets/decision_longctx_ja.svg)
 
-### エンジン 2：ネイティブ `0-Decode` マルチモーダル＆動画意思決定エンジン（`POST /v1/decide`）
-
-![Glimmer-Apex ネイティブ意思決定エンジン実測](docs/assets/decision_engine_ja.svg)
-
-- **`0-Decode` チャネル早送り ＋ Sparse Gather LM Head ＋ GPU L2 内 `202K` 全語彙校正**：生成トークン `0` で任意 `2..=16` ラベルの確率分布・シャノンエントロピー $H_{\text{vocab}}$・校正済信頼度を単一パス出力。`cascade_threshold` 未満のグレーゾーン案件のみ **`< 1 µs` で `7` トークン巻き戻し（再プレフィル一切不要）**、`to=self` 深い推論へ移行。
-- **実機スループット**：単一 RTX 5090 で **`545,040 件/時`（`151.4 件/秒`）** および **MP4 1秒フラッシュ動画審査 `10,288 本/時`（`440.6 ms`、`8/8 = 100%`）**；単一 RTX 4090 48G（`4.6K` 企業規約＋ViT 有効）で **`206,971 件/時`（最短 `53.4 ms`、従来 `/v1/chat` 比 `9.52×–13.42×`）** と **`706万` NF4 KV プール**を実現。
+詳細なカーネル設計、Wave 1–4 最適化記録、および全 GPU の詳細テーブルは [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) と [`docs/api.md`](docs/api.md) をご参照ください。
 
 ---
 
-## 10構成・全5世代 GPU 実機マトリクス（`sm_80 / 86 / 89 / 90 / 120a` · `16 GB – 96 GB`）
+## ライセンス＆謝辞
 
-![Glimmer-Apex マルチ世代GPU実機ベンチマーク](docs/assets/multi_gpu_matrix_ja.svg)
+**MIT OR Apache-2.0** デュアルライセンス（[`LICENSE-MIT`](LICENSE-MIT)、[`LICENSE-APACHE`](LICENSE-APACHE)、[`NOTICE`](NOTICE)）。
 
-![Glimmer-Apex 並列スケーリング曲線](docs/assets/concurrency_scaling_ja.svg)
-
-全 10 構成（RTX PRO 6000 96G・RTX 5090・H800 PCIe・A800 80G・RTX 4090 48G・2×4090 TP=2・RTX 4090 24G・RTX 3090・L4・RTX A4000 16G）の詳細ベンチマーク・Roofline 解析・アブレーション実験は [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)、CLI・モデル一覧・Docker ガイドは [`docs/usage.md`](docs/usage.md)、更新履歴は [`CHANGELOG.md`](CHANGELOG.md) を参照してください。
-
----
-
-## 謝辞・ライセンス
-
-- **ライセンス**：**[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** デュアルライセンス（[`NOTICE`](NOTICE) 参照）。
-- **謝辞**：基盤エンジン [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)（MIT / Apache-2.0）、モデルアーキテクチャおよび量子化重み Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)（Apache-2.0）、直交制御ベクトル手法 [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata)（Apache-2.0）、マルチノード投機ツリー注意機構および Drafter Shortlist の設計着想 [`Koki-dec/muse-glimmer-photon-5090`](https://github.com/Koki-dec/muse-glimmer-photon-5090)（MIT）。本リポジトリにモデル重みは同梱していません。
+- [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)（MIT OR Apache-2.0）を基盤にリファクタリング＆大幅拡張。
+- モデル・量子化エコシステム（重みファイルは本リポジトリに含まれません）：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen)、[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)、[`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF)、[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。

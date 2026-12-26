@@ -35,7 +35,7 @@ fi
 
 echo "[release] Creating GitHub Release $TAG with multi-arch CUDA binary (sm_80/86/89/90/120a)..."
 gh release create "$TAG" "$GZ" "$SUMS" \
-  --title "Glimmer-Apex ($TAG) — Multi-Arch CUDA Binary (RTX 3090 / 4090 / 5090 / L4 / A100 / H100 / PRO 6000)" \
-  --notes "Prebuilt stripped Linux x86_64 CUDA binary embedding native SASS across 5 NVIDIA generations: **sm_80 (A100)**, **sm_86 (RTX 3090)**, **sm_89 (RTX 4090 / L4)**, **sm_90 (H100)**, and **sm_120a (RTX 5090 / RTX PRO 6000 Blackwell)**.
+  --title "Qwen4-Apex ($TAG) — Multi-Arch CUDA Binary (RTX 5090 / 4090-48G / A800 / H800 / RTX PRO 6000)" \
+  --notes "Prebuilt stripped Linux x86_64 CUDA 12.8 binary (GLIBC 2.31+) embedding native SASS across 5 NVIDIA generations: **sm_80 (A100/A800)**, **sm_86 (RTX 3090)**, **sm_89 (RTX 4090 / L40S)**, **sm_90 (H100/H800)**, and **sm_120a (RTX 5090 / RTX PRO 6000 Blackwell)**.
 
-Includes all 6 Glimmer-Apex breakthroughs (1M Paged FP8 KV + SWA Rings, Q8_32 BF16 Tensor-Core 50-Layer ViT, Zero-Re-Prefill 96-Slot Batching, L2-Fused Multinomial Sampling, and Kernel-Fused 51-Layer Control Vectors). Automatically fetched by \`./scripts/deploy_local_gpu.sh\`."
+Includes all Qwen4-Apex v0.1.0 breakthroughs: Paged FP8/NF4 QSA KV + 1M context on a single 32GB/48GB/80GB/96GB GPU, native multi-shard split GGUF + zero-VRAM host-pinned \`--ple\` Engram overlay (\`unsloth/UD-Q6_K_XL\` KLD 0.0269 > official FP8) + \`--no-mtp\`, Tensor-Core FP16 Lightning Indexer + 2-pass coarse top-K, Packed Ragged Batch Prefill up to 128 slots, 100% lossless \`temp > 0\` sharpened-topK \$p/q\$ DFlash2 & MTP speculative decoding, and native 0-decode \`POST /v1/decide\`. Automatically fetched and SHA-256 verified by \`./scripts/deploy_local_gpu.sh\`."

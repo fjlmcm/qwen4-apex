@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG CUDA_VERSION=13.0.1
+ARG CUDA_VERSION=12.8.2
 ARG UBUNTU_VERSION=24.04
 # BUILD_MODE:
 #   - "source"   (default): compile CUDA + Rust from local source (sm_80,86,89,90,120a)
@@ -25,7 +25,7 @@ ENV LOOPY_CUDA_ARCHS=${LOOPY_CUDA_ARCHS}
 
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked --features cuda --bin loopy \
+RUN cargo build --release --locked -p loopy-cli --bin loopy \
  && strip target/release/loopy \
  && install -Dm755 target/release/loopy /out/loopy
 
@@ -43,9 +43,9 @@ WORKDIR /tmp/fetch
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -euo pipefail; \
     if [ "${PREBUILT_TAG}" = "latest" ]; then \
-      BASE_URL="https://github.com/fjlmcm/glimmer-apex/releases/latest/download"; \
+      BASE_URL="https://github.com/fjlmcm/qwen4-apex/releases/latest/download"; \
     else \
-      BASE_URL="https://github.com/fjlmcm/glimmer-apex/releases/download/${PREBUILT_TAG}"; \
+      BASE_URL="https://github.com/fjlmcm/qwen4-apex/releases/download/${PREBUILT_TAG}"; \
     fi; \
     curl -fsSL -H "Cache-Control: no-cache" --retry 4 -o loopy-linux-x64.gz "${BASE_URL}/loopy-linux-x64.gz"; \
     curl -fsSL -H "Cache-Control: no-cache" --retry 4 -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"; \
@@ -58,9 +58,9 @@ FROM ${BUILD_MODE}-builder AS selected-builder
 
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
 
-LABEL org.opencontainers.image.title="glimmer-apex" \
-      org.opencontainers.image.description="Native CUDA + Rust inference & decision engine for Meta Muse Glimmer 1.5 (30B) across 16GB-96GB GPUs (sm_80/86/89/90/120a)" \
-      org.opencontainers.image.source="https://github.com/fjlmcm/glimmer-apex" \
+LABEL org.opencontainers.image.title="qwen4-apex" \
+      org.opencontainers.image.description="Native CUDA + Rust inference & decision engine for Qwen4-35B-A3B (1M context, split GGUF + zero-VRAM --ple Engram, lossless temp>0 DFlash2/MTP, 128-slot packed batching, 0-decode /v1/decide) across 32GB-96GB GPUs (sm_80/86/89/90/120a)" \
+      org.opencontainers.image.source="https://github.com/fjlmcm/qwen4-apex" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -87,11 +87,13 @@ WORKDIR /home/loopy
 
 EXPOSE 8000 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
   CMD curl -fsS http://127.0.0.1:${LOOPY_PORT:-8000}/ready || curl -fsS http://127.0.0.1:8080/ready || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-# Default command serves Muse Glimmer 1.5 (30B) at 262,144 context on port 8000.
-# Set LOOPY_PULL_MODELS="glimmer-1.5-30b,glimmer-1.5-30b-dflash" (or glimmer-nvfp4,glimmer-dflash-nvfp4 on Blackwell)
-# to automatically pull weights into /models on first boot, or mount local GGUFs at /models.
-CMD ["serve", "glimmer-1.5-30b", "--ctx-size", "262144", "--host", "0.0.0.0", "--port", "8000"]
+# Default command serves Qwen4-35B-A3B at 262,144 context with FP8 KV on port 8000.
+# - 32 GB GPU (RTX 5090):      LOOPY_PULL_MODELS="qwen4-35b"
+# - 48 GB–96 GB GPU (4090-48G / A800 / H800 / PRO 6000):
+#     LOOPY_PULL_MODELS="qwen4-35b-ud-q6_k_xl,qwen4-35b-engram-q8_0"
+#     LOOPY_MODEL="qwen4-35b-ud-q6_k_xl" LOOPY_QWEN4_PLE="/models/engram-Q8_0.gguf_file"
+CMD ["serve", "qwen4-35b", "--ctx-size", "262144", "--kv-bits", "8", "--host", "0.0.0.0", "--port", "8000"]

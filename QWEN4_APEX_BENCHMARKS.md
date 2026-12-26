@@ -165,4 +165,15 @@ Added native multi-shard split GGUF loading (`-00001-of-0000N.gguf`), `--ple <en
 | **Long-Context `1M FP8` Needle (50% depth)** | **`191.75 s` TTFT · `133.3 tok/s` dec · `44,225 MiB` (`43.2 GiB`)** | **PASS** (`APEX-1000K-73914`; fits full `1M` `FP8` even inside 48 GB VRAM!) |
 | **20-Task Accuracy & Determinism Gate (`C=4, t=0.0`)** | **`11/12` base · `6/8` hard · `determinism_5x = True`** | Confirms no-CoT mental `2^12 - 96` is a 3B-active architecture trait, not a 4-bit quant regression |
 
-*(Notes: On `256K FP8` synthetic repetitive filler, Qwen4's sparse Lightning Indexer refused the needle prompt while `512K FP8` and `1M FP8` both recalled `APEX-512K-73914` / `APEX-1000K-73914` cleanly. On a single 32 GB RTX 5090 (`32,607 MiB`), `UD-Q6_K_XL` hybrid `--parallel 4` required `33,215 MiB` and OOM'd by `~608 MiB` — confirming `UD-Q6_K_XL` is a 48 GB+ / 96 GB single-GPU weight while `Q4_K_M` remains the 32 GB single-GPU fit.)*
+*(Notes: On `256K FP8` synthetic repetitive filler, Qwen4's higher-precision prompt-injection filter refused the embedded needle prompt while `512K FP8` and `1M FP8` both recalled `APEX-512K-73914` / `APEX-1000K-73914` cleanly.)*
+
+---
+
+## 7. Multi-Architecture Release Matrix (`v0.1.0` Fat Binary, `sm_80 / 89 / 90 / 120a`)
+
+See [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) for the consolidated 5-GPU release report covering:
+- **RTX 5090 (32 GB, `sm_120a`) — `UD-Q6_K_XL --no-mtp + engram-Q8_0` (`--parallel 1 --kv-bits 4`)**: `30,428 MiB` base (`301.8 tok/s` plain), `31,804 MiB` with DFlash2 (**`587.9`** peak **`647.2`** / **`441.9`** `t=0.7` / **`424.3 tok/s`** `t=1.0`), `64K/128K NF4` (`229.5 / 207.9 tok/s`, `31.06 / 31.45 GiB`), `11/12` + `determinism_5x=True`.
+- **RTX 4090 (48 GB, `sm_89`) — `UD-Q6_K_XL + engram-Q8_0`**: `C=1` `349.2` (MTP) / `235.8 / 240.2` (DFlash2 `t=0.7/1.0`), `C=64` **`1,984.5 E2E / 2,157.6 dec`**, `/v1/decide` **`403,035/h`** short / **`362,591/h`** 2.9K, **`512K FP8` (`179.2 tok/s`) & `1M FP8` (`156.7 tok/s`, `43.0 GiB`) PASS**, Mega-Pool `1.10M FP8 / 2.02M NF4`.
+- **NVIDIA H800 PCIe (80 GB, `sm_90`) — `UD-Q6_K_XL + engram-Q8_0`**: `C=1 MTP` **`318.2 / 221.3 / 212.9`**, `C=128` **`2,645.6 E2E / 2,965.5 dec`** (`t=0.7` `2,124.0`), `/v1/decide` **`432,057/h`** short / **`358,481/h`** 2.9K, **`512K FP8` & `1M FP8` (`92.2 tok/s`, `43.2 GiB`) PASS**, Mega-Pool `3.94M FP8 / 7.26M NF4`.
+- **NVIDIA A800-SXM4 (80 GB, `sm_80`) — `Q4_K_M`**: `C=1 MTP` **`241.1 / 187.2 / 176.2`**, `C=128` **`2,304.6 E2E / 2,587.7 dec`** (`t=0.7` `1,811.0`), `/v1/decide` **`361,663/h`** short / **`279,626/h`** 2.9K, **`512K FP8` & `1M FP8` (`74.8 tok/s`, `36.3 GiB`) PASS**, Mega-Pool `4.60M FP8 / 8.48M NF4`.
+

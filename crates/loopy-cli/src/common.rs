@@ -107,6 +107,10 @@ pub struct RuntimeOpts {
     /// Optional standalone Qwen4 PLE / engram table GGUF override (e.g., Unsloth `engram-Q8_0.gguf_file` or `engram-BF16.gguf_file`; falls back to `LOOPY_QWEN4_PLE`).
     #[arg(long, value_name = "PATH")]
     pub ple: Option<std::path::PathBuf>,
+
+    /// Skip uploading Qwen4's built-in `blk.40` MTP layer to VRAM (saves ~1.8 GiB on Q8_0 MTP / UD-Q6_K_XL, allowing single-GPU 32 GB operation with DFlash2 or larger KV pools; falls back to `LOOPY_QWEN4_NO_MTP=1`).
+    #[arg(long)]
+    pub no_mtp: bool,
 }
 
 impl RuntimeOpts {
@@ -120,6 +124,15 @@ impl RuntimeOpts {
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from)
         })
+    }
+
+    pub fn resolved_load_mtp(&self) -> bool {
+        if self.no_mtp {
+            return false;
+        }
+        !std::env::var("LOOPY_QWEN4_NO_MTP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
     }
 
     /// Errors if `--kv-offload` was given for an engine that has no K/V offload.
@@ -149,6 +162,7 @@ impl Default for RuntimeOpts {
             lora: Vec::new(),
             kv_host_cache_gb: None,
             ple: None,
+            no_mtp: false,
         }
     }
 }
@@ -362,10 +376,11 @@ impl LoadedQwen4Runtime {
         let t0 = Instant::now();
         let device = Device::system_default()?;
         let ple_path = opts.resolved_ple();
-        let weights = Arc::new(Qwen4Weights::load_from_gguf_with_ple(
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_with_options(
             device,
             model_path,
             ple_path.as_deref(),
+            opts.resolved_load_mtp(),
         )?);
         let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
         let kv_cap = ctx_size

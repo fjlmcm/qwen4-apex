@@ -22,10 +22,10 @@ use loopy_core::ModelArch;
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     warmup_dspark, warmup_qwen4_dflash2, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter,
-    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4DFlash2Drafter, CudaQwen4Engine,
-    CudaQwen4Vision, DSparkCudaOptions, Device, EngineConfig, GlimmerCudaOptions, Inkling2Weights,
-    Q4DFlashOptions, Qwen4BatchOptions, Qwen4KvBits, Qwen4Weights, INKLING2_MAX_BATCH_SEQS,
-    QWEN4_MAX_BATCH_SEQS,
+    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4Audio, CudaQwen4DFlash2Drafter,
+    CudaQwen4Engine, CudaQwen4Vision, DSparkCudaOptions, Device, EngineConfig, GlimmerCudaOptions,
+    Inkling2Weights, Q4DFlashOptions, Qwen4BatchOptions, Qwen4KvBits, Qwen4Weights,
+    INKLING2_MAX_BATCH_SEQS, QWEN4_MAX_BATCH_SEQS,
 };
 use loopy_engine::{BatchEngineConfig, BatchGemma4Engine, MAX_BATCH_SEQS};
 #[cfg(not(target_os = "macos"))]
@@ -34,7 +34,10 @@ use loopy_gguf::{ReasoningEffort, Tokenizer};
 use tokio::sync::Mutex;
 
 #[cfg(not(target_os = "macos"))]
-use crate::common::{resolve_inkling2_repack, resolve_qwen4_mmproj, resolve_spec_mode_for_arch};
+use crate::common::{
+    resolve_inkling2_repack, resolve_qwen4_audioproj, resolve_qwen4_mmproj,
+    resolve_spec_mode_for_arch,
+};
 use crate::common::{
     detect_model_arch, open_weights, LoadedRuntime, RuntimeOpts,
 };
@@ -140,6 +143,7 @@ pub struct AppState {
     /// Most input bytes one token can cover, see `protocol::max_token_bytes`.
     pub max_token_bytes: usize,
     pub has_vision: bool,
+    pub has_audio: bool,
     pub no_ui: bool,
     pub created_unix: u64,
     pub req_counter: Arc<AtomicU64>,
@@ -439,11 +443,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let _ = (&mut vocab_trie, &mut loaded_loras, &mut model_aliases);
 
-    let (tokenizer, backend, max_batch, spec_name, has_vision): (
+    let (tokenizer, backend, max_batch, spec_name, has_vision, has_audio): (
         Arc<Tokenizer>,
         ServeBackend,
         usize,
         String,
+        bool,
         bool,
     ) =
         match arch {
@@ -536,6 +541,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         eff_batch,
                         spec_label,
                         false,
+                        false,
                     )
                 }
                 #[cfg(target_os = "macos")]
@@ -585,9 +591,32 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         None
                     };
                     let has_vis = vision.is_some();
-                    // Enable compact QSA path when vision is loaded so 3D Interleaved M-RoPE works
-                    // seamlessly across FP16, FP8, and NF4 KV caches while keeping text-only identical.
+                    let audioproj_path = resolve_qwen4_audioproj(
+                        &model_path,
+                        args.runtime_opts.audioproj.as_deref(),
+                    );
+                    let audio = if let Some(ref ap) = audioproj_path {
+                        anyhow::ensure!(
+                            ap.exists(),
+                            "Qwen4 native audio projector GGUF not found: {}",
+                            ap.display()
+                        );
+                        let aud_gguf = GgufFile::open(ap)?;
+                        let aud = CudaQwen4Audio::load(&aud_gguf, weights.config().hidden_size)?;
+                        eprintln!(
+                            "[qwen4-apex] loaded native 32-layer AuT audio encoder + Zero-LoRA bridge {} ({:.2} GiB VRAM)",
+                            ap.display(),
+                            aud.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                        );
+                        Some(aud)
+                    } else {
+                        None
+                    };
+                    let has_aud = audio.is_some();
+                    // Enable compact QSA path when vision or audio is loaded so multimodal spans
+                    // work seamlessly across FP16, FP8, and NF4 KV caches while keeping text-only identical.
                     let force_compact = has_vis
+                        || has_aud
                         || std::env::var("LOOPY_QWEN4_COMPACT_KV")
                             .is_ok_and(|v| v.trim() != "0");
                     let mut single_engine = CudaQwen4Engine::new_with_kv_options(
@@ -657,7 +686,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     )));
                     if let Some(ref be) = batch_engine {
                         eprintln!(
-                            "[qwen4-apex] hybrid runtime ready: kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}, vision={}",
+                            "[qwen4-apex] hybrid runtime ready: kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}, vision={}, audio={}",
                             be.kv_bits().label(),
                             be.gdn_bf16(),
                             be.physical_kv_tokens(),
@@ -665,15 +694,17 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                             eff_batch,
                             args.ctx_size,
                             dflash.is_some(),
-                            has_vis
+                            has_vis,
+                            has_aud
                         );
                     } else {
                         eprintln!(
-                            "[qwen4-apex] single-stream runtime ready: kv_bits={}, ctx_size={}, dflash2={}, vision={}",
+                            "[qwen4-apex] single-stream runtime ready: kv_bits={}, ctx_size={}, dflash2={}, vision={}, audio={}",
                             single_engine.kv_bits().label(),
                             args.ctx_size,
                             dflash.is_some(),
-                            has_vis
+                            has_vis,
+                            has_aud
                         );
                     }
                     let base_spec = if dflash.is_some()
@@ -693,6 +724,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         dflash,
                         batch_engine,
                         vision,
+                        audio,
                         Arc::clone(&tokenizer),
                         spec_mode,
                         draft_len,
@@ -705,6 +737,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         eff_batch,
                         spec_label,
                         has_vis,
+                        has_aud,
                     )
                 }
                 #[cfg(target_os = "macos")]
@@ -840,7 +873,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         if use_drafter { draft_len } else { 0 },
                         Arc::clone(&metrics),
                     );
-                    (tokenizer, ServeBackend::Glimmer { tx }, max_b, spec_label, has_vis)
+                    (tokenizer, ServeBackend::Glimmer { tx }, max_b, spec_label, has_vis, false)
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -877,6 +910,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         max_batch,
                         "batch".to_string(),
                         false,
+                        false,
                     )
                 } else {
                     if args.parallel.unwrap_or(1) > 1 && args.assistant.is_some() {
@@ -904,6 +938,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         },
                         1,
                         spec_label,
+                        false,
                         false,
                     )
                 }
@@ -938,6 +973,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         cors_origin: args.cors_origin.filter(|o| !o.trim().is_empty()),
         max_token_bytes: protocol::max_token_bytes(&tokenizer),
         has_vision,
+        has_audio,
         no_ui: args.no_ui,
         created_unix: protocol::unix_timestamp(),
         req_counter: Arc::new(AtomicU64::new(1)),
@@ -1019,6 +1055,7 @@ mod tests {
             cors_origin: None,
             max_token_bytes: protocol::max_token_bytes(&tokenizer),
             has_vision: false,
+            has_audio: false,
             no_ui: false,
             created_unix: 1_700_000_000,
             req_counter: Arc::new(AtomicU64::new(1)),
@@ -1071,6 +1108,7 @@ mod tests {
             cors_origin: None,
             max_token_bytes: protocol::max_token_bytes(&tokenizer),
             has_vision: false,
+            has_audio: false,
             no_ui: false,
             created_unix: 1_700_000_000,
             req_counter: Arc::new(AtomicU64::new(1)),

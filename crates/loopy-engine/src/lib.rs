@@ -2,6 +2,7 @@ pub mod error;
 pub mod glimmer_mm;
 pub mod glimmer_spec;
 pub mod profiler;
+pub mod qwen4_audio_fe;
 pub mod qwen4_mm;
 pub mod qwen4_spec_policy;
 pub mod speculative;
@@ -84,7 +85,7 @@ pub use cuda::{
     glimmer_lookup_continuation, parse_glimmer_lora_spec, warmup_dspark, warmup_qwen4_dflash2, AssistantWeights, BatchEngineConfig, BatchGemma4Engine,
     BatchInkling2Engine, BatchQwen4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput,
     BatchedKvCache, CudaDSparkDrafter, CudaGlimmerEngine, CudaGlimmerVision, CudaInkling2Engine,
-    CudaQwen4DFlash2Drafter, CudaQwen4Engine, CudaQwen4Vision, DSparkCudaOptions, DSparkRunStats,
+    CudaQwen4Audio, CudaQwen4DFlash2Drafter, CudaQwen4Engine, CudaQwen4Vision, DSparkCudaOptions, DSparkRunStats,
     EngineConfig,
     ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, GlimmerCudaOptions,
     GlimmerDecideSlotInput, GlimmerLoraSpec, GlimmerRunStats,
@@ -106,6 +107,10 @@ pub use glimmer_mm::{
     GlimmerVideoOptions,
 };
 pub use profiler::{EngineProfile, StageProfile};
+pub use qwen4_audio_fe::{
+    compute_whisper_log_mel_128, decode_audio_to_16k_mono, decode_data_url_or_base64_audio,
+    qwen4_aut_output_tokens, QWEN4_AUDIO_END_ID, QWEN4_AUDIO_PAD_ID, QWEN4_AUDIO_START_ID,
+};
 pub use qwen4_mm::{
     build_qwen4_mrope_positions, build_qwen4_prefix_cache_key_raw,
     build_qwen4_prefix_cache_key_spans, decode_qwen4_rgb, default_qwen4_max_image_tokens,

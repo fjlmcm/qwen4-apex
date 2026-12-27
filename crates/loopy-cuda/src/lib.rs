@@ -31,6 +31,8 @@ pub mod kernels;
 #[cfg(feature = "cuda")]
 pub mod qwen4_apex;
 #[cfg(feature = "cuda")]
+pub mod qwen4_audio;
+#[cfg(feature = "cuda")]
 pub mod qwen4_dflash;
 #[cfg(feature = "cuda")]
 pub mod qwen4_ref;

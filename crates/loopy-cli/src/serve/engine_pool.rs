@@ -21,9 +21,9 @@ use loopy_engine::{
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     build_qwen4_prefix_cache_key_raw, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter,
-    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4DFlash2Drafter, CudaQwen4Engine,
-    CudaQwen4Vision, DSparkRunStats, GenerateConfig, GlimmerDecideSlotInput, GlimmerImageSpan,
-    Q4DFlashRunStats, Qwen4DecideSlotInput, Qwen4ImageSpan,
+    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4Audio, CudaQwen4DFlash2Drafter,
+    CudaQwen4Engine, CudaQwen4Vision, DSparkRunStats, GenerateConfig, GlimmerDecideSlotInput,
+    GlimmerImageSpan, Q4DFlashRunStats, Qwen4DecideSlotInput, Qwen4ImageSpan,
 };
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
@@ -971,30 +971,61 @@ fn parse_qwen4_system2_cascade_output(
 #[cfg(not(target_os = "macos"))]
 fn encode_qwen4_media_batch(
     vision: &mut Option<CudaQwen4Vision>,
+    audio: &mut Option<CudaQwen4Audio>,
     groups: &[&[Qwen4RawMedia]],
 ) -> Result<Vec<Vec<Qwen4ImageSpan>>, String> {
     let total: usize = groups.iter().map(|g| g.len()).sum();
     if total == 0 {
         return Ok(vec![Vec::new(); groups.len()]);
     }
-    let Some(vis) = vision.as_mut() else {
-        return Err("Multimodal image/video input requires --mmproj (mmproj-BF16.gguf).".into());
-    };
-    let mut flat: Vec<Qwen4RawMedia> = Vec::with_capacity(total);
+    let mut vis_items: Vec<Qwen4RawMedia> = Vec::new();
+    let mut aud_items: Vec<Qwen4RawMedia> = Vec::new();
+    let mut routing: Vec<(bool, usize)> = Vec::with_capacity(total);
     for g in groups {
-        flat.extend_from_slice(g);
+        for m in *g {
+            if m.is_audio() {
+                routing.push((true, aud_items.len()));
+                aud_items.push(m.clone());
+            } else {
+                routing.push((false, vis_items.len()));
+                vis_items.push(m.clone());
+            }
+        }
     }
-    let encoded = vis
-        .encode_raw_media(&flat)
-        .map_err(|e| format!("Qwen4 vision encoding failed: {e}"))?;
-    let mut iter = encoded.into_iter();
+    let vis_encoded = if vis_items.is_empty() {
+        Vec::new()
+    } else {
+        let Some(vis) = vision.as_mut() else {
+            return Err(
+                "Multimodal image/video input requires --mmproj (mmproj-BF16.gguf).".into(),
+            );
+        };
+        vis.encode_raw_media(&vis_items)
+            .map_err(|e| format!("Qwen4 vision encoding failed: {e}"))?
+    };
+    let aud_encoded = if aud_items.is_empty() {
+        Vec::new()
+    } else {
+        let Some(aud) = audio.as_mut() else {
+            return Err(
+                "Native audio input requires --audioproj (qwen4-audio-aut-bf16.gguf).".into(),
+            );
+        };
+        aud.encode_raw_audio(&aud_items)
+            .map_err(|e| format!("Qwen4 audio encoding failed: {e}"))?
+    };
+    let mut r_cursor = 0usize;
     let mut out = Vec::with_capacity(groups.len());
     for g in groups {
         let mut spans = Vec::with_capacity(g.len());
         for _ in 0..g.len() {
-            spans.push(iter.next().ok_or_else(|| {
-                "Qwen4 vision batch count mismatch".to_string()
-            })?);
+            let (is_aud, idx) = routing[r_cursor];
+            r_cursor += 1;
+            if is_aud {
+                spans.push(aud_encoded[idx].clone());
+            } else {
+                spans.push(vis_encoded[idx].clone());
+            }
         }
         out.push(spans);
     }
@@ -1008,6 +1039,7 @@ pub fn spawn_qwen4_hybrid_worker(
     mut dflash: Option<CudaQwen4DFlash2Drafter>,
     mut batch_engine: Option<BatchQwen4Engine>,
     mut vision: Option<CudaQwen4Vision>,
+    mut audio: Option<CudaQwen4Audio>,
     tokenizer: Arc<Tokenizer>,
     spec_mode: SpecMode,
     draft_len: usize,
@@ -1053,6 +1085,7 @@ pub fn spawn_qwen4_hybrid_worker(
                     run_qwen4_batch_drain(
                         b_eng,
                         &mut vision,
+                        &mut audio,
                         &mut pending,
                         &rx,
                         &tokenizer,
@@ -1066,6 +1099,7 @@ pub fn spawn_qwen4_hybrid_worker(
                     &mut single_engine,
                     &mut dflash,
                     &mut vision,
+                    &mut audio,
                     &mut last_dflash,
                     &tokenizer,
                     &eog_ids,
@@ -1091,6 +1125,7 @@ fn run_qwen4_single_job(
     engine: &mut CudaQwen4Engine,
     dflash: &mut Option<CudaQwen4DFlash2Drafter>,
     vision: &mut Option<CudaQwen4Vision>,
+    audio: &mut Option<CudaQwen4Audio>,
     last_dflash: &mut Option<Q4DFlashRunStats>,
     tokenizer: &Tokenizer,
     eog_ids: &[u32],
@@ -1121,7 +1156,7 @@ fn run_qwen4_single_job(
     let vision_spans = if job.qwen4_media.is_empty() {
         Vec::new()
     } else {
-        match encode_qwen4_media_batch(vision, &[job.qwen4_media.as_slice()]) {
+        match encode_qwen4_media_batch(vision, audio, &[job.qwen4_media.as_slice()]) {
             Ok(mut v) => v.pop().unwrap_or_default(),
             Err(msg) => {
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -1234,9 +1269,11 @@ fn run_qwen4_single_job(
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn run_qwen4_batch_drain(
     engine: &mut BatchQwen4Engine,
     vision: &mut Option<CudaQwen4Vision>,
+    audio: &mut Option<CudaQwen4Audio>,
     pending: &mut VecDeque<InferenceJob>,
     rx: &mpsc::Receiver<InferenceJob>,
     tokenizer: &Tokenizer,
@@ -1279,7 +1316,7 @@ fn run_qwen4_batch_drain(
                 .iter()
                 .map(|(_, job, _, _)| job.qwen4_media.as_slice())
                 .collect();
-            let decide_spans = match encode_qwen4_media_batch(vision, &media_groups) {
+            let decide_spans = match encode_qwen4_media_batch(vision, audio, &media_groups) {
                 Ok(v) => v,
                 Err(msg) => {
                     for (slot_idx, job, _, _) in decide_admitted {
@@ -1493,7 +1530,7 @@ fn run_qwen4_batch_drain(
                 .collect();
             let media_groups: Vec<&[Qwen4RawMedia]> =
                 media_groups_owned.iter().map(Vec::as_slice).collect();
-            let chat_spans = match encode_qwen4_media_batch(vision, &media_groups) {
+            let chat_spans = match encode_qwen4_media_batch(vision, audio, &media_groups) {
                 Ok(v) => v,
                 Err(msg) => {
                     for (slot_idx, job, _, _, _, _, _, _) in chat_admitted {

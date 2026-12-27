@@ -143,6 +143,7 @@ fn main() {
         "qwen4_dflash.cu",
         "qwen4_apex.cu",
         "qwen4_vision.cu",
+        "qwen4_audio.cu",
         "cuda_api.cu",
         "qwen4_ref_f64.cu",
         "inkling2.cu",

@@ -12,11 +12,13 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use loopy_core::{ModelArch, SamplingParams};
 use loopy_engine::{
-    decode_data_url_image, decode_data_url_video, decode_glimmer_video_frames_groups,
+    compute_whisper_log_mel_128, decode_audio_to_16k_mono, decode_data_url_image,
+    decode_data_url_or_base64_audio, decode_data_url_video, decode_glimmer_video_frames_groups,
     decode_glimmer_video_groups, default_glimmer_max_image_tokens,
     default_qwen4_max_image_tokens, default_qwen4_max_video_frame_tokens,
     inspect_glimmer_image_tokens, inspect_qwen4_image_tokens, inspect_qwen4_video_frame_tokens,
-    GlimmerRawImage, GlimmerVideoGroup, GlimmerVideoOptions, Qwen4RawMedia, StopReason,
+    qwen4_aut_output_tokens, GlimmerRawImage, GlimmerVideoGroup, GlimmerVideoOptions,
+    Qwen4RawMedia, StopReason, QWEN4_AUDIO_END_ID, QWEN4_AUDIO_PAD_ID, QWEN4_AUDIO_START_ID,
     QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
 };
 use loopy_gguf::{
@@ -124,6 +126,7 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         "max_batch": state.max_batch,
         "greedy_only": state.greedy_only(),
         "vision": state.has_vision,
+        "audio": state.has_audio,
         "ctx_size": state.ctx_size,
     }))
 }
@@ -156,6 +159,7 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         "max_batch": state.max_batch,
         "greedy_only": state.greedy_only(),
         "vision": state.has_vision,
+        "audio": state.has_audio,
         "queued_requests": m.queued_requests.load(Ordering::Relaxed),
         "total_requests": m.total_requests.load(Ordering::Relaxed),
         "total_errors": m.total_errors.load(Ordering::Relaxed),
@@ -321,6 +325,7 @@ impl Api<'_> {
 enum GlimmerMediaItem {
     Image(Vec<u8>),
     Video(Vec<GlimmerVideoGroup>),
+    Audio(Vec<u8>),
 }
 
 struct Generation {
@@ -390,13 +395,34 @@ fn tokenize_prompt_with_media(
         return Ok((toks, Vec::new(), Vec::new(), prefix_tok_len));
     }
 
-    if !state.has_vision {
+    let has_vis_items = images
+        .iter()
+        .any(|m| matches!(m, GlimmerMediaItem::Image(_) | GlimmerMediaItem::Video(_)));
+    let has_aud_items = images.iter().any(|m| matches!(m, GlimmerMediaItem::Audio(_)));
+
+    if has_vis_items && !state.has_vision {
         let hint = if state.arch == ModelArch::Qwen4 {
             "Multimodal image/video input requires --mmproj (mmproj-BF16.gguf)."
         } else {
             "Multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)."
         };
         return Err(Problem::field("messages", "vision_not_loaded", hint));
+    }
+    if has_aud_items {
+        if state.arch != ModelArch::Qwen4 {
+            return Err(Problem::field(
+                "messages",
+                "audio_not_supported",
+                "Native audio input is currently supported on Qwen4 (--audioproj).",
+            ));
+        }
+        if !state.has_audio {
+            return Err(Problem::field(
+                "messages",
+                "audio_not_loaded",
+                "Native audio input requires --audioproj (qwen4-audio-aut-bf16.gguf).",
+            ));
+        }
     }
 
     if state.arch == ModelArch::Qwen4 {
@@ -416,6 +442,18 @@ fn tokenize_prompt_with_media(
             .tokenizer
             .token_to_id("<|video_pad|>")
             .unwrap_or(QWEN4_VIDEO_PAD_ID);
+        let audio_start_id = state
+            .tokenizer
+            .token_to_id("<|audio_start|>")
+            .unwrap_or(QWEN4_AUDIO_START_ID);
+        let audio_end_id = state
+            .tokenizer
+            .token_to_id("<|audio_end|>")
+            .unwrap_or(QWEN4_AUDIO_END_ID);
+        let audio_pad_id = state
+            .tokenizer
+            .token_to_id("<|audio_pad|>")
+            .unwrap_or(QWEN4_AUDIO_PAD_ID);
         let max_img_toks = default_qwen4_max_image_tokens();
         let max_vid_toks = default_qwen4_max_video_frame_tokens();
 
@@ -457,6 +495,8 @@ fn tokenize_prompt_with_media(
                         n_merged,
                         bytes: std::sync::Arc::new(raw_bytes),
                         temporal_pair: None,
+                        audio_mel: None,
+                        audio_mel_frames: 0,
                     });
                 }
                 GlimmerMediaItem::Video(groups) => {
@@ -486,8 +526,40 @@ fn tokenize_prompt_with_media(
                             n_merged,
                             bytes: std::sync::Arc::new(Vec::new()),
                             temporal_pair: Some(grp.pair),
+                            audio_mel: None,
+                            audio_mel_frames: 0,
                         });
                     }
+                }
+                GlimmerMediaItem::Audio(raw_bytes) => {
+                    let pcm = decode_audio_to_16k_mono(&raw_bytes).map_err(|e| {
+                        Problem::field("messages", "invalid_audio", e.to_string())
+                    })?;
+                    let (mel, n_frames) = compute_whisper_log_mel_128(&pcm);
+                    let n_aud = qwen4_aut_output_tokens(n_frames);
+                    if n_aud == 0 {
+                        return Err(Problem::field(
+                            "messages",
+                            "invalid_audio",
+                            "Audio clip is empty after decoding.",
+                        ));
+                    }
+                    toks.push(audio_start_id);
+                    let token_offset = toks.len();
+                    toks.resize(token_offset + n_aud, audio_pad_id);
+                    toks.push(audio_end_id);
+                    q4_spans.push(Qwen4RawMedia {
+                        token_offset,
+                        grid_h: 0,
+                        grid_w: 0,
+                        ph: 0,
+                        pw: 0,
+                        n_merged: n_aud,
+                        bytes: std::sync::Arc::new(raw_bytes),
+                        temporal_pair: None,
+                        audio_mel: Some(std::sync::Arc::new(mel)),
+                        audio_mel_frames: n_frames,
+                    });
                 }
             }
             rest = after;
@@ -573,6 +645,13 @@ fn tokenize_prompt_with_media(
                         temporal_pair: Some(grp.pair),
                     });
                 }
+            }
+            GlimmerMediaItem::Audio(_) => {
+                return Err(Problem::field(
+                    "messages",
+                    "audio_not_supported",
+                    "Native audio input is currently supported on Qwen4 (--audioproj).",
+                ));
             }
         }
         rest = after;
@@ -1003,6 +1082,48 @@ fn extract_text_and_glimmer_images(
                         .map_err(|e| Problem::field("messages", "invalid_video", e.to_string()))?;
                     let idx = images_out.len();
                     images_out.push(GlimmerMediaItem::Video(groups));
+                    out.push_str(&img_sentinel(idx));
+                } else if allow_images
+                    && matches!(
+                        p.get("type").and_then(|v| v.as_str()),
+                        Some("input_audio" | "audio_url" | "audio")
+                    )
+                {
+                    let kind = p.get("type").and_then(|v| v.as_str()).unwrap_or("input_audio");
+                    let raw = if kind == "input_audio" {
+                        p.get("input_audio")
+                            .and_then(|ia| {
+                                ia.as_str()
+                                    .or_else(|| ia.get("data").and_then(|d| d.as_str()))
+                                    .or_else(|| ia.get("url").and_then(|u| u.as_str()))
+                            })
+                            .ok_or_else(|| {
+                                Problem::field(
+                                    "messages",
+                                    "invalid_input_audio",
+                                    "input_audio requires a base64 `data` string.",
+                                )
+                            })?
+                    } else {
+                        p.get(kind)
+                            .and_then(|au| {
+                                au.as_str()
+                                    .or_else(|| au.get("url").and_then(|u| u.as_str()))
+                                    .or_else(|| au.get("data").and_then(|d| d.as_str()))
+                            })
+                            .ok_or_else(|| {
+                                Problem::field(
+                                    "messages",
+                                    "invalid_audio_url",
+                                    "audio_url requires a data:audio/*;base64 url string.",
+                                )
+                            })?
+                    };
+                    let bytes = decode_data_url_or_base64_audio(raw).map_err(|e| {
+                        Problem::field("messages", "invalid_audio", e.to_string())
+                    })?;
+                    let idx = images_out.len();
+                    images_out.push(GlimmerMediaItem::Audio(bytes));
                     out.push_str(&img_sentinel(idx));
                 } else if allow_images
                     && p.get("type").and_then(|v| v.as_str()) == Some("video_frames")

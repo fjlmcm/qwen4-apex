@@ -10,6 +10,7 @@ pub mod inkling2_prefill;
 pub mod inkling2_weights;
 pub mod kv_cache;
 pub mod qwen4;
+pub mod qwen4_audio;
 pub mod qwen4_batch;
 pub mod qwen4_dflash;
 pub mod qwen4_paged_kv;
@@ -53,6 +54,7 @@ pub use qwen4_dflash::{
     generate_qwen4_dflash2, generate_qwen4_dflash2_with_vision, warmup_qwen4_dflash2,
     CudaQwen4DFlash2Drafter, Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats,
 };
+pub use qwen4_audio::CudaQwen4Audio;
 pub use qwen4_vision::CudaQwen4Vision;
 pub use qwen4_weights::Qwen4Weights;
 pub use weights::{AssistantWeights, LoadOptions, ModelWeights};

@@ -77,9 +77,13 @@ pub struct RuntimeOpts {
     #[arg(long)]
     pub cvec_scale: Option<f32>,
 
-    /// Optional multimodal vision projector GGUF (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`; auto-discovered next to model or via `LOOPY_GLIMMER_MMPROJ`).
+    /// Optional multimodal vision projector GGUF (`mmproj-BF16.gguf`; auto-discovered next to model or via `LOOPY_QWEN4_MMPROJ` / `LOOPY_GLIMMER_MMPROJ`).
     #[arg(long)]
     pub mmproj: Option<std::path::PathBuf>,
+
+    /// Optional Qwen4 native audio projector GGUF (`qwen4-audio-aut-bf16.gguf`, packed from Qwen3-Omni AuT + Qwen4-Omni Zero-LoRA Bridge; auto-discovered next to model or via `LOOPY_QWEN4_AUDIOPROJ`).
+    #[arg(long)]
+    pub audioproj: Option<std::path::PathBuf>,
 
     /// KV cache quantization bit-width for Muse Glimmer (`4` = NF4_64 paged global KV for 1M+ViT on 24GB GPUs, `8` = default FP8 E4M3, `16` = FP16; falls back to `LOOPY_GLIMMER_KV_BITS`).
     #[arg(long)]
@@ -173,6 +177,7 @@ impl Default for RuntimeOpts {
             cvec: None,
             cvec_scale: None,
             mmproj: None,
+            audioproj: None,
             kv_bits: None,
             tp: None,
             nvfp4: None,
@@ -628,6 +633,50 @@ pub fn resolve_qwen4_mmproj(model: &Path, mmproj: Option<&Path>) -> Option<std::
         "mmproj-F32.gguf",
         "mmproj-Qwen4-35B-A3B-BF16.gguf",
         "mmproj-Qwen4-35B-A3B-F16.gguf",
+    ];
+    let mut dirs: Vec<&Path> = Vec::new();
+    if let Some(d) = model.parent() {
+        dirs.push(d);
+        if let Some(p) = d.parent() {
+            dirs.push(p);
+        }
+    }
+    for dir in dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the Qwen4 native audio projector GGUF (`--audioproj`, `LOOPY_QWEN4_AUDIOPROJ`,
+/// or sibling `qwen4-audio-aut-bf16.gguf` / `audioproj-BF16.gguf` beside the model).
+#[cfg(not(target_os = "macos"))]
+pub fn resolve_qwen4_audioproj(model: &Path, audioproj: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Some(p) = audioproj {
+        return crate::models::resolve_model_arg(p)
+            .ok()
+            .or_else(|| Some(p.to_path_buf()));
+    }
+    if let Ok(env_p) = std::env::var("LOOPY_QWEN4_AUDIOPROJ") {
+        let trimmed = env_p.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "0" | "false"
+        ) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    let names = [
+        "qwen4-audio-aut-bf16.gguf",
+        "audioproj-BF16.gguf",
+        "audioproj-qwen4.gguf",
     ];
     let mut dirs: Vec<&Path> = Vec::new();
     if let Some(d) = model.parent() {

@@ -72,6 +72,27 @@ fn video_part(part: &Value) -> bool {
     }
 }
 
+fn audio_part(part: &Value) -> bool {
+    match part["type"].as_str() {
+        Some("input_audio") => {
+            part["input_audio"].is_string()
+                || part["input_audio"]["data"].is_string()
+                || part["input_audio"]["url"].is_string()
+        }
+        Some("audio_url") => {
+            part["audio_url"].is_string()
+                || part["audio_url"]["url"].is_string()
+                || part["audio_url"]["data"].is_string()
+        }
+        Some("audio") => {
+            part["audio"].is_string()
+                || part["audio"]["url"].is_string()
+                || part["audio"]["data"].is_string()
+        }
+        _ => false,
+    }
+}
+
 fn text(value: &Value) -> bool {
     value.is_string()
         || value
@@ -88,7 +109,7 @@ fn text_or_glimmer_media(value: &Value, allow_images: bool) -> bool {
             !parts.is_empty()
                 && parts
                     .iter()
-                    .all(|p| text_part(p) || image_part(p) || video_part(p))
+                    .all(|p| text_part(p) || image_part(p) || video_part(p) || audio_part(p))
         })
 }
 

@@ -153,20 +153,32 @@ pub fn decode_qwen4_rgb(image_bytes: &[u8], max_image_tokens: u32) -> Result<Qwe
     })
 }
 
-/// Raw (unencoded) image or 2-frame video temporal-group span attached to a Qwen4 prompt.
+/// Raw (unencoded) image, 2-frame video temporal-group, or 1D audio span attached to a Qwen4 prompt.
 #[derive(Clone, Debug)]
 pub struct Qwen4RawMedia {
-    /// Index in `prompt_tokens` where the `n_merged` `<|image_pad|>` or `<|video_pad|>` tokens start.
+    /// Index in `prompt_tokens` where the `n_merged` `<|image_pad|>`, `<|video_pad|>`, or
+    /// `<|audio_pad|>` tokens start.
     pub token_offset: usize,
     pub grid_h: u32,
     pub grid_w: u32,
     pub ph: u32,
     pub pw: u32,
     pub n_merged: usize,
-    /// Original compressed image bytes when `temporal_pair` is `None`.
+    /// Original compressed image/audio bytes when `temporal_pair` is `None`.
     pub bytes: Arc<Vec<u8>>,
     /// Pre-decoded 2-frame RGB8 temporal pair for video groups (`rgb_t0`, `rgb_t1`, `orig_h`, `orig_w`).
     pub temporal_pair: Option<Arc<GlimmerTemporalPair>>,
+    /// Pre-computed 128-bin Whisper log-mel spectrogram `[128 * audio_mel_frames]` for native audio spans.
+    pub audio_mel: Option<Arc<Vec<f32>>>,
+    /// Number of 100 Hz mel frames when `audio_mel` is `Some`.
+    pub audio_mel_frames: usize,
+}
+
+impl Qwen4RawMedia {
+    #[inline]
+    pub fn is_audio(&self) -> bool {
+        self.audio_mel.is_some() || (self.ph == 0 && self.pw == 0)
+    }
 }
 
 /// GPU-encoded Qwen4 visual embedding span (`[n_tokens * llm_dim]` F32, already projected via `mm.2`).
@@ -215,7 +227,7 @@ fn hash_bytes_64(seed: u64, bytes: &[u8]) -> u64 {
     mix64(h)
 }
 
-/// Computes a fast deterministic 64-bit content hash for a raw image or 2-frame video pair.
+/// Computes a fast deterministic 64-bit content hash for a raw image, video pair, or audio clip.
 pub fn qwen4_media_content_hash(item: &Qwen4RawMedia) -> u64 {
     let mut h = 0x517C_C1B7_2722_0A95u64;
     let meta = ((item.grid_h as u64) << 48)
@@ -223,7 +235,20 @@ pub fn qwen4_media_content_hash(item: &Qwen4RawMedia) -> u64 {
         | ((item.ph as u64) << 16)
         | (item.pw as u64);
     h = mix64(h ^ meta ^ (item.n_merged as u64));
-    if let Some(pair) = item.temporal_pair.as_ref() {
+    if item.is_audio() {
+        h = mix64(h ^ 0xA0D1_0000_CAFE_BABEu64 ^ (item.audio_mel_frames as u64));
+        if !item.bytes.is_empty() {
+            h = hash_bytes_64(h, &item.bytes);
+        } else if let Some(mel) = item.audio_mel.as_ref() {
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    mel.as_ptr() as *const u8,
+                    mel.len() * std::mem::size_of::<f32>(),
+                )
+            };
+            h = hash_bytes_64(h, raw);
+        }
+    } else if let Some(pair) = item.temporal_pair.as_ref() {
         h = mix64(h ^ 0xA5A5_5A5A_1234_5678u64 ^ ((pair.orig_h as u64) << 32) ^ (pair.orig_w as u64));
         h = hash_bytes_64(h, &pair.rgb_t0);
         h = hash_bytes_64(h, &pair.rgb_t1);
@@ -308,6 +333,17 @@ pub fn build_qwen4_mrope_positions(
             cur_tok += 1;
             mrope_pos += 1;
         }
+        if sp.ph == 0 || sp.pw == 0 {
+            // 1D sequential M-RoPE for Audio spans (`delta = 0`, matching frozen Qwen4-Omni).
+            for t_idx in start..end {
+                pos_3d[t_idx * 3] = mrope_pos;
+                pos_3d[t_idx * 3 + 1] = mrope_pos;
+                pos_3d[t_idx * 3 + 2] = mrope_pos;
+                mrope_pos += 1;
+            }
+            cur_tok = end;
+            continue;
+        }
         let base = mrope_pos;
         let pw = sp.pw.max(1) as usize;
         let ph = sp.ph.max(1) as i32;
@@ -378,5 +414,35 @@ mod tests {
         assert_eq!(&pos[27..33], &[6, 6, 6, 7, 7, 7]);
         // final_mrope_pos = 8, prompt_len = 11 -> delta = -3
         assert_eq!(delta, -3);
+    }
+
+    #[test]
+    fn test_build_mrope_positions_audio_1d_and_mixed() {
+        // 2 text, 3 audio (1D: 2,3,4), 1 text (5), 2x2=4 image (6..), 1 text (8) -> total 11
+        let aud = Qwen4ImageSpan {
+            token_offset: 2,
+            n_tokens: 3,
+            ph: 0,
+            pw: 0,
+            content_hash: 0xAA,
+            embeds: Arc::new(Vec::new()),
+        };
+        let img = Qwen4ImageSpan {
+            token_offset: 6,
+            n_tokens: 4,
+            ph: 2,
+            pw: 2,
+            content_hash: 0xBB,
+            embeds: Arc::new(Vec::new()),
+        };
+        let (pos, delta) = build_qwen4_mrope_positions(11, &[aud, img]);
+        assert_eq!(&pos[0..18], &[
+            0, 0, 0, 1, 1, 1,
+            2, 2, 2, 3, 3, 3, 4, 4, 4,
+            5, 5, 5,
+        ]);
+        assert_eq!(&pos[18..30], &[6, 6, 6, 6, 6, 7, 6, 7, 6, 6, 7, 7]);
+        assert_eq!(&pos[30..33], &[8, 8, 8]);
+        assert_eq!(delta, 9 - 11);
     }
 }

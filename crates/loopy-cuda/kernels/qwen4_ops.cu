@@ -8085,6 +8085,18 @@ __global__ void qwen4_ple_gather_kernel(
             v = static_cast<float>(kvalues_iq4nl[nib]) * d;
         } else if (ggml_type == 30) {  // BF16
             v = __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(s_ple_row)[e]) << 16);
+        } else if (ggml_type == 43) {  // F8_E4M3: 1 byte/elem, exact IEEE E4M3FN
+            const uint8_t b = s_ple_row[e];
+            const uint32_t c = b & 0x7Fu;
+            float mag = 0.0f;
+            if (c != 0u && c != 0x7Fu) {
+                const uint32_t ex = (c >> 3) & 0xFu;
+                const uint32_t ma = c & 7u;
+                mag = (ex == 0u)
+                    ? (static_cast<float>(ma) * 1.953125e-3f)
+                    : __uint_as_float(((ex + 120u) << 23) | (ma << 20));
+            }
+            v = (b & 0x80u) ? -mag : mag;
         } else if (ggml_type == 1) {
             v = __half2float(reinterpret_cast<const __half*>(s_ple_row)[e]);
         } else {

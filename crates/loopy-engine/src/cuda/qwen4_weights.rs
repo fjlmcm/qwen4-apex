@@ -13,6 +13,7 @@ use loopy_cuda::{
 };
 use loopy_gguf::{dequantize_row, GgmlType, GgufFile, TensorInfo};
 
+use crate::cuda::qwen4_tp::{Qwen4TpPeer, Qwen4TpPeerLayer};
 use crate::cuda::weights::{CudaPackedQ4Parts, CudaPackedQ6KParts};
 use crate::error::{EngineError, Result};
 
@@ -37,6 +38,17 @@ pub struct CudaPackedQ4KParts {
     pub byte_size: usize,
 }
 
+#[derive(Clone)]
+pub struct CudaPackedNvfp4Parts {
+    pub qs: CudaBufferView,
+    pub scales: CudaBufferView,
+    pub tensor_scales: Option<CudaBufferView>,
+    pub rows_per_exp: usize,
+    pub n_rows: usize,
+    pub n_cols: usize,
+    pub byte_size: usize,
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Clone)]
 pub enum Qwen4MatrixWeight {
@@ -44,6 +56,7 @@ pub enum Qwen4MatrixWeight {
     Q4_K(CudaPackedQ4KParts),
     Q6_K(CudaPackedQ6KParts),
     Q4_0(CudaPackedQ4Parts),
+    NVFP4(CudaPackedNvfp4Parts),
     BF16 {
         view: CudaBufferView,
         n_rows: usize,
@@ -72,6 +85,7 @@ impl Qwen4MatrixWeight {
             Self::Q4_K(p) => p.n_rows,
             Self::Q6_K(p) => p.n_rows,
             Self::Q4_0(p) => p.n_rows,
+            Self::NVFP4(p) => p.n_rows,
             Self::BF16 { n_rows, .. } | Self::F32 { n_rows, .. } | Self::Raw { n_rows, .. } => {
                 *n_rows
             }
@@ -84,6 +98,7 @@ impl Qwen4MatrixWeight {
             Self::Q4_K(p) => p.n_cols,
             Self::Q6_K(p) => p.n_cols,
             Self::Q4_0(p) => p.n_cols,
+            Self::NVFP4(p) => p.n_cols,
             Self::BF16 { n_cols, .. } | Self::F32 { n_cols, .. } | Self::Raw { n_cols, .. } => {
                 *n_cols
             }
@@ -96,6 +111,7 @@ impl Qwen4MatrixWeight {
             Self::Q4_K(p) => p.byte_size,
             Self::Q6_K(p) => p.byte_size,
             Self::Q4_0(p) => p.byte_size,
+            Self::NVFP4(p) => p.byte_size,
             Self::BF16 { byte_size, .. }
             | Self::F32 { byte_size, .. }
             | Self::Raw { byte_size, .. } => *byte_size,
@@ -108,6 +124,7 @@ impl Qwen4MatrixWeight {
             Self::Q4_K(_) => CudaQuantType::Q4_K,
             Self::Q6_K(_) => CudaQuantType::Q6_K,
             Self::Q4_0(_) => CudaQuantType::Q4_0,
+            Self::NVFP4(_) => CudaQuantType::NVFP4,
             Self::BF16 { .. } => CudaQuantType::BF16,
             Self::F32 { .. } => CudaQuantType::F32,
             Self::Raw { qtype, .. } => *qtype,
@@ -178,6 +195,11 @@ impl Qwen4MatrixWeight {
                 n_tok,
                 out,
             )?,
+            Self::NVFP4(_) => {
+                return Err(EngineError::Unsupported(
+                    "NVFP4 dense encode_gemm not wired (used via routed MoE)".into(),
+                ));
+            }
             Self::F32 {
                 view,
                 n_rows,
@@ -269,8 +291,15 @@ impl Qwen4MatrixWeight {
                 p2: 0,
                 p3: 0,
             }),
+            Self::NVFP4(p) => Ok(CudaQwen4MoeWeightView {
+                qtype: CudaQuantType::NVFP4,
+                p0: p.qs.dev_ptr(),
+                p1: p.scales.dev_ptr(),
+                p2: p.tensor_scales.as_ref().map_or(0, CudaBufferView::dev_ptr),
+                p3: p.rows_per_exp as u64,
+            }),
             other => Err(EngineError::Unsupported(format!(
-                "Qwen4 routed MoE experts require Q4_K/Q6_K/Q8_0/Q4_0/BF16, got {:?}",
+                "Qwen4 routed MoE experts require Q4_K/Q6_K/Q8_0/Q4_0/BF16/NVFP4, got {:?}",
                 other.qtype()
             ))),
         }
@@ -387,9 +416,11 @@ pub enum Qwen4AttentionWeights {
 #[derive(Clone)]
 pub struct Qwen4MoeWeights {
     pub router: Qwen4MatrixWeight,
+    pub local_n_experts: usize,
     pub gate_exps: Qwen4MatrixWeight,
     pub up_exps: Qwen4MatrixWeight,
     pub down_exps: Qwen4MatrixWeight,
+    pub tp_peer_layer: Option<Qwen4TpPeerLayer>,
     pub shexp_gate_inp: CudaBufferView,
     pub shexp_gate: Qwen4MatrixWeight,
     pub shexp_up: Qwen4MatrixWeight,
@@ -452,6 +483,9 @@ pub struct Qwen4Weights {
     param_stats: ParamStats,
     owned_bufs: Vec<Arc<CudaBuffer>>,
     vram_bytes: u64,
+    tp_peer: Option<Arc<Qwen4TpPeer>>,
+    peer_owned_bufs: Vec<Arc<CudaBuffer>>,
+    peer_vram_bytes: u64,
     pub token_embd: Qwen4MatrixWeight,
     /// Raw GGUF fallback for `token_embd` when not `Q8_0` or `Q6_K`.
     pub token_embd_raw: Option<(CudaQuantType, CudaBufferView)>,
@@ -878,60 +912,190 @@ impl Qwen4Uploader {
         Ok(())
     }
 
-    /// Uploads a 3D MoE expert tensor `[d_in, d_out, n_experts]` as a single packed matrix of
-    /// `n_experts * d_out` rows of width `d_in`.
-    fn upload_moe_3d(
+    fn upload_nvfp4_moe_rows(
+        &mut self,
+        raw: &[u8],
+        n_rows: usize,
+        n_cols: usize,
+        rows_per_exp: usize,
+        tensor_scales: Option<CudaBufferView>,
+        label: &str,
+    ) -> Result<Qwen4MatrixWeight> {
+        if n_cols % 64 != 0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "NVFP4 tensor '{label}' n_cols={n_cols} must be a multiple of 64"
+            )));
+        }
+        let n_blocks = n_cols / 64;
+        let row_in_bytes = n_blocks * 36;
+        let qs_row_bytes = n_cols / 2;
+        let sc_row_bytes = n_cols / 16;
+        let qs_bytes = n_rows * qs_row_bytes;
+        let sc_bytes = n_rows * sc_row_bytes;
+        let qs_buf = self.alloc_buf(qs_bytes, label)?;
+        let sc_buf = self.alloc_buf(sc_bytes, label)?;
+
+        // Repack GGML NVFP4 (64-elem blocks: d[4] + 4x8 split-half nibbles) into contiguous
+        // interleaved-pair SoA qs [n_rows, n_cols/2] + ue4m3 scales [n_rows, n_cols/16] in 32 MiB chunks.
+        let rows_per_chunk = (REPACK_CHUNK_BYTES / row_in_bytes.max(1)).max(1).min(n_rows);
+        let mut qs_host = vec![0u8; rows_per_chunk * qs_row_bytes];
+        let mut sc_host = vec![0u8; rows_per_chunk * sc_row_bytes];
+        let mut r = 0usize;
+        while r < n_rows {
+            let cnt = (n_rows - r).min(rows_per_chunk);
+            for lr in 0..cnt {
+                let src_row = &raw[(r + lr) * row_in_bytes..(r + lr + 1) * row_in_bytes];
+                let dst_q = &mut qs_host[lr * qs_row_bytes..(lr + 1) * qs_row_bytes];
+                let dst_s = &mut sc_host[lr * sc_row_bytes..(lr + 1) * sc_row_bytes];
+                for b in 0..n_blocks {
+                    let blk = &src_row[b * 36..(b + 1) * 36];
+                    for s in 0..4 {
+                        dst_s[b * 4 + s] = blk[s];
+                        let sq = &blk[4 + s * 8..4 + (s + 1) * 8];
+                        let dq = &mut dst_q[(b * 4 + s) * 8..(b * 4 + s + 1) * 8];
+                        for k in 0..4 {
+                            let lo = sq[2 * k] & 0x0F;
+                            let hi = sq[2 * k + 1] & 0x0F;
+                            dq[k] = lo | (hi << 4);
+                        }
+                        for k in 0..4 {
+                            let lo = sq[2 * k] >> 4;
+                            let hi = sq[2 * k + 1] >> 4;
+                            dq[4 + k] = lo | (hi << 4);
+                        }
+                    }
+                }
+            }
+            let q_off = r * qs_row_bytes;
+            let s_off = r * sc_row_bytes;
+            qs_buf.upload_range_async(&self.stream, q_off, &qs_host[..cnt * qs_row_bytes])?;
+            sc_buf.upload_range_async(&self.stream, s_off, &sc_host[..cnt * sc_row_bytes])?;
+            self.stream.synchronize()?;
+            r += cnt;
+        }
+        let ts_bytes = tensor_scales.as_ref().map_or(0, |v| v.len);
+        Ok(Qwen4MatrixWeight::NVFP4(CudaPackedNvfp4Parts {
+            qs: qs_buf.full_view(),
+            scales: sc_buf.full_view(),
+            tensor_scales,
+            rows_per_exp,
+            n_rows,
+            n_cols,
+            byte_size: qs_bytes + sc_bytes + ts_bytes,
+        }))
+    }
+
+    /// Uploads a 3D MoE expert tensor slice `[d_in, d_out, exp_start..exp_start+exp_count]`
+    /// as a single packed matrix of `exp_count * d_out` rows of width `d_in`.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_moe_3d_slice(
         &mut self,
         gguf: &GgufFile,
         name: &str,
         d_in: usize,
         d_out: usize,
-        n_experts: usize,
+        total_experts: usize,
+        exp_start: usize,
+        exp_count: usize,
+        evict: bool,
     ) -> Result<Qwen4MatrixWeight> {
         let info = gguf.require_tensor(name)?;
         if info.dims[0] as usize != d_in
             || info.dims[1] as usize != d_out
-            || info.dims[2] as usize != n_experts
+            || info.dims[2] as usize != total_experts
         {
             return Err(EngineError::InvalidArgument(format!(
-                "tensor '{name}' dims {:?} != [{d_in}, {d_out}, {n_experts}]",
+                "tensor '{name}' dims {:?} != [{d_in}, {d_out}, {total_experts}]",
                 info.dims
             )));
         }
+        if exp_start + exp_count > total_experts || exp_count == 0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "tensor '{name}' expert slice [{exp_start}..{}) out of bounds ({total_experts})",
+                exp_start + exp_count
+            )));
+        }
         let raw = gguf.tensor_data(info);
-        let mat = self.upload_matrix_rows(info.ggml_type, raw, n_experts * d_out, d_in, name)?;
-        self.evict_tensor_pages(gguf, raw);
+        let row_bytes = info.ggml_type.row_byte_size(d_in as u64)?;
+        let exp_bytes = d_out * row_bytes;
+        let slice_raw = &raw[exp_start * exp_bytes..(exp_start + exp_count) * exp_bytes];
+        let mat = if info.ggml_type == GgmlType::NVFP4 {
+            let scale_name = name
+                .strip_suffix(".weight")
+                .map(|stem| format!("{stem}.scale"));
+            let tensor_scales = if let Some(ref sn) = scale_name {
+                if gguf.tensor(sn).is_some() {
+                    let s_info = gguf.require_tensor(sn)?;
+                    if s_info.n_elements() != total_experts {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "tensor '{sn}' element count {} != expected {total_experts}",
+                            s_info.n_elements()
+                        )));
+                    }
+                    let f32s = gguf.dequantize_tensor(sn)?;
+                    Some(self.upload_f32_slice(&f32s[exp_start..exp_start + exp_count], sn)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.upload_nvfp4_moe_rows(
+                slice_raw,
+                exp_count * d_out,
+                d_in,
+                d_out,
+                tensor_scales,
+                name,
+            )?
+        } else {
+            self.upload_matrix_rows(info.ggml_type, slice_raw, exp_count * d_out, d_in, name)?
+        };
+        if evict {
+            self.evict_tensor_pages(gguf, raw);
+        }
         Ok(mat)
     }
 
-    /// Splits a fused `[d, 2 * moe_ff, n_experts]` gate+up MoE tensor into separate packed
-    /// `gate_exps` and `up_exps` matrices (`[n_experts * moe_ff, d]` each).
-    fn upload_fused_moe_gate_up(
+    /// Splits a fused `[d, 2 * moe_ff, total_experts]` gate+up MoE tensor slice
+    /// `[exp_start..exp_start+exp_count)` into separate packed `gate_exps` and `up_exps` matrices.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_fused_moe_gate_up_slice(
         &mut self,
         gguf: &GgufFile,
         info: &TensorInfo,
         d: usize,
         moe_ff: usize,
-        n_experts: usize,
+        total_experts: usize,
+        exp_start: usize,
+        exp_count: usize,
+        evict: bool,
     ) -> Result<(Qwen4MatrixWeight, Qwen4MatrixWeight)> {
         if info.dims[0] as usize != d
             || info.dims[1] as usize != 2 * moe_ff
-            || info.dims[2] as usize != n_experts
+            || info.dims[2] as usize != total_experts
         {
             return Err(EngineError::InvalidArgument(format!(
-                "tensor '{}' dims {:?} != [{d}, {}, {n_experts}]",
+                "tensor '{}' dims {:?} != [{d}, {}, {total_experts}]",
                 info.name,
                 info.dims,
                 2 * moe_ff
+            )));
+        }
+        if exp_start + exp_count > total_experts || exp_count == 0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "tensor '{}' expert slice [{exp_start}..{}) out of bounds ({total_experts})",
+                info.name,
+                exp_start + exp_count
             )));
         }
         let raw = gguf.tensor_data(info);
         let row_bytes = info.ggml_type.row_byte_size(d as u64)?;
         let half_bytes = moe_ff * row_bytes;
         let exp_bytes = 2 * half_bytes;
-        let mut gate_raw = Vec::with_capacity(n_experts * half_bytes);
-        let mut up_raw = Vec::with_capacity(n_experts * half_bytes);
-        for e in 0..n_experts {
+        let mut gate_raw = Vec::with_capacity(exp_count * half_bytes);
+        let mut up_raw = Vec::with_capacity(exp_count * half_bytes);
+        for e in exp_start..(exp_start + exp_count) {
             let base = e * exp_bytes;
             gate_raw.extend_from_slice(&raw[base..base + half_bytes]);
             up_raw.extend_from_slice(&raw[base + half_bytes..base + exp_bytes]);
@@ -939,19 +1103,78 @@ impl Qwen4Uploader {
         let g = self.upload_matrix_rows(
             info.ggml_type,
             &gate_raw,
-            n_experts * moe_ff,
+            exp_count * moe_ff,
             d,
             &format!("{}:gate", info.name),
         )?;
         let u = self.upload_matrix_rows(
             info.ggml_type,
             &up_raw,
-            n_experts * moe_ff,
+            exp_count * moe_ff,
             d,
             &format!("{}:up", info.name),
         )?;
-        self.evict_tensor_pages(gguf, raw);
+        if evict {
+            self.evict_tensor_pages(gguf, raw);
+        }
         Ok((g, u))
+    }
+
+    /// Uploads the peer GPU's disjoint routed experts `[exp_start..exp_start+exp_count)` for one layer.
+    fn load_peer_moe_layer(
+        &mut self,
+        gguf: &GgufFile,
+        config: &Qwen4Config,
+        layer_idx: usize,
+        exp_start: usize,
+        exp_count: usize,
+    ) -> Result<Qwen4TpPeerLayer> {
+        let d = config.hidden_size;
+        let n_exp = config.n_experts;
+        let moe_ff = config.expert_ff;
+        let fused_gu_name = format!("blk.{layer_idx}.ffn_gate_up_exps.weight");
+        let (gate_exps, up_exps) = if let Some(info) = gguf.tensor(&fused_gu_name) {
+            self.upload_fused_moe_gate_up_slice(
+                gguf, info, d, moe_ff, n_exp, exp_start, exp_count, true,
+            )?
+        } else {
+            let g = self.upload_moe_3d_slice(
+                gguf,
+                &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                d,
+                moe_ff,
+                n_exp,
+                exp_start,
+                exp_count,
+                true,
+            )?;
+            let u = self.upload_moe_3d_slice(
+                gguf,
+                &format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                d,
+                moe_ff,
+                n_exp,
+                exp_start,
+                exp_count,
+                true,
+            )?;
+            (g, u)
+        };
+        let down_exps = self.upload_moe_3d_slice(
+            gguf,
+            &format!("blk.{layer_idx}.ffn_down_exps.weight"),
+            moe_ff,
+            d,
+            n_exp,
+            exp_start,
+            exp_count,
+            true,
+        )?;
+        Ok(Qwen4TpPeerLayer {
+            gate_exps,
+            up_exps,
+            down_exps,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1001,6 +1224,8 @@ impl Qwen4Uploader {
         gguf: &GgufFile,
         config: &Qwen4Config,
         layer_idx: usize,
+        local_n_exp: usize,
+        evict_moe: bool,
     ) -> Result<Qwen4LayerWeights> {
         let lcfg = &config.layers[layer_idx];
         let d = config.hidden_size;
@@ -1473,30 +1698,41 @@ impl Qwen4Uploader {
 
         let fused_gu_name = format!("blk.{layer_idx}.ffn_gate_up_exps.weight");
         let (gate_exps, up_exps) = if let Some(info) = gguf.tensor(&fused_gu_name) {
-            self.upload_fused_moe_gate_up(gguf, info, d, moe_ff, n_exp)?
+            self.upload_fused_moe_gate_up_slice(
+                gguf, info, d, moe_ff, n_exp, 0, local_n_exp, evict_moe,
+            )?
         } else {
-            let g = self.upload_moe_3d(
+            let g = self.upload_moe_3d_slice(
                 gguf,
                 &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
                 d,
                 moe_ff,
                 n_exp,
+                0,
+                local_n_exp,
+                evict_moe,
             )?;
-            let u = self.upload_moe_3d(
+            let u = self.upload_moe_3d_slice(
                 gguf,
                 &format!("blk.{layer_idx}.ffn_up_exps.weight"),
                 d,
                 moe_ff,
                 n_exp,
+                0,
+                local_n_exp,
+                evict_moe,
             )?;
             (g, u)
         };
-        let down_exps = self.upload_moe_3d(
+        let down_exps = self.upload_moe_3d_slice(
             gguf,
             &format!("blk.{layer_idx}.ffn_down_exps.weight"),
             moe_ff,
             d,
             n_exp,
+            0,
+            local_n_exp,
+            evict_moe,
         )?;
 
         let shexp_gate_inp = self.upload_1d_f32(
@@ -1531,9 +1767,11 @@ impl Qwen4Uploader {
             hc_ffn,
             moe: Qwen4MoeWeights {
                 router,
+                local_n_experts: local_n_exp,
                 gate_exps,
                 up_exps,
                 down_exps,
+                tp_peer_layer: None,
                 shexp_gate_inp,
                 shexp_gate,
                 shexp_up,
@@ -1562,12 +1800,22 @@ impl Qwen4Weights {
         ple_path: Option<&Path>,
         load_mtp: bool,
     ) -> Result<Self> {
+        Self::load_from_gguf_with_tp(device, path, ple_path, load_mtp, 1)
+    }
+
+    pub fn load_from_gguf_with_tp(
+        device: CudaDevice,
+        path: impl AsRef<Path>,
+        ple_path: Option<&Path>,
+        load_mtp: bool,
+        tp_size: usize,
+    ) -> Result<Self> {
         let gguf = Arc::new(GgufFile::open_with_ple(path, ple_path)?);
-        Self::load_from_gguf_file_with_options(device, gguf, load_mtp)
+        Self::load_from_gguf_file_with_tp(device, gguf, load_mtp, tp_size)
     }
 
     pub fn load_from_gguf_file(device: CudaDevice, gguf: Arc<GgufFile>) -> Result<Self> {
-        Self::load_from_gguf_file_with_options(device, gguf, true)
+        Self::load_from_gguf_file_with_tp(device, gguf, true, 1)
     }
 
     pub fn load_from_gguf_file_with_options(
@@ -1575,6 +1823,20 @@ impl Qwen4Weights {
         gguf: Arc<GgufFile>,
         load_mtp: bool,
     ) -> Result<Self> {
+        Self::load_from_gguf_file_with_tp(device, gguf, load_mtp, 1)
+    }
+
+    pub fn load_from_gguf_file_with_tp(
+        device: CudaDevice,
+        gguf: Arc<GgufFile>,
+        load_mtp: bool,
+        tp_size: usize,
+    ) -> Result<Self> {
+        if tp_size != 1 && tp_size != 2 {
+            return Err(EngineError::InvalidArgument(format!(
+                "Qwen4 --tp supports 1 or 2, got {tp_size}"
+            )));
+        }
         let env_no_mtp = std::env::var("LOOPY_QWEN4_NO_MTP")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
@@ -1586,12 +1848,37 @@ impl Qwen4Weights {
         let hc_dim = config.hc_dim();
         let hc_lr = config.hc_low_rank;
 
+        let (local_n_exp, peer_n_exp, dev1_id_opt) = if tp_size == 2 {
+            if config.n_experts < 2 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "Qwen4 --tp 2 requires n_experts >= 2, got {}",
+                    config.n_experts
+                )));
+            }
+            let dev_count = CudaDevice::device_count()?;
+            if dev_count < 2 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "Qwen4 --tp 2 requires >= 2 CUDA GPUs, found {dev_count}"
+                )));
+            }
+            let dev0_id = device.info().device_id;
+            let dev1_id = (dev0_id + 1) % dev_count;
+            let local = config.n_experts / 2;
+            (local, config.n_experts - local, Some(dev1_id))
+        } else {
+            (config.n_experts, 0usize, None)
+        };
+        let evict_moe = tp_size == 1;
+        device.set_current()?;
+
         let mut up = Qwen4Uploader::new(device.clone(), &gguf)?;
 
         let token_embd =
             up.upload_matrix_2d(&gguf, "token_embd.weight", d, config.vocab_size)?;
         let token_embd_raw = match &token_embd {
             Qwen4MatrixWeight::Q8_0(_) | Qwen4MatrixWeight::Q6_K(_) => None,
+            Qwen4MatrixWeight::BF16 { view, .. } => Some((CudaQuantType::BF16, view.clone())),
+            Qwen4MatrixWeight::F32 { view, .. } => Some((CudaQuantType::F32, view.clone())),
             _ => {
                 let info = gguf.require_tensor("token_embd.weight")?;
                 let qt = CudaQuantType::from_ggml(info.ggml_type)?;
@@ -1607,6 +1894,8 @@ impl Qwen4Weights {
         };
         let output_weight_raw = match output_weight.as_ref() {
             Some(Qwen4MatrixWeight::Q8_0(_)) | Some(Qwen4MatrixWeight::Q6_K(_)) => None,
+            Some(Qwen4MatrixWeight::BF16 { view, .. }) => Some((CudaQuantType::BF16, view.clone())),
+            Some(Qwen4MatrixWeight::F32 { view, .. }) => Some((CudaQuantType::F32, view.clone())),
             Some(_) => {
                 let info = gguf.require_tensor("output.weight")?;
                 let qt = CudaQuantType::from_ggml(info.ggml_type)?;
@@ -1657,10 +1946,10 @@ impl Qwen4Weights {
 
         let mut trunk_layers = Vec::with_capacity(config.n_trunk_layers);
         for i in 0..config.n_trunk_layers {
-            trunk_layers.push(up.load_layer(&gguf, &config, i)?);
+            trunk_layers.push(up.load_layer(&gguf, &config, i, local_n_exp, evict_moe)?);
         }
 
-        let mtp = if load_mtp && config.has_mtp() {
+        let mut mtp = if load_mtp && config.has_mtp() {
             let m = config.n_trunk_layers;
             let enorm = up.upload_1d_f32(&gguf, &format!("blk.{m}.nextn.enorm.weight"), d)?;
             let hnorm =
@@ -1671,7 +1960,7 @@ impl Qwen4Weights {
                 2 * d,
                 d,
             )?;
-            let layer = up.load_layer(&gguf, &config, m)?;
+            let layer = up.load_layer(&gguf, &config, m, local_n_exp, evict_moe)?;
             let hc_head = up.load_hc_weights(
                 &gguf,
                 &format!("blk.{m}.nextn.hc_head_norm.weight"),
@@ -1694,8 +1983,79 @@ impl Qwen4Weights {
             None
         };
 
-        // Ensure all repack kernels complete before dropping raw_scratch.
+        // Ensure all GPU 0 repack kernels complete before dropping raw_scratch or switching device.
         up.stream.synchronize()?;
+        up.raw_scratch = None;
+
+        // Zero-NCCL Native CUDA P2P Expert Parallelism (`--tp 2`, `EP=2`):
+        // Upload disjoint experts `[local_n_exp..n_experts)` onto peer GPU 1 in one pass.
+        let (tp_peer, peer_owned_bufs, peer_vram_bytes) = if let Some(dev1_id) = dev1_id_opt {
+            let dev0_id = device.info().device_id;
+            let dev1 = CudaDevice::new(dev1_id)?;
+            let p2p_ok = device.enable_peer_access(&dev1).unwrap_or(false);
+            let peer_res: Result<(Vec<Qwen4TpPeerLayer>, Option<Qwen4TpPeerLayer>, Vec<Arc<CudaBuffer>>, u64)> = (|| {
+                dev1.set_current()?;
+                let mut up1 = Qwen4Uploader::new(dev1.clone(), &gguf)?;
+                let mut peer_layers = Vec::with_capacity(config.n_trunk_layers);
+                for i in 0..config.n_trunk_layers {
+                    peer_layers.push(up1.load_peer_moe_layer(
+                        &gguf,
+                        &config,
+                        i,
+                        local_n_exp,
+                        peer_n_exp,
+                    )?);
+                }
+                let peer_mtp = if mtp.is_some() {
+                    Some(up1.load_peer_moe_layer(
+                        &gguf,
+                        &config,
+                        config.n_trunk_layers,
+                        local_n_exp,
+                        peer_n_exp,
+                    )?)
+                } else {
+                    None
+                };
+                up1.stream.synchronize()?;
+                Ok((peer_layers, peer_mtp, up1.owned_bufs, up1.vram_bytes))
+            })();
+            // Always restore GPU 0 as active device before returning or propagating errors.
+            let restore_rc = unsafe { loopy_cuda::ffi::loopy_cuda_set_device(dev0_id) };
+            let (peer_layers, peer_mtp, p_bufs, p_vram) = peer_res?;
+            loopy_cuda::ffi::check_cuda(restore_rc)?;
+            for (lw, pl) in trunk_layers.iter_mut().zip(peer_layers.iter()) {
+                lw.moe.tp_peer_layer = Some(pl.clone());
+            }
+            if let (Some(ref mut m), Some(pl)) = (mtp.as_mut(), peer_mtp.as_ref()) {
+                m.layer.moe.tp_peer_layer = Some(pl.clone());
+            }
+            eprintln!(
+                "[qwen4-apex] tp=2 EP=2 ready: gpu{dev0_id}={:.2} GiB (exp 0..{}), gpu{dev1_id}={:.2} GiB (exp {}..{}), p2p_bar={}",
+                up.vram_bytes as f64 / (1u64 << 30) as f64,
+                local_n_exp,
+                p_vram as f64 / (1u64 << 30) as f64,
+                local_n_exp,
+                config.n_experts,
+                p2p_ok
+            );
+            (
+                Some(Arc::new(Qwen4TpPeer {
+                    device: dev1,
+                    dev0_id,
+                    dev1_id,
+                    p2p_ok,
+                    exp_offset: local_n_exp,
+                    n_exp_local: peer_n_exp,
+                    layers: peer_layers,
+                    mtp_layer: peer_mtp,
+                })),
+                p_bufs,
+                p_vram,
+            )
+        } else {
+            (None, Vec::new(), 0u64)
+        };
 
         // Evict dead GPU-weight mmap pages from Linux page cache across ALL shards and keep
         // the host-resident PLE table warm + MADV_RANDOM so host RAM suffers zero NVMe thrashing.
@@ -1746,6 +2106,9 @@ impl Qwen4Weights {
             ple_gpu,
             owned_bufs: up.owned_bufs,
             vram_bytes: up.vram_bytes,
+            tp_peer,
+            peer_owned_bufs,
+            peer_vram_bytes,
             token_embd,
             token_embd_raw,
             output_weight,
@@ -1861,6 +2224,7 @@ impl Qwen4Weights {
             GgmlType::F32
             | GgmlType::F16
             | GgmlType::BF16
+            | GgmlType::F8_E4M3
             | GgmlType::Q5_0
             | GgmlType::Q5_1
             | GgmlType::Q8_0
@@ -1950,6 +2314,18 @@ impl Qwen4Weights {
         self.vram_bytes
     }
 
+    pub fn peer_vram_bytes(&self) -> u64 {
+        self.peer_vram_bytes
+    }
+
+    pub fn tp_peer(&self) -> Option<&Qwen4TpPeer> {
+        self.tp_peer.as_deref()
+    }
+
+    pub fn tp_size(&self) -> usize {
+        if self.tp_peer.is_some() { 2 } else { 1 }
+    }
+
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
     }
@@ -1987,6 +2363,6 @@ impl Qwen4Weights {
 
     /// Prevents unused field warning on `owned_bufs` while keeping device allocations alive.
     pub fn buffer_count(&self) -> usize {
-        self.owned_bufs.len()
+        self.owned_bufs.len() + self.peer_owned_bufs.len()
     }
 }

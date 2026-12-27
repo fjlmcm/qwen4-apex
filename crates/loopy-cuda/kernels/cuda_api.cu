@@ -196,6 +196,29 @@ int32_t loopy_cuda_set_device(int32_t device_id) {
     return static_cast<int32_t>(cudaSetDevice(device_id));
 }
 
+int32_t loopy_cuda_enable_peer_access(int32_t dev_a, int32_t dev_b, int32_t* out_p2p_ok) {
+    if (out_p2p_ok != nullptr) *out_p2p_ok = 0;
+    int can_ab = 0, can_ba = 0;
+    cudaDeviceCanAccessPeer(&can_ab, dev_a, dev_b);
+    cudaDeviceCanAccessPeer(&can_ba, dev_b, dev_a);
+    int ok = 0;
+    if (can_ab && can_ba) {
+        cudaSetDevice(dev_a);
+        cudaError_t e0 = cudaDeviceEnablePeerAccess(dev_b, 0);
+        if (e0 != cudaSuccess && e0 != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        cudaSetDevice(dev_b);
+        cudaError_t e1 = cudaDeviceEnablePeerAccess(dev_a, 0);
+        if (e1 != cudaSuccess && e1 != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        if ((e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled)
+            && (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled)) {
+            ok = 1;
+        }
+    }
+    cudaSetDevice(dev_a);
+    if (out_p2p_ok != nullptr) *out_p2p_ok = ok;
+    return 0;
+}
+
 int32_t loopy_cuda_device_synchronize(void) {
     return static_cast<int32_t>(cudaDeviceSynchronize());
 }
@@ -286,6 +309,13 @@ int32_t loopy_cuda_event_create(uint64_t* out_event) {
     return static_cast<int32_t>(err);
 }
 
+int32_t loopy_cuda_event_create_disable_timing(uint64_t* out_event) {
+    cudaEvent_t ev = nullptr;
+    cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    *out_event = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ev));
+    return static_cast<int32_t>(err);
+}
+
 int32_t loopy_cuda_event_destroy(uint64_t event) {
     return static_cast<int32_t>(cudaEventDestroy(reinterpret_cast<cudaEvent_t>(static_cast<uintptr_t>(event))));
 }
@@ -335,6 +365,13 @@ int32_t loopy_cuda_malloc_host(uint64_t bytes, uint64_t* out_ptr) {
     return static_cast<int32_t>(err);
 }
 
+int32_t loopy_cuda_malloc_host_portable(uint64_t bytes, uint64_t* out_ptr) {
+    void* ptr = nullptr;
+    cudaError_t err = cudaHostAlloc(&ptr, static_cast<size_t>(bytes), cudaHostAllocPortable);
+    *out_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    return static_cast<int32_t>(err);
+}
+
 int32_t loopy_cuda_free_host(uint64_t ptr) {
     return static_cast<int32_t>(cudaFreeHost(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr))));
 }
@@ -354,6 +391,17 @@ int32_t loopy_cuda_memcpy_d2h(void* dst, uint64_t src, uint64_t bytes, uint64_t 
 int32_t loopy_cuda_memcpy_d2d(uint64_t dst, uint64_t src, uint64_t bytes, uint64_t stream) {
     return static_cast<int32_t>(cudaMemcpyAsync(
         ptr_from_u64<void>(dst), ptr_from_u64<const void>(src), static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice, st_from_u64(stream)
+    ));
+}
+
+int32_t loopy_cuda_memcpy_peer_async(
+    uint64_t dst, int32_t dst_dev, uint64_t src, int32_t src_dev, uint64_t bytes, uint64_t stream
+) {
+    return static_cast<int32_t>(cudaMemcpyPeerAsync(
+        ptr_from_u64<void>(dst), dst_dev,
+        ptr_from_u64<const void>(src), src_dev,
+        static_cast<size_t>(bytes),
+        st_from_u64(stream)
     ));
 }
 

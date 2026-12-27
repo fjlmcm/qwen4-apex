@@ -1282,3 +1282,325 @@ fn test_8_wave_b_wy_tc_gdn_and_batch_mtp_parity() {
         }
     }
 }
+
+#[test]
+fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev_count = Device::device_count().expect("cuda device count");
+    if dev_count < 2 {
+        eprintln!("[test_9] skipping --tp 2 parity test: only {dev_count} CUDA GPU visible");
+        return;
+    }
+
+    // 4 trunk + 1 MTP layer, 16 routed experts split 8 on GPU 0 + 8 on GPU 1 (`EP=2`)!
+    let mut spec = qwen4_shaped_mini_spec();
+    spec.n_trunk_layers = 4;
+    spec.nextn_predict_layers = 1;
+    spec.is_recurrent = vec![true, true, true, false, false];
+    spec.compress_ratios = vec![0, 0, 0, 4, 4];
+    spec.full_attention_interval = 4;
+    spec.n_experts = 16;
+    spec.n_experts_used = 4;
+
+    let raw = build_mini_qwen4_gguf(&spec);
+    let gguf1 = Arc::new(GgufFile::from_bytes(raw.clone()).expect("parse mini qwen4 gguf 1"));
+    let gguf2 = Arc::new(GgufFile::from_bytes(raw).expect("parse mini qwen4 gguf 2"));
+    let dev0 = Device::new(0).expect("cuda device 0");
+
+    let w_tp1 = Arc::new(
+        Qwen4Weights::load_from_gguf_file_with_tp(dev0.clone(), gguf1, true, 1)
+            .expect("load tp=1"),
+    );
+    let w_tp2 = Arc::new(
+        Qwen4Weights::load_from_gguf_file_with_tp(dev0, gguf2, true, 2)
+            .expect("load tp=2"),
+    );
+    assert_eq!(w_tp1.tp_size(), 1);
+    assert_eq!(w_tp2.tp_size(), 2);
+    assert!(
+        w_tp2.peer_vram_bytes() > 0 && w_tp2.vram_bytes() < w_tp1.vram_bytes(),
+        "EP=2 must offload half of MoE experts to GPU 1 (gpu0={}, gpu1={}, tp1={})",
+        w_tp2.vram_bytes(),
+        w_tp2.peer_vram_bytes(),
+        w_tp1.vram_bytes()
+    );
+
+    // 1. Single-stream prefill + greedy decode + MTP verify parity (`tp=2` vs `tp=1`)!
+    let prompt: Vec<u32> = (0..36u32).map(|i| 1 + ((i * 11 + 5) % 240)).collect();
+    let mut eng1 = CudaQwen4Engine::new(Arc::clone(&w_tp1), EngineConfig::default()).expect("e1");
+    let mut eng2 = CudaQwen4Engine::new(Arc::clone(&w_tp2), EngineConfig::default()).expect("e2");
+    let pf1 = eng1.prefill(&prompt, SamplingMode::Logits).expect("pf1");
+    let pf2 = eng2.prefill(&prompt, SamplingMode::Logits).expect("pf2");
+    let diff_pf = max_abs_diff(pf1.logits.as_ref().unwrap(), pf2.logits.as_ref().unwrap());
+    eprintln!("[test_9] single-stream prefill max_abs_diff = {diff_pf:.6}");
+    assert!(
+        diff_pf < 1e-3,
+        "tp=2 vs tp=1 prefill logits max_abs_diff={diff_pf} too large!"
+    );
+    assert_eq!(pf1.next_token_id, pf2.next_token_id);
+
+    let cfg_off = GenerateConfig {
+        max_tokens: 12,
+        sampling: SamplingParams::greedy(),
+        spec_mode: SpecMode::Off,
+        ..GenerateConfig::default()
+    };
+    let cfg_mtp = GenerateConfig {
+        spec_mode: SpecMode::Mtp { draft_len: 2 },
+        ..cfg_off.clone()
+    };
+    let out_tp1_off = eng1.generate_with_callback(&prompt, &cfg_off, |_| true).expect("tp1 off").token_ids;
+    let out_tp2_off = eng2.generate_with_callback(&prompt, &cfg_off, |_| true).expect("tp2 off").token_ids;
+    let out_tp2_mtp = eng2.generate_with_callback(&prompt, &cfg_mtp, |_| true).expect("tp2 mtp").token_ids;
+    assert_eq!(out_tp2_off, out_tp1_off, "tp=2 Off decode must match tp=1 bit-for-bit!");
+    assert_eq!(out_tp2_mtp, out_tp1_off, "tp=2 MTP decode must match tp=1 bit-for-bit!");
+
+    // 2. Continuous batching: BOTH C=4 (fused <= 16 MoE) AND C=18 (> 16 CUDA-Graph MMQ on GPU 1)!
+    let bopts = Qwen4BatchOptions {
+        kv_bits: Qwen4KvBits::Fp16,
+        mega_pool: false,
+        max_ctx: 256,
+        gdn_bf16: false,
+        prefix_cache_entries: 4,
+    };
+    let mut b1 = BatchQwen4Engine::from_weights_with_options(
+        Arc::clone(&w_tp1),
+        BatchEngineConfig {
+            max_batch: 20,
+            initial_full_kv_capacity: 128,
+            ..BatchEngineConfig::default()
+        },
+        bopts.clone(),
+    )
+    .expect("b1");
+    let mut b2 = BatchQwen4Engine::from_weights_with_options(
+        Arc::clone(&w_tp2),
+        BatchEngineConfig {
+            max_batch: 20,
+            initial_full_kv_capacity: 128,
+            ..BatchEngineConfig::default()
+        },
+        bopts,
+    )
+    .expect("b2");
+
+    // C=4 fused MoE path: exact token-for-token parity across CUDA Graph capture + replay!
+    {
+        let prompts: Vec<Vec<u32>> = (0..4)
+            .map(|s| (0..(12 + (s % 5) * 4)).map(|i| 2 + ((i * 7 + s * 13) % 235) as u32).collect())
+            .collect();
+        let slices: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
+        let st1 = b1.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b1 c4");
+        let st2 = b2.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b2 c4");
+        for i in 0..4 {
+            assert_eq!(
+                st2.streams[i].generated, st1.streams[i].generated,
+                "Batch C=4 stream {i} tp=2 diverged from tp=1!"
+            );
+        }
+    }
+
+    // C=18 (> 16 MMQ on GPU 1): verify exact logits (< 1e-3) across 4 teacher-forced steps AND
+    // CUDA-Graph capture + replay generate_batch_greedy!
+    {
+        let c_batch = 18usize;
+        let prompts: Vec<Vec<u32>> = (0..c_batch)
+            .map(|s| (0..(12 + (s % 5) * 4)).map(|i| 2 + ((i * 7 + s * 13) % 235) as u32).collect())
+            .collect();
+        let mut active: Vec<(usize, u32)> = Vec::with_capacity(c_batch);
+        let mut max_pf_diff = 0.0f32;
+        for s in 0..c_batch {
+            let r1 = b1.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b1 pf");
+            let r2 = b2.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b2 pf");
+            max_pf_diff = max_pf_diff.max(max_abs_diff(
+                r1.logits.as_ref().unwrap(),
+                r2.logits.as_ref().unwrap(),
+            ));
+            active.push((s, r1.next_token_id));
+        }
+        let mut max_step_diff = 0.0f32;
+        for _ in 0..4 {
+            let (l1, _, _) = b1.step_batch_logits(&active).expect("b1 step_logits");
+            let (l2, _, _) = b2.step_batch_logits(&active).expect("b2 step_logits");
+            for i in 0..c_batch {
+                max_step_diff = max_step_diff.max(max_abs_diff(&l1[i].1, &l2[i].1));
+                active[i].1 = greedy_argmax(&l1[i].1);
+            }
+        }
+        eprintln!(
+            "[test_9] Batch C=18 logits max_abs_diff: prefill={max_pf_diff:.6}, 4-step-decode={max_step_diff:.6}"
+        );
+        assert!(
+            max_pf_diff < 1e-3 && max_step_diff < 1e-3,
+            "Batch C=18 tp=2 vs tp=1 logits diverged (pf={max_pf_diff}, step={max_step_diff})"
+        );
+
+        let slices: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
+        let st1 = b1.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b1 c18");
+        let st2 = b2.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b2 c18");
+        let mut matched = 0usize;
+        let total = c_batch * 8;
+        for i in 0..c_batch {
+            for (a, b) in st1.streams[i].generated.iter().zip(st2.streams[i].generated.iter()) {
+                if a == b {
+                    matched += 1;
+                }
+            }
+        }
+        eprintln!("[test_9] Batch C=18 CUDA-Graph greedy parity: {matched}/{total} tokens exact");
+        assert!(
+            matched * 100 >= total * 95,
+            "Batch C=18 CUDA-Graph parity too low: {matched}/{total}"
+        );
+    }
+}
+
+#[test]
+fn test_10_qwen4_nvfp4_routed_moe_and_f8_ple_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use loopy_gguf::{
+        dequantize_row, quantize_row_f8_e4m3, quantize_row_nvfp4, GgmlType, GgufBuilder,
+    };
+
+    // Build two paired GGUFs from the same synthetic Qwen4 model:
+    //   1. `nv_gguf`: routed MoE experts quantized to `NVFP4` + per-expert F32 `.scale`, AND PLE in `F8_E4M3` + `.scale`.
+    //   2. `ref_gguf`: the EXACT same quantized-then-dequantized values stored in `F32` so `CpuQwen4Model`
+    //      verifies `NVFP4` E2M1 + UE4M3 + per-expert `.scale` + `F8_E4M3` GPU PLE gather across:
+    //        - Prefill (`n_tok = 40`, cuBLAS NVFP4 dequant path)
+    //        - Single-token Off decode (`n_tok = 1`, `qwen4_moe_1tok_down_reduce_kernel` NVFP4!)
+    //        - MTP speculative verify (`n_tok = 3`, `qwen4_moe_1tok_down_reduce_mr_kernel` NVFP4!)
+    let mut spec = qwen4_shaped_mini_spec();
+    spec.n_experts = 8;
+    spec.n_experts_used = 4;
+    let base_raw = build_mini_qwen4_gguf(&spec);
+    let base_gguf = GgufFile::from_bytes(base_raw).expect("base mini qwen4");
+
+    let mut b_nv = GgufBuilder::new();
+    let mut b_ref = GgufBuilder::new();
+    for (k, v) in base_gguf.metadata() {
+        b_nv = b_nv.kv_value(k.clone(), v.clone());
+        b_ref = b_ref.kv_value(k.clone(), v.clone());
+    }
+    for info in base_gguf.tensors() {
+        let raw = base_gguf.tensor_data(info);
+        let dims = &info.dims[..info.ndims as usize];
+        let is_moe = info.name.starts_with("blk.")
+            && (info.name.ends_with(".ffn_gate_exps.weight")
+                || info.name.ends_with(".ffn_up_exps.weight")
+                || info.name.ends_with(".ffn_down_exps.weight"));
+        if is_moe && dims.len() == 3 && dims[0] % 64 == 0 {
+            let d_in = dims[0] as usize;
+            let d_out = dims[1] as usize;
+            let n_exp = dims[2] as usize;
+            let src_rb = info.ggml_type.row_byte_size(d_in as u64).unwrap();
+            let nv_rb = (d_in / 64) * 36;
+            let mut nv_all = Vec::with_capacity(n_exp * d_out * nv_rb);
+            let mut ref_all = Vec::with_capacity(n_exp * d_out * d_in);
+            let mut ts_all = Vec::with_capacity(n_exp);
+            for e in 0..n_exp {
+                let mut f32_exp = vec![0.0f32; d_out * d_in];
+                let mut amax = 0.0f32;
+                for r in 0..d_out {
+                    let row = &raw[(e * d_out + r) * src_rb..(e * d_out + r + 1) * src_rb];
+                    dequantize_row(info.ggml_type, row, &mut f32_exp[r * d_in..(r + 1) * d_in]).unwrap();
+                    for &v in &f32_exp[r * d_in..(r + 1) * d_in] {
+                        amax = amax.max(v.abs());
+                    }
+                }
+                let ts = (amax / (6.0 * 448.0)).max(1e-12);
+                ts_all.push(ts);
+                let inv_ts = 1.0 / ts;
+                let mut dq_row = vec![0.0f32; d_in];
+                for r in 0..d_out {
+                    let scaled: Vec<f32> = f32_exp[r * d_in..(r + 1) * d_in].iter().map(|&v| v * inv_ts).collect();
+                    let nv_row = quantize_row_nvfp4(&scaled).unwrap();
+                    dequantize_row(GgmlType::NVFP4, &nv_row, &mut dq_row).unwrap();
+                    for &v in &dq_row {
+                        ref_all.push(v * ts);
+                    }
+                    nv_all.extend_from_slice(&nv_row);
+                }
+            }
+            b_nv.add_raw_tensor(info.name.clone(), dims, GgmlType::NVFP4, nv_all);
+            let sc_name = format!("{}.scale", info.name.strip_suffix(".weight").unwrap());
+            b_nv.add_f32_tensor(sc_name, &[n_exp as u64], &ts_all);
+            b_ref.add_f32_tensor(info.name.clone(), dims, &ref_all);
+        } else if info.name == "per_layer_token_embd.weight" {
+            let cols = dims[0] as usize;
+            let rows = dims[1] as usize;
+            let rb = info.ggml_type.row_byte_size(dims[0]).unwrap();
+            let mut f32s = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dequantize_row(info.ggml_type, &raw[r * rb..(r + 1) * rb], &mut f32s[r * cols..(r + 1) * cols]).unwrap();
+            }
+            let amax = f32s.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let ple_sc = (amax / 400.0).max(1e-6);
+            let scaled: Vec<f32> = f32s.iter().map(|&v| v / ple_sc).collect();
+            let f8_bytes = quantize_row_f8_e4m3(&scaled);
+            let mut dq_ple = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dequantize_row(GgmlType::F8_E4M3, &f8_bytes[r * cols..(r + 1) * cols], &mut dq_ple[r * cols..(r + 1) * cols]).unwrap();
+            }
+            for v in &mut dq_ple {
+                *v *= ple_sc;
+            }
+            b_nv.add_raw_tensor(info.name.clone(), dims, GgmlType::F8_E4M3, f8_bytes);
+            b_nv.add_f32_tensor("per_layer_token_embd.scale", &[1], &[ple_sc]);
+            b_ref.add_f32_tensor(info.name.clone(), dims, &dq_ple);
+        } else {
+            b_nv.add_raw_tensor(info.name.clone(), dims, info.ggml_type, raw.to_vec());
+            b_ref.add_raw_tensor(info.name.clone(), dims, info.ggml_type, raw.to_vec());
+        }
+    }
+    let nv_gguf = Arc::new(GgufFile::from_bytes(b_nv.build()).expect("parse nvfp4 gguf"));
+    let ref_gguf = Arc::new(GgufFile::from_bytes(b_ref.build()).expect("parse ref gguf"));
+    let cpu_model = CpuQwen4Model::from_gguf(ref_gguf).expect("cpu ref");
+    let dev = Device::new(0).expect("cuda device 0");
+    let weights = Arc::new(Qwen4Weights::load_from_gguf_file(dev, nv_gguf).expect("load nvfp4 weights"));
+
+    // 1. Prefill (`n_tok = 40`, cuBLAS NVFP4 dequant path + F8_E4M3 GPU PLE gather) vs exact CPU reference!
+    let prompt: Vec<u32> = (0..40u32).map(|i| 1 + ((i * 11 + 5) % 240)).collect();
+    let mut cpu_state = CpuQwen4State::new(cpu_model.config());
+    let cpu_pf = cpu_model.forward_tokens(&prompt, 0, &mut cpu_state).expect("cpu pf");
+    let cpu_pf_logits = &cpu_pf.last().unwrap().logits;
+
+    let mut eng = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default()).expect("eng");
+    let pf = eng.prefill(&prompt, SamplingMode::Logits).expect("gpu pf");
+    let pf_diff = max_abs_diff(cpu_pf_logits, pf.logits.as_ref().unwrap());
+    eprintln!("[test_10] NVFP4 + .scale + F8_E4M3 PLE prefill max_abs_diff = {pf_diff:.6}");
+    assert!(pf_diff < 5e-2, "NVFP4 prefill diverged vs CPU: {pf_diff}");
+    assert_eq!(greedy_argmax(cpu_pf_logits), pf.next_token_id);
+
+    // 2. Decode 8 tokens via n_tok=1 (exercises qwen4_moe_1tok_down_reduce_kernel NVFP4!) vs exact CPU reference!
+    let mut tok = pf.next_token_id;
+    let mut pos = prompt.len();
+    let mut max_dec_diff = 0.0f32;
+    for step in 0..8 {
+        let cpu_step = cpu_model.forward_tokens(&[tok], pos, &mut cpu_state).expect("cpu dec");
+        let gpu_step = eng.forward_window(&[tok], SamplingMode::Logits).expect("gpu dec");
+        let d = max_abs_diff(&cpu_step[0].logits, gpu_step.logits.as_ref().unwrap());
+        max_dec_diff = max_dec_diff.max(d);
+        assert!(d < 5e-2, "NVFP4 decode step {step} diverged vs CPU: {d}");
+        assert_eq!(greedy_argmax(&cpu_step[0].logits), gpu_step.token_ids[0], "NVFP4 decode token mismatch at step {step}");
+        tok = gpu_step.token_ids[0];
+        pos += 1;
+    }
+
+    // 3. Verify MTP (n_tok=3 -> exercises qwen4_moe_1tok_down_reduce_mr_kernel NVFP4!) matches Off bit-for-bit!
+    let cfg_off = GenerateConfig {
+        max_tokens: 12,
+        sampling: SamplingParams::greedy(),
+        spec_mode: SpecMode::Off,
+        ..GenerateConfig::default()
+    };
+    let cfg_mtp = GenerateConfig {
+        spec_mode: SpecMode::Mtp { draft_len: 2 },
+        ..cfg_off.clone()
+    };
+    let off_toks = eng.generate_with_callback(&prompt, &cfg_off, |_| true).expect("off").token_ids;
+    let mtp_toks = eng.generate_with_callback(&prompt, &cfg_mtp, |_| true).expect("mtp").token_ids;
+    assert_eq!(mtp_toks, off_toks, "NVFP4 MTP must match Off bit-for-bit!");
+    eprintln!(
+        "[test_10] NVFP4 + .scale + F8_E4M3 PLE PASSED (prefill={pf_diff:.6}, 8-step-decode={max_dec_diff:.6}, MTP 12/12 bit-exact)!"
+    );
+}

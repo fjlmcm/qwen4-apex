@@ -38,6 +38,7 @@ pub enum CudaQuantType {
     Q6_K,
     Q2_K,
     Q3_K,
+    NVFP4,
 }
 
 impl CudaQuantType {
@@ -52,6 +53,7 @@ impl CudaQuantType {
             GgmlType::Q6_K => Ok(Self::Q6_K),
             GgmlType::Q2_K => Ok(Self::Q2_K),
             GgmlType::Q3_K => Ok(Self::Q3_K),
+            GgmlType::NVFP4 => Ok(Self::NVFP4),
             _ => Err(CudaError::Unsupported(format!("GGML type {ty:?}"))),
         }
     }
@@ -67,6 +69,7 @@ impl CudaQuantType {
             Self::Q2_K => 6,
             Self::Q3_K => 7,
             Self::BF16 => 8,
+            Self::NVFP4 => 9,
         }
     }
 
@@ -80,6 +83,7 @@ impl CudaQuantType {
             Self::Q6_K => (cols / 256) * 210,
             Self::Q2_K => (cols / 256) * 84,
             Self::Q3_K => (cols / 256) * 110,
+            Self::NVFP4 => (cols / 64) * 36,
         }
     }
 }

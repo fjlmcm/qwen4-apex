@@ -71,6 +71,12 @@ impl CudaEvent {
         Ok(Self { handle })
     }
 
+    pub fn new_disable_timing() -> Result<Self> {
+        let mut handle = 0u64;
+        ffi::check_cuda(unsafe { ffi::loopy_cuda_event_create_disable_timing(&mut handle) })?;
+        Ok(Self { handle })
+    }
+
     #[inline]
     pub fn raw(&self) -> u64 {
         self.handle
@@ -117,6 +123,28 @@ pub struct CudaDevice {
 }
 
 impl CudaDevice {
+    pub fn device_count() -> Result<i32> {
+        let mut count = 0i32;
+        ffi::check_cuda(unsafe { ffi::loopy_cuda_device_count(&mut count) })?;
+        Ok(count)
+    }
+
+    pub fn set_current(&self) -> Result<()> {
+        ffi::check_cuda(unsafe { ffi::loopy_cuda_set_device(self.inner.info.device_id) })
+    }
+
+    pub fn enable_peer_access(&self, peer: &CudaDevice) -> Result<bool> {
+        let mut ok = 0i32;
+        ffi::check_cuda(unsafe {
+            ffi::loopy_cuda_enable_peer_access(
+                self.inner.info.device_id,
+                peer.inner.info.device_id,
+                &mut ok,
+            )
+        })?;
+        Ok(ok != 0)
+    }
+
     pub fn system_default() -> Result<Self> {
         let mut count = 0i32;
         ffi::check_cuda(unsafe { ffi::loopy_cuda_device_count(&mut count) })?;
@@ -281,5 +309,111 @@ pub fn profiler_start() {
 pub fn profiler_stop() {
     unsafe {
         let _ = crate::ffi::loopy_cuda_profiler_stop();
+    }
+}
+
+/// Async peer-to-peer GPU copy (`cudaMemcpyPeerAsync`), 100% CUDA-Graph-capturable.
+#[inline]
+pub fn cuda_memcpy_peer_async(
+    dst_ptr: u64,
+    dst_dev: i32,
+    src_ptr: u64,
+    src_dev: i32,
+    bytes: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ffi::check_cuda(unsafe {
+        ffi::loopy_cuda_memcpy_peer_async(
+            dst_ptr,
+            dst_dev,
+            src_ptr,
+            src_dev,
+            bytes as u64,
+            stream.raw(),
+        )
+    })
+}
+
+/// Async H2D copy from a raw pinned host pointer (`cudaMemcpyAsync`).
+#[inline]
+pub fn cuda_memcpy_h2d_raw_async(
+    dst_dev_ptr: u64,
+    src_host_ptr: u64,
+    bytes: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ffi::check_cuda(unsafe {
+        ffi::loopy_cuda_memcpy_h2d(
+            dst_dev_ptr,
+            src_host_ptr as *const libc::c_void,
+            bytes as u64,
+            stream.raw(),
+        )
+    })
+}
+
+/// Async D2H copy to a raw pinned host pointer (`cudaMemcpyAsync`).
+#[inline]
+pub fn cuda_memcpy_d2h_raw_async(
+    dst_host_ptr: u64,
+    src_dev_ptr: u64,
+    bytes: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ffi::check_cuda(unsafe {
+        ffi::loopy_cuda_memcpy_d2h(
+            dst_host_ptr as *mut libc::c_void,
+            src_dev_ptr,
+            bytes as u64,
+            stream.raw(),
+        )
+    })
+}
+
+/// Multi-GPU portable pinned host buffer (`cudaHostAllocPortable`) for zero-NCCL fallback staging
+/// when PCIe ACS blocks BAR-to-BAR P2P access.
+pub struct PortablePinnedBuffer {
+    ptr: u64,
+    len: usize,
+}
+
+unsafe impl Send for PortablePinnedBuffer {}
+unsafe impl Sync for PortablePinnedBuffer {}
+
+impl PortablePinnedBuffer {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let sz = bytes.max(256);
+        let mut ptr = 0u64;
+        ffi::check_cuda(unsafe { ffi::loopy_cuda_malloc_host_portable(sz as u64, &mut ptr) })?;
+        Ok(Self { ptr, len: sz })
+    }
+
+    #[inline]
+    pub fn raw_ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for PortablePinnedBuffer {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            unsafe {
+                let _ = ffi::loopy_cuda_free_host(self.ptr);
+            }
+        }
     }
 }

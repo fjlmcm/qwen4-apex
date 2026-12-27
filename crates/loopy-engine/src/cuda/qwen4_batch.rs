@@ -25,6 +25,7 @@ use crate::cuda::qwen4::{
 use crate::cuda::qwen4_paged_kv::{
     Qwen4KvBits, Qwen4PagedQsaPool, Qwen4PrefixCache, Qwen4PrefixSnapshot,
 };
+use crate::cuda::qwen4_tp::{Qwen4TpPeer, Qwen4TpScratch};
 use crate::cuda::qwen4_weights::{
     Qwen4AttentionWeights, Qwen4GdnBetaAlpha, Qwen4GdnQkvGate, Qwen4GdnWeights, Qwen4HcDownProj,
     Qwen4HcWeights, Qwen4MatrixWeight, Qwen4MoeWeights, Qwen4PleWeights, Qwen4QsaWeights,
@@ -343,6 +344,7 @@ struct BatchQwen4Scratch {
     host_seg_start_pos: PinnedHostBuffer,
     ev_start: CudaEvent,
     ev_end: CudaEvent,
+    tp: Option<Qwen4TpScratch>,
 }
 
 impl BatchQwen4Scratch {
@@ -351,6 +353,7 @@ impl BatchQwen4Scratch {
         cfg: &Qwen4Config,
         max_tok: usize,
         max_batch: usize,
+        tp_peer: Option<&Qwen4TpPeer>,
     ) -> Result<Self> {
         let max_tok = max_tok.max(max_batch).max(MAX_VERIFY_TOKENS);
         let d = cfg.hidden_size;
@@ -526,6 +529,10 @@ impl BatchQwen4Scratch {
             host_seg_start_pos: PinnedHostBuffer::alloc(((max_batch + 1) * 4).max(64))?,
             ev_start: CudaEvent::new()?,
             ev_end: CudaEvent::new()?,
+            tp: match tp_peer {
+                Some(peer) => Some(Qwen4TpScratch::new(device, peer, cfg, max_tok.max(am_toks))?),
+                None => None,
+            },
         })
     }
 
@@ -880,7 +887,13 @@ impl BatchQwen4Engine {
             }
         }
 
-        let scratch = BatchQwen4Scratch::alloc(&device, cfg, max_prefill_chunk, max_batch)?;
+        let scratch = BatchQwen4Scratch::alloc(
+            &device,
+            cfg,
+            max_prefill_chunk,
+            max_batch,
+            weights.tp_peer(),
+        )?;
 
         // Allocate PLE history buffer sized modestly (grows on demand so 1M ctx doesn't waste VRAM at C=128).
         let ple_hist_slot_elems = config.initial_full_kv_capacity.clamp(512, 8192);
@@ -1862,12 +1875,14 @@ impl BatchQwen4Engine {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_moe(
         moe_w: &Qwen4MoeWeights,
         cfg: &Qwen4Config,
         kernels: &CudaKernels,
         stream: &CudaStream,
         scratch: &BatchQwen4Scratch,
+        tp_peer: Option<&Qwen4TpPeer>,
         n_tok: u32,
     ) -> Result<()> {
         let d = cfg.hidden_size as u32;
@@ -1955,6 +1970,26 @@ impl BatchQwen4Engine {
             ))
         })?;
 
+        let peer_dispatched = if let (Some(peer), Some(tp_s), Some(pl)) =
+            (tp_peer, scratch.tp.as_ref(), moe_w.tp_peer_layer.as_ref())
+        {
+            tp_s.dispatch_peer_start(
+                peer,
+                pl,
+                cfg,
+                kernels,
+                stream,
+                scratch.cur.dev_ptr(),
+                scratch.topk_experts.dev_ptr(),
+                scratch.topk_weights.dev_ptr(),
+                n_tok,
+            )?;
+            true
+        } else {
+            false
+        };
+        let local_n_exp = moe_w.local_n_experts as u32;
+
         let mut fused = if (5..=16).contains(&n_tok) {
             kernels.qwen4_moe_shexp_fused_batched(
                 stream,
@@ -1962,7 +1997,7 @@ impl BatchQwen4Engine {
                 scratch.topk_weights.dev_ptr(),
                 n_tok,
                 top_k,
-                n_exp,
+                local_n_exp,
                 d,
                 moe_ff,
                 scratch.cur.dev_ptr(),
@@ -1990,7 +2025,7 @@ impl BatchQwen4Engine {
                 scratch.topk_weights.dev_ptr(),
                 n_tok,
                 top_k,
-                n_exp,
+                local_n_exp,
                 d,
                 moe_ff,
                 scratch.cur.dev_ptr(),
@@ -2007,47 +2042,52 @@ impl BatchQwen4Engine {
                 scratch.block_out.dev_ptr(),
             )?;
         }
-        if fused {
-            return Ok(());
+        if !fused {
+            // n_tok > 16 (C = 17..128 & prefill): graph-safe Tensor-Core qwen4_mmq + qwen4_mmq_x16!
+            kernels.qwen4_moe_routed_forward(
+                stream,
+                scratch.topk_experts.dev_ptr(),
+                scratch.topk_weights.dev_ptr(),
+                n_tok,
+                top_k,
+                local_n_exp,
+                d,
+                moe_ff,
+                scratch.cur.dev_ptr(),
+                moe_w.gate_exps.as_moe_view()?,
+                moe_w.up_exps.as_moe_view()?,
+                moe_w.down_exps.as_moe_view()?,
+                scratch.moe_plan.dev_ptr(),
+                scratch.moe_slot_inter.dev_ptr(),
+                scratch.moe_slot_out.dev_ptr(),
+                scratch.block_out.dev_ptr(),
+            )?;
+
+            kernels.qwen4_shexp_swiglu_add(
+                stream,
+                scratch.cur.dev_ptr(),
+                moe_w.shexp_gate_inp.dev_ptr(),
+                g_qt,
+                g_p0,
+                g_p1,
+                u_p0,
+                u_p1,
+                d_p0,
+                d_p1,
+                d,
+                sh_ff,
+                n_tok,
+                scratch.shexp_inter.dev_ptr(),
+                scratch.block_out.dev_ptr(),
+            )?;
         }
-
-        // n_tok > 16 (C = 17..128 & prefill): graph-safe Tensor-Core qwen4_mmq + qwen4_mmq_x16!
-        kernels.qwen4_moe_routed_forward(
-            stream,
-            scratch.topk_experts.dev_ptr(),
-            scratch.topk_weights.dev_ptr(),
-            n_tok,
-            top_k,
-            n_exp,
-            d,
-            moe_ff,
-            scratch.cur.dev_ptr(),
-            moe_w.gate_exps.as_moe_view()?,
-            moe_w.up_exps.as_moe_view()?,
-            moe_w.down_exps.as_moe_view()?,
-            scratch.moe_plan.dev_ptr(),
-            scratch.moe_slot_inter.dev_ptr(),
-            scratch.moe_slot_out.dev_ptr(),
-            scratch.block_out.dev_ptr(),
-        )?;
-
-        kernels.qwen4_shexp_swiglu_add(
-            stream,
-            scratch.cur.dev_ptr(),
-            moe_w.shexp_gate_inp.dev_ptr(),
-            g_qt,
-            g_p0,
-            g_p1,
-            u_p0,
-            u_p1,
-            d_p0,
-            d_p1,
-            d,
-            sh_ff,
-            n_tok,
-            scratch.shexp_inter.dev_ptr(),
-            scratch.block_out.dev_ptr(),
-        )?;
+        if peer_dispatched {
+            scratch.tp.as_ref().unwrap().dispatch_peer_finish(
+                stream,
+                scratch.block_out.dev_ptr(),
+                n_tok,
+            )?;
+        }
         Ok(())
     }
 
@@ -2674,6 +2714,7 @@ impl BatchQwen4Engine {
                 &self.kernels,
                 &self.stream,
                 &self.scratch,
+                self.weights.tp_peer(),
                 n_tok,
             )?;
 
@@ -5580,6 +5621,7 @@ impl BatchQwen4Engine {
             &self.kernels,
             &self.stream,
             &self.scratch,
+            self.weights.tp_peer(),
             n_tok,
         )?;
         if fuse_post {

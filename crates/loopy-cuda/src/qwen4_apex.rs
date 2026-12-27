@@ -454,6 +454,27 @@ extern "C" {
         mrope_pos_len: u32,
         slot_mrope_deltas: u64,
     ) -> i32;
+
+    fn loopy_cuda_q4a_p2p_pack_moe_in(
+        stream: u64,
+        x_f32: u64,
+        topk_experts_i32: u64,
+        topk_weights_f32: u64,
+        n_tok: u32,
+        d: u32,
+        top_k: u32,
+        exp_offset: i32,
+        out_packed: u64,
+        exp_byte_offset: u32,
+        w_byte_offset: u32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_vec_add_f32(
+        stream: u64,
+        dst_f32: u64,
+        src_f32: u64,
+        n_elems: u32,
+    ) -> i32;
 }
 
 #[inline]
@@ -1407,4 +1428,41 @@ pub fn qsa_indexer_update_ragged_mrope(
         )
     };
     chk(rc, "loopy_cuda_q4a_qsa_indexer_update_ragged")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn p2p_pack_moe_in(
+    stream: &CudaStream,
+    x_f32: u64,
+    topk_experts_i32: u64,
+    topk_weights_f32: u64,
+    n_tok: u32,
+    d: u32,
+    top_k: u32,
+    exp_offset: i32,
+    out_packed: u64,
+    exp_byte_offset: u32,
+    w_byte_offset: u32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_p2p_pack_moe_in(
+            stream.raw(),
+            x_f32,
+            topk_experts_i32,
+            topk_weights_f32,
+            n_tok,
+            d,
+            top_k,
+            exp_offset,
+            out_packed,
+            exp_byte_offset,
+            w_byte_offset,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_p2p_pack_moe_in")
+}
+
+pub fn vec_add_f32(stream: &CudaStream, dst_f32: u64, src_f32: u64, n_elems: u32) -> Result<()> {
+    let rc = unsafe { loopy_cuda_q4a_vec_add_f32(stream.raw(), dst_f32, src_f32, n_elems) };
+    chk(rc, "loopy_cuda_q4a_vec_add_f32")
 }

@@ -223,6 +223,11 @@ extern "C" {
     pub fn loopy_cuda_device_count(out_count: *mut i32) -> i32;
     pub fn loopy_cuda_device_info(device_id: i32, out_info: *mut LoopyCudaDeviceInfo) -> i32;
     pub fn loopy_cuda_set_device(device_id: i32) -> i32;
+    pub fn loopy_cuda_enable_peer_access(
+        dev_a: i32,
+        dev_b: i32,
+        out_p2p_ok: *mut i32,
+    ) -> i32;
     pub fn loopy_cuda_device_synchronize() -> i32;
     pub fn loopy_cuda_profiler_start() -> i32;
     pub fn loopy_cuda_profiler_stop() -> i32;
@@ -240,6 +245,7 @@ extern "C" {
     ) -> i32;
 
     pub fn loopy_cuda_event_create(out_event: *mut u64) -> i32;
+    pub fn loopy_cuda_event_create_disable_timing(out_event: *mut u64) -> i32;
     pub fn loopy_cuda_event_destroy(event: u64) -> i32;
     pub fn loopy_cuda_event_record(event: u64, stream: u64) -> i32;
     pub fn loopy_cuda_stream_wait_event(stream: u64, event: u64) -> i32;
@@ -248,6 +254,15 @@ extern "C" {
 
     pub fn loopy_cuda_malloc(bytes: u64, out_ptr: *mut u64) -> i32;
     pub fn loopy_cuda_free(ptr: u64) -> i32;
+    pub fn loopy_cuda_malloc_host_portable(bytes: u64, out_ptr: *mut u64) -> i32;
+    pub fn loopy_cuda_memcpy_peer_async(
+        dst: u64,
+        dst_dev: i32,
+        src: u64,
+        src_dev: i32,
+        bytes: u64,
+        stream: u64,
+    ) -> i32;
     pub fn loopy_cuda_malloc_host(bytes: u64, out_ptr: *mut u64) -> i32;
     pub fn loopy_cuda_free_host(ptr: u64) -> i32;
 

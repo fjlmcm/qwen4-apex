@@ -425,6 +425,31 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
     uint64_t slot_mrope_deltas
 );
 
+// Zero-NCCL P2P Expert Parallelism helpers (Dir 9):
+// 1. Pack x_f32 [n_tok, d] + shifted topk_experts (e - exp_offset) [n_tok, top_k] + topk_weights [n_tok, top_k]
+//    into one contiguous 16B-aligned buffer for a single async transfer per layer.
+int32_t loopy_cuda_q4a_p2p_pack_moe_in(
+    uint64_t stream,
+    uint64_t x_f32,
+    uint64_t topk_experts_i32,
+    uint64_t topk_weights_f32,
+    uint32_t n_tok,
+    uint32_t d,
+    uint32_t top_k,
+    int32_t exp_offset,
+    uint64_t out_packed,
+    uint32_t exp_byte_offset,
+    uint32_t w_byte_offset
+);
+
+// 2. Vectorized float4 elementwise residual add: dst[i] += src[i].
+int32_t loopy_cuda_q4a_vec_add_f32(
+    uint64_t stream,
+    uint64_t dst_f32,
+    uint64_t src_f32,
+    uint32_t n_elems
+);
+
 #ifdef __cplusplus
 }
 #endif

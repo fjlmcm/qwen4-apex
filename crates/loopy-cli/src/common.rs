@@ -89,7 +89,7 @@ pub struct RuntimeOpts {
     #[arg(long)]
     pub kv_bits: Option<u8>,
 
-    /// Zero-NCCL CUDA P2P tensor-parallel degree across local GPUs for Muse Glimmer (`1` or `2`; falls back to `LOOPY_GLIMMER_TP`).
+    /// Zero-NCCL CUDA P2P multi-GPU parallelism across local GPUs (`1` or `2`; EP=2 MoE expert parallelism on Qwen4 via `LOOPY_QWEN4_TP`, TP=2 on Muse Glimmer via `LOOPY_GLIMMER_TP`).
     #[arg(long)]
     pub tp: Option<usize>,
 
@@ -155,6 +155,21 @@ impl RuntimeOpts {
         !std::env::var("LOOPY_QWEN4_NO_MTP")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    }
+
+    pub fn resolved_qwen4_tp(&self) -> anyhow::Result<usize> {
+        let tp = match self.tp {
+            Some(v) => v,
+            None => std::env::var("LOOPY_QWEN4_TP")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1),
+        };
+        anyhow::ensure!(
+            tp == 1 || tp == 2,
+            "Qwen4 --tp supports 1 or 2 (Zero-NCCL P2P EP=2), got {tp}"
+        );
+        Ok(tp)
     }
 
     /// Errors if `--kv-offload` was given for an engine that has no K/V offload.
@@ -402,6 +417,15 @@ impl LoadedQwen4Runtime {
         let device = Device::system_default()?;
         opts.apply_engram_env();
         let ple_path = opts.resolved_ple();
+        #[cfg(not(target_os = "macos"))]
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_with_tp(
+            device,
+            model_path,
+            ple_path.as_deref(),
+            opts.resolved_load_mtp(),
+            opts.resolved_qwen4_tp()?,
+        )?);
+        #[cfg(target_os = "macos")]
         let weights = Arc::new(Qwen4Weights::load_from_gguf_with_options(
             device,
             model_path,

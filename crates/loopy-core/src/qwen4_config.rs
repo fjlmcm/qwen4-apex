@@ -826,3 +826,70 @@ fn arch_opt_u64_vec(gguf: &GgufFile, prefix: &str, suffix: &str) -> Result<Optio
         CoreError::InvalidConfig(format!("key '{key}' must be a non-negative integer array"))
     })
 }
+
+#[cfg(test)]
+mod family_readiness_tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::qwen4_cpu_ref::{CpuQwen4Model, CpuQwen4State};
+    use loopy_gguf::{build_mini_qwen4_gguf, MiniQwen4Spec};
+
+    /// Dir 9 Part A: Verifies zero hardcoded 40-layer assumptions by building and running a full
+    /// 48-trunk-layer + 1 MTP (49-block) Qwen4 family GGUF (36 GDN + 12 QSA + 3 multi-layer PLE +
+    /// 16 routed MoE experts) through `Qwen4Config::from_gguf` and `CpuQwen4Model`.
+    #[test]
+    fn test_qwen4_48_layer_family_readiness() {
+        let n_trunk = 48usize;
+        let n_total = n_trunk + 1;
+        let is_recurrent: Vec<bool> = (0..n_total)
+            .map(|i| i < n_trunk && (i + 1) % 4 != 0)
+            .collect();
+        let compress_ratios: Vec<u32> = is_recurrent
+            .iter()
+            .map(|&rec| if rec { 0 } else { 4 })
+            .collect();
+        let spec = MiniQwen4Spec {
+            n_trunk_layers: n_trunk,
+            nextn_predict_layers: 1,
+            is_recurrent,
+            compress_ratios,
+            full_attention_interval: 4,
+            hidden_size: 128,
+            hc_count: 4,
+            hc_low_rank: 16,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 32,
+            rope_dim: 16,
+            n_experts: 16,
+            n_experts_used: 4,
+            expert_ff: 64,
+            shared_expert_ff: 32,
+            ple_layers: vec![1, 15, 31],
+            ple_head_dim: 32,
+            ..MiniQwen4Spec::compact_d128()
+        };
+        let bytes = build_mini_qwen4_gguf(&spec);
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse 48-layer Qwen4 GGUF"));
+        let cfg = Qwen4Config::from_gguf(&gguf).expect("parse 48-layer Qwen4Config");
+        assert_eq!(cfg.n_trunk_layers, 48);
+        assert_eq!(cfg.nextn_predict_layers, 1);
+        assert_eq!(cfg.block_count, 49);
+        assert_eq!(cfg.layers.len(), 49);
+        assert_eq!(cfg.layers.iter().filter(|l| !l.is_mtp && l.is_recurrent).count(), 36);
+        assert_eq!(cfg.layers.iter().filter(|l| !l.is_mtp && !l.is_recurrent).count(), 12);
+        assert_eq!(cfg.layers.iter().filter(|l| l.has_ple).count(), 3);
+        assert_eq!(cfg.n_experts, 16);
+        assert_eq!(cfg.n_experts_used, 4);
+
+        let model = CpuQwen4Model::from_gguf(gguf).expect("load 48-layer CpuQwen4Model");
+        let mut state = CpuQwen4State::new(&cfg);
+        let outs = model
+            .forward_tokens(&[1, 7, 13], 0, &mut state)
+            .expect("48-layer CPU forward");
+        assert_eq!(outs.len(), 3);
+        let last = outs.last().unwrap();
+        assert_eq!(last.logits.len(), cfg.vocab_size);
+        assert!(last.logits.iter().all(|v| v.is_finite()));
+    }
+}

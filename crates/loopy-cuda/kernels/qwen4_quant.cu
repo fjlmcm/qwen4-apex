@@ -2344,20 +2344,25 @@ __global__ void __launch_bounds__(512) qwen4_lm_head_q8_0_1tok_argmax_rows_px_st
 // reach this at the same time.
 static std::atomic<int> g_qwen4_lmh_rows_smem_limit{-1};
 static std::atomic<int> g_qwen4_batch_smem_limit{-1};
+static std::atomic<uint32_t> g_qwen4_lmh_rows_dev_mask{0u};
+static std::atomic<uint32_t> g_qwen4_batch_smem_dev_mask{0u};
 static void qwen4_batch_smem_init_attrs();
 
 static std::mutex g_qwen4_lmh_rows_mu;
 
 static void qwen4_lm_head_rows_init_attrs() {
-    if (g_qwen4_lmh_rows_smem_limit.load(std::memory_order_acquire) >= 0) return;
-    std::lock_guard<std::mutex> lock(g_qwen4_lmh_rows_mu);
-    if (g_qwen4_lmh_rows_smem_limit.load(std::memory_order_acquire) >= 0) return;
-    int dev = 0, optin = 0;
+    int dev = 0;
     cudaGetDevice(&dev);
+    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 1u;
+    if ((g_qwen4_lmh_rows_dev_mask.load(std::memory_order_acquire) & bit) != 0u) return;
+    std::lock_guard<std::mutex> lock(g_qwen4_lmh_rows_mu);
+    if ((g_qwen4_lmh_rows_dev_mask.load(std::memory_order_acquire) & bit) != 0u) return;
+    int optin = 0;
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     const int limit = optin - 4096;
     if (limit <= 48 * 1024) {
         g_qwen4_lmh_rows_smem_limit.store(48 * 1024, std::memory_order_release);
+        g_qwen4_lmh_rows_dev_mask.fetch_or(bit, std::memory_order_release);
         return;
     }
     cudaFuncSetAttribute(qwen4_lm_head_q8_0_ntok_argmax_rows_stage1_kernel<2u, 2u>, cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
@@ -2375,6 +2380,7 @@ static void qwen4_lm_head_rows_init_attrs() {
     cudaFuncSetAttribute(qwen4_lm_head_q8_0_ntok_argmax_rows_px_stage1_kernel<2u, 8u, 0u, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
     cudaFuncSetAttribute(qwen4_lm_head_q8_0_ntok_argmax_rows_px_stage1_kernel<2u, 16u, 0u, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
     g_qwen4_lmh_rows_smem_limit.store(limit, std::memory_order_release);
+    g_qwen4_lmh_rows_dev_mask.fetch_or(bit, std::memory_order_release);
 }
 
 struct Qwen4LmhRowsDevAttrs {
@@ -12905,6 +12911,68 @@ __device__ __forceinline__ float qwen4_moe_dot_row_warp_px(
         for (uint32_t j = lane; j < cols8; j += 32u) {
             acc += qwen4_dot_bf16x8_f4(__ldg(&w8[j]), xs4[j * 2u], xs4[j * 2u + 1u]);
         }
+    } else if (qtype == LOOPY_QTYPE_NVFP4) {
+        // Interleaved-pair SoA NVFP4: p0=qs [row, cols/2], p1=ue4m3 scales [row, cols/16],
+        // p2=optional per-expert F32 tensor_scales [n_exp], p3=(uintptr_t)rows_per_exp.
+        const uint32_t nsub = cols >> 4;
+        const size_t row_sub = row_idx * nsub;
+        const uint2* r_qs = reinterpret_cast<const uint2*>(p0) + row_sub;
+        const uint8_t* r_sc = reinterpret_cast<const uint8_t*>(p1) + row_sub;
+        const float4* xs4 = reinterpret_cast<const float4*>(xs);
+        auto e2m1x2_f2 = [](uint32_t byte8) -> float2 {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+            uint32_t h;
+            asm("{\n\t.reg .b8 b;\n\tcvt.u8.u32 b, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, b;\n\t}"
+                : "=r"(h) : "r"(byte8));
+            __half2 hv;
+            memcpy(&hv, &h, 4u);
+            return __half22float2(hv);
+#else
+            const uint32_t sel = (byte8 & 7u) | (byte8 & 0x70u);
+            const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+            const uint32_t h = ((hb & 0xFFu) << 8)
+                | ((hb & 0xFF00u) << 16)
+                | ((byte8 & 0x08u) << 12)
+                | ((byte8 & 0x80u) << 24);
+            __half2 hv;
+            memcpy(&hv, &h, 4u);
+            return __half22float2(hv);
+#endif
+        };
+        auto ue4m3_f32 = [](uint32_t c) -> float {
+            c &= 0x7Fu;
+            if (c == 0u || c == 0x7Fu) return 0.0f;
+            const uint32_t e = (c >> 3) & 0xFu;
+            const uint32_t m = c & 7u;
+            return (e == 0u) ? (static_cast<float>(m) * 1.953125e-3f)
+                             : __uint_as_float(((e + 120u) << 23) | (m << 20));
+        };
+        for (uint32_t sb = lane; sb < nsub; sb += 32u) {
+            const uint2 q = __ldg(&r_qs[sb]);
+            const float d_sub = ue4m3_f32(__ldg(&r_sc[sb]));
+            const float4 x0 = xs4[sb * 4u + 0u];
+            const float4 x1 = xs4[sb * 4u + 1u];
+            const float4 x2 = xs4[sb * 4u + 2u];
+            const float4 x3 = xs4[sb * 4u + 3u];
+            const float2 w0 = e2m1x2_f2(q.x & 0xFFu);
+            const float2 w1 = e2m1x2_f2((q.x >> 8) & 0xFFu);
+            const float2 w2 = e2m1x2_f2((q.x >> 16) & 0xFFu);
+            const float2 w3 = e2m1x2_f2((q.x >> 24) & 0xFFu);
+            const float2 w4 = e2m1x2_f2(q.y & 0xFFu);
+            const float2 w5 = e2m1x2_f2((q.y >> 8) & 0xFFu);
+            const float2 w6 = e2m1x2_f2((q.y >> 16) & 0xFFu);
+            const float2 w7 = e2m1x2_f2((q.y >> 24) & 0xFFu);
+            float s0 = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x0.z, w1.y * x0.w)));
+            float s1 = fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, w3.y * x1.w)));
+            float s2 = fmaf(w4.x, x2.x, fmaf(w4.y, x2.y, fmaf(w5.x, x2.z, w5.y * x2.w)));
+            float s3 = fmaf(w6.x, x3.x, fmaf(w6.y, x3.y, fmaf(w7.x, x3.z, w7.y * x3.w)));
+            acc = fmaf(d_sub, (s0 + s1) + (s2 + s3), acc);
+        }
+        if (p2 != nullptr) {
+            const size_t rpe = static_cast<size_t>(reinterpret_cast<uintptr_t>(p3));
+            const size_t exp_id = (rpe > 0u) ? (row_idx / rpe) : 0u;
+            acc *= __ldg(&reinterpret_cast<const float*>(p2)[exp_id]);
+        }
     }
     return warp_reduce_sum(acc);
 }
@@ -12989,6 +13057,59 @@ __device__ __forceinline__ float qwen4_moe_dot_row_warp_h2(
             h2.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.z & 0xFFFFu), qwen4_bf16_to_f32(wv.z >> 16));
             h3.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.w & 0xFFFFu), qwen4_bf16_to_f32(wv.w >> 16));
             acc += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, x_u4[j]);
+        }
+    } else if (qtype == LOOPY_QTYPE_NVFP4) {
+        const uint32_t nsub = cols >> 4;
+        const size_t row_sub = row_idx * nsub;
+        const uint2* r_qs = reinterpret_cast<const uint2*>(p0) + row_sub;
+        const uint8_t* r_sc = reinterpret_cast<const uint8_t*>(p1) + row_sub;
+        auto e2m1x2_h2 = [](uint32_t byte8) -> __half2 {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+            uint32_t h;
+            asm("{\n\t.reg .b8 b;\n\tcvt.u8.u32 b, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, b;\n\t}"
+                : "=r"(h) : "r"(byte8));
+            __half2 hv;
+            memcpy(&hv, &h, 4u);
+            return hv;
+#else
+            const uint32_t sel = (byte8 & 7u) | (byte8 & 0x70u);
+            const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+            const uint32_t h = ((hb & 0xFFu) << 8)
+                | ((hb & 0xFF00u) << 16)
+                | ((byte8 & 0x08u) << 12)
+                | ((byte8 & 0x80u) << 24);
+            __half2 hv;
+            memcpy(&hv, &h, 4u);
+            return hv;
+#endif
+        };
+        auto ue4m3_f32 = [](uint32_t c) -> float {
+            c &= 0x7Fu;
+            if (c == 0u || c == 0x7Fu) return 0.0f;
+            const uint32_t e = (c >> 3) & 0xFu;
+            const uint32_t m = c & 7u;
+            return (e == 0u) ? (static_cast<float>(m) * 1.953125e-3f)
+                             : __uint_as_float(((e + 120u) << 23) | (m << 20));
+        };
+        for (uint32_t sb = lane; sb < nsub; sb += 32u) {
+            const uint2 q = __ldg(&r_qs[sb]);
+            const float d_sub = ue4m3_f32(__ldg(&r_sc[sb]));
+            const float p_lo = qwen4_dot_h2x4_u4(
+                e2m1x2_h2(q.x & 0xFFu), e2m1x2_h2((q.x >> 8) & 0xFFu),
+                e2m1x2_h2((q.x >> 16) & 0xFFu), e2m1x2_h2((q.x >> 24) & 0xFFu),
+                x_u4[sb * 2u]
+            );
+            const float p_hi = qwen4_dot_h2x4_u4(
+                e2m1x2_h2(q.y & 0xFFu), e2m1x2_h2((q.y >> 8) & 0xFFu),
+                e2m1x2_h2((q.y >> 16) & 0xFFu), e2m1x2_h2((q.y >> 24) & 0xFFu),
+                x_u4[sb * 2u + 1u]
+            );
+            acc = fmaf(d_sub, p_lo + p_hi, acc);
+        }
+        if (p2 != nullptr) {
+            const size_t rpe = static_cast<size_t>(reinterpret_cast<uintptr_t>(p3));
+            const size_t exp_id = (rpe > 0u) ? (row_idx / rpe) : 0u;
+            acc *= __ldg(&reinterpret_cast<const float*>(p2)[exp_id]);
         }
     }
     return warp_reduce_sum(acc);
@@ -13151,6 +13272,64 @@ __device__ __forceinline__ void qwen4_moe_accum_row_ktile_warp_h2(
             if (tc > 5u) a[5] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[5u * tu4 + j]);
             if (tc > 6u) a[6] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[6u * tu4 + j]);
             if (tc > 7u) a[7] += qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[7u * tu4 + j]);
+        }
+    } else if (qtype == LOOPY_QTYPE_NVFP4) {
+        const uint32_t nsub_tot = total_cols >> 4;
+        const uint32_t sb_off = k_off >> 4;
+        const uint32_t tsub = tile_cols >> 4;
+        const size_t row_sub = row_idx * nsub_tot + sb_off;
+        const uint2* r_qs = reinterpret_cast<const uint2*>(p0) + row_sub;
+        const uint8_t* r_sc = reinterpret_cast<const uint8_t*>(p1) + row_sub;
+        const float ts = (p2 != nullptr)
+            ? __ldg(&reinterpret_cast<const float*>(p2)[
+                static_cast<size_t>(reinterpret_cast<uintptr_t>(p3)) > 0u
+                    ? (row_idx / static_cast<size_t>(reinterpret_cast<uintptr_t>(p3))) : 0u])
+            : 1.0f;
+        auto e2m1x2_h2 = [](uint32_t byte8) -> __half2 {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+            uint32_t h;
+            asm("{\n\t.reg .b8 b;\n\tcvt.u8.u32 b, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, b;\n\t}"
+                : "=r"(h) : "r"(byte8));
+            __half2 hv;
+            memcpy(&hv, &h, 4u);
+            return hv;
+#else
+            const uint32_t sel = (byte8 & 7u) | (byte8 & 0x70u);
+            const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+            const uint32_t h = ((hb & 0xFFu) << 8)
+                | ((hb & 0xFF00u) << 16)
+                | ((byte8 & 0x08u) << 12)
+                | ((byte8 & 0x80u) << 24);
+            __half2 hv;
+            memcpy(&hv, &h, 4u);
+            return hv;
+#endif
+        };
+        auto ue4m3_f32 = [](uint32_t c) -> float {
+            c &= 0x7Fu;
+            if (c == 0u || c == 0x7Fu) return 0.0f;
+            const uint32_t e = (c >> 3) & 0xFu;
+            const uint32_t m = c & 7u;
+            return (e == 0u) ? (static_cast<float>(m) * 1.953125e-3f)
+                             : __uint_as_float(((e + 120u) << 23) | (m << 20));
+        };
+        for (uint32_t sb = lane; sb < tsub; sb += 32u) {
+            const uint2 q = __ldg(&r_qs[sb]);
+            const float d_sub = ue4m3_f32(__ldg(&r_sc[sb])) * ts;
+            const __half2 w0 = e2m1x2_h2(q.x & 0xFFu);
+            const __half2 w1 = e2m1x2_h2((q.x >> 8) & 0xFFu);
+            const __half2 w2 = e2m1x2_h2((q.x >> 16) & 0xFFu);
+            const __half2 w3 = e2m1x2_h2((q.x >> 24) & 0xFFu);
+            const __half2 w4 = e2m1x2_h2(q.y & 0xFFu);
+            const __half2 w5 = e2m1x2_h2((q.y >> 8) & 0xFFu);
+            const __half2 w6 = e2m1x2_h2((q.y >> 16) & 0xFFu);
+            const __half2 w7 = e2m1x2_h2((q.y >> 24) & 0xFFu);
+            const uint32_t b0 = sb * 2u;
+            for (uint32_t ti = 0u; ti < tc; ++ti) {
+                const float p = qwen4_dot_h2x4_u4(w0, w1, w2, w3, sm_u4[ti * tu4 + b0])
+                              + qwen4_dot_h2x4_u4(w4, w5, w6, w7, sm_u4[ti * tu4 + b0 + 1u]);
+                a[ti] = fmaf(d_sub, p, a[ti]);
+            }
         }
     }
 }
@@ -13757,6 +13936,106 @@ __global__ void qwen4_moe_1tok_down_reduce_kernel(
                         inter_h2 + (static_cast<size_t>(slot) * nb + b) * 16u);
                 acc = fmaf(w_s, v, acc);
             }
+        } else if (down_qtype == LOOPY_QTYPE_NVFP4) {
+            // Interleaved-pair SoA NVFP4: down_p0=qs [n_exp*d, moe_ff/2], down_p1=ue4m3 scales [n_exp*d, moe_ff/16],
+            // down_p2=optional per-expert F32 tensor_scales [n_exp].
+            const uint32_t nsub = moe_ff >> 4;
+            const uint32_t total_sub = top_k * nsub;
+            const uint2* r_qs = reinterpret_cast<const uint2*>(down_p0);
+            const uint8_t* r_sc = reinterpret_cast<const uint8_t*>(down_p1);
+            const float* t_scales = reinterpret_cast<const float*>(down_p2);
+            auto e2m1x2_h2 = [](uint32_t byte8) -> __half2 {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+                uint32_t h;
+                asm("{\n\t.reg .b8 b;\n\tcvt.u8.u32 b, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, b;\n\t}"
+                    : "=r"(h) : "r"(byte8));
+                __half2 hv;
+                memcpy(&hv, &h, 4u);
+                return hv;
+#else
+                const uint32_t sel = (byte8 & 7u) | (byte8 & 0x70u);
+                const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+                const uint32_t h = ((hb & 0xFFu) << 8)
+                    | ((hb & 0xFF00u) << 16)
+                    | ((byte8 & 0x08u) << 12)
+                    | ((byte8 & 0x80u) << 24);
+                __half2 hv;
+                memcpy(&hv, &h, 4u);
+                return hv;
+#endif
+            };
+            auto ue4m3_f32 = [](uint32_t c) -> float {
+                c &= 0x7Fu;
+                if (c == 0u || c == 0x7Fu) return 0.0f;
+                const uint32_t e = (c >> 3) & 0xFu;
+                const uint32_t m = c & 7u;
+                return (e == 0u) ? (static_cast<float>(m) * 1.953125e-3f)
+                                 : __uint_as_float(((e + 120u) << 23) | (m << 20));
+            };
+            for (uint32_t flat = row_tid; flat < total_sub; flat += 64u) {
+                const uint32_t slot = flat / nsub;
+                const uint32_t sb = flat - slot * nsub;
+                const int32_t exp_id = (slot < 16u) ? s_exp[slot] : loopy_ld_act(&t_exp[slot]);
+                if (exp_id < 0 || static_cast<uint32_t>(exp_id) >= n_experts) continue;
+                float w_s = (slot < 16u) ? s_w[slot] : loopy_ld_act(&t_w[slot]);
+                if (t_scales != nullptr) w_s *= __ldg(&t_scales[exp_id]);
+                const size_t row_sub = (static_cast<size_t>(exp_id) * d + r) * nsub + sb;
+                const uint2 q = __ldg(&r_qs[row_sub]);
+                const float d_sub = ue4m3_f32(__ldg(&r_sc[row_sub])) * w_s;
+                if (px) {
+                    const float4* xs4 = inter_f4 + (static_cast<size_t>(slot) * nsub + sb) * 4u;
+                    const float4 x0 = xs4[0], x1 = xs4[1], x2 = xs4[2], x3 = xs4[3];
+                    const float2 w0 = __half22float2(e2m1x2_h2(q.x & 0xFFu));
+                    const float2 w1 = __half22float2(e2m1x2_h2((q.x >> 8) & 0xFFu));
+                    const float2 w2 = __half22float2(e2m1x2_h2((q.x >> 16) & 0xFFu));
+                    const float2 w3 = __half22float2(e2m1x2_h2((q.x >> 24) & 0xFFu));
+                    const float2 w4 = __half22float2(e2m1x2_h2(q.y & 0xFFu));
+                    const float2 w5 = __half22float2(e2m1x2_h2((q.y >> 8) & 0xFFu));
+                    const float2 w6 = __half22float2(e2m1x2_h2((q.y >> 16) & 0xFFu));
+                    const float2 w7 = __half22float2(e2m1x2_h2((q.y >> 24) & 0xFFu));
+                    const float s0 = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x0.z, w1.y * x0.w)));
+                    const float s1 = fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, w3.y * x1.w)));
+                    const float s2 = fmaf(w4.x, x2.x, fmaf(w4.y, x2.y, fmaf(w5.x, x2.z, w5.y * x2.w)));
+                    const float s3 = fmaf(w6.x, x3.x, fmaf(w6.y, x3.y, fmaf(w7.x, x3.z, w7.y * x3.w)));
+                    acc = fmaf(d_sub, (s0 + s1) + (s2 + s3), acc);
+                } else {
+                    const size_t x_u4_idx = (static_cast<size_t>(slot) * nsub + sb) * 2u;
+                    const float p_lo = qwen4_dot_h2x4_u4(
+                        e2m1x2_h2(q.x & 0xFFu), e2m1x2_h2((q.x >> 8) & 0xFFu),
+                        e2m1x2_h2((q.x >> 16) & 0xFFu), e2m1x2_h2((q.x >> 24) & 0xFFu),
+                        inter_u4[x_u4_idx]
+                    );
+                    const float p_hi = qwen4_dot_h2x4_u4(
+                        e2m1x2_h2(q.y & 0xFFu), e2m1x2_h2((q.y >> 8) & 0xFFu),
+                        e2m1x2_h2((q.y >> 16) & 0xFFu), e2m1x2_h2((q.y >> 24) & 0xFFu),
+                        inter_u4[x_u4_idx + 1u]
+                    );
+                    acc = fmaf(d_sub, p_lo + p_hi, acc);
+                }
+            }
+        } else if (down_qtype == LOOPY_QTYPE_BF16) {
+            const uint32_t cols8 = moe_ff >> 3;
+            const uint32_t total8 = top_k * cols8;
+            const uint4* w_all = reinterpret_cast<const uint4*>(down_p0);
+            for (uint32_t flat = row_tid; flat < total8; flat += 64u) {
+                const uint32_t slot = flat / cols8;
+                const uint32_t j = flat - slot * cols8;
+                const int32_t exp_id = (slot < 16u) ? s_exp[slot] : loopy_ld_act(&t_exp[slot]);
+                if (exp_id < 0 || static_cast<uint32_t>(exp_id) >= n_experts) continue;
+                const float w_s = (slot < 16u) ? s_w[slot] : loopy_ld_act(&t_w[slot]);
+                const uint4 wv = __ldg(&w_all[(static_cast<size_t>(exp_id) * d + r) * cols8 + j]);
+                if (px) {
+                    const size_t x4 = (static_cast<size_t>(slot) * cols8 + j) * 2u;
+                    acc = fmaf(w_s, qwen4_dot_bf16x8_f4(wv, inter_f4[x4], inter_f4[x4 + 1u]), acc);
+                } else {
+                    Half2U32 h0, h1, h2, h3;
+                    h0.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.x & 0xFFFFu), qwen4_bf16_to_f32(wv.x >> 16));
+                    h1.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.y & 0xFFFFu), qwen4_bf16_to_f32(wv.y >> 16));
+                    h2.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.z & 0xFFFFu), qwen4_bf16_to_f32(wv.z >> 16));
+                    h3.h2 = __floats2half2_rn(qwen4_bf16_to_f32(wv.w & 0xFFFFu), qwen4_bf16_to_f32(wv.w >> 16));
+                    acc = fmaf(w_s, qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, inter_u4[static_cast<size_t>(slot) * cols8 + j]), acc);
+                }
+            }
         }
     }
 
@@ -13987,6 +14266,72 @@ __global__ void __launch_bounds__(256) qwen4_moe_1tok_down_reduce_mr_kernel(
                         const size_t gi = (exp_row_base + k) * nb + b;
                         const float v = __half2float(__ldg(&scales[gi])) * qwen4_px_dot8(__ldg(&w_u2[gi * 4u + sub]), x0, x1);
                         acc[k] = fmaf(w_s, v, acc[k]);
+                    }
+                }
+            }
+        } else if (down_qtype == LOOPY_QTYPE_NVFP4) {
+            const uint32_t nsub = moe_ff >> 4;
+            const uint32_t total_sub = top_k * nsub;
+            const uint2* r_qs = reinterpret_cast<const uint2*>(down_p0);
+            const uint8_t* r_sc = reinterpret_cast<const uint8_t*>(down_p1);
+            const float* t_scales = reinterpret_cast<const float*>(down_p2);
+            auto e2m1x2_f2 = [](uint32_t byte8) -> float2 {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+                uint32_t h;
+                asm("{\n\t.reg .b8 b;\n\tcvt.u8.u32 b, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, b;\n\t}"
+                    : "=r"(h) : "r"(byte8));
+                __half2 hv;
+                memcpy(&hv, &h, 4u);
+                return __half22float2(hv);
+#else
+                const uint32_t sel = (byte8 & 7u) | (byte8 & 0x70u);
+                const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+                const uint32_t h = ((hb & 0xFFu) << 8)
+                    | ((hb & 0xFF00u) << 16)
+                    | ((byte8 & 0x08u) << 12)
+                    | ((byte8 & 0x80u) << 24);
+                __half2 hv;
+                memcpy(&hv, &h, 4u);
+                return __half22float2(hv);
+#endif
+            };
+            auto ue4m3_f32 = [](uint32_t c) -> float {
+                c &= 0x7Fu;
+                if (c == 0u || c == 0x7Fu) return 0.0f;
+                const uint32_t e = (c >> 3) & 0xFu;
+                const uint32_t m = c & 7u;
+                return (e == 0u) ? (static_cast<float>(m) * 1.953125e-3f)
+                                 : __uint_as_float(((e + 120u) << 23) | (m << 20));
+            };
+            for (uint32_t flat = row_tid; flat < total_sub; flat += 64u) {
+                const uint32_t slot = flat / nsub;
+                const uint32_t sb = flat - slot * nsub;
+                const int32_t exp_id = (slot < 16u) ? s_exp[slot] : loopy_ld_act(&t_exp[slot]);
+                if (exp_id < 0 || static_cast<uint32_t>(exp_id) >= n_experts) continue;
+                float w_s = (slot < 16u) ? s_w[slot] : loopy_ld_act(&t_w[slot]);
+                if (t_scales != nullptr) w_s *= __ldg(&t_scales[exp_id]);
+                const float4* xs4 = inter_f4 + (static_cast<size_t>(slot) * nsub + sb) * 4u;
+                const float4 x0 = xs4[0], x1 = xs4[1], x2 = xs4[2], x3 = xs4[3];
+                const size_t exp_row_base = static_cast<size_t>(exp_id) * d + row_base_grp;
+#pragma unroll
+                for (uint32_t k = 0u; k < R_GRP; ++k) {
+                    if (row_base_grp + k < d) {
+                        const size_t row_sub = (exp_row_base + k) * nsub + sb;
+                        const uint2 q = __ldg(&r_qs[row_sub]);
+                        const float d_sub = ue4m3_f32(__ldg(&r_sc[row_sub])) * w_s;
+                        const float2 w0 = e2m1x2_f2(q.x & 0xFFu);
+                        const float2 w1 = e2m1x2_f2((q.x >> 8) & 0xFFu);
+                        const float2 w2 = e2m1x2_f2((q.x >> 16) & 0xFFu);
+                        const float2 w3 = e2m1x2_f2((q.x >> 24) & 0xFFu);
+                        const float2 w4 = e2m1x2_f2(q.y & 0xFFu);
+                        const float2 w5 = e2m1x2_f2((q.y >> 8) & 0xFFu);
+                        const float2 w6 = e2m1x2_f2((q.y >> 16) & 0xFFu);
+                        const float2 w7 = e2m1x2_f2((q.y >> 24) & 0xFFu);
+                        const float s0 = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x0.z, w1.y * x0.w)));
+                        const float s1 = fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, w3.y * x1.w)));
+                        const float s2 = fmaf(w4.x, x2.x, fmaf(w4.y, x2.y, fmaf(w5.x, x2.z, w5.y * x2.w)));
+                        const float s3 = fmaf(w6.x, x3.x, fmaf(w6.y, x3.y, fmaf(w7.x, x3.z, w7.y * x3.w)));
+                        acc[k] = fmaf(d_sub, (s0 + s1) + (s2 + s3), acc[k]);
                     }
                 }
             }
@@ -17139,6 +17484,51 @@ __global__ void qwen4_moe_dequant_chunk_mat_to_f16_kernel(
         h2.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.z & 0xFFFFu), qwen4_bf16_to_f32(v.z >> 16));
         h3.h2 = __floats2half2_rn(qwen4_bf16_to_f32(v.w & 0xFFFFu), qwen4_bf16_to_f32(v.w >> 16));
         reinterpret_cast<uint4*>(exp_dst)[tid] = make_uint4(h0.u32, h1.u32, h2.u32, h3.u32);
+    } else if (qtype == LOOPY_QTYPE_NVFP4) {
+        const size_t subs_per_mat = static_cast<size_t>(rows) * (cols >> 4);
+        if (tid >= subs_per_mat) return;
+        const size_t src_sub = exp_id * subs_per_mat + tid;
+        const uint2 q = __ldg(&reinterpret_cast<const uint2*>(p0)[src_sub]);
+        const uint8_t sb = __ldg(&reinterpret_cast<const uint8_t*>(p1)[src_sub]);
+        const uint32_t c = sb & 0x7Fu;
+        float d_sub = 0.0f;
+        if (c != 0u && c != 0x7Fu) {
+            const uint32_t e = (c >> 3) & 0xFu;
+            const uint32_t m = c & 7u;
+            d_sub = (e == 0u) ? (static_cast<float>(m) * 1.953125e-3f)
+                              : __uint_as_float(((e + 120u) << 23) | (m << 20));
+        }
+        if (p2 != nullptr) {
+            d_sub *= __ldg(&reinterpret_cast<const float*>(p2)[exp_id]);
+        }
+        const __half2 d2 = __half2half2(__float2half_rn(d_sub));
+        auto unpack_scaled = [&](uint32_t byte8) -> uint32_t {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+            uint32_t h;
+            asm("{\n\t.reg .b8 b;\n\tcvt.u8.u32 b, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, b;\n\t}"
+                : "=r"(h) : "r"(byte8));
+#else
+            const uint32_t sel = (byte8 & 7u) | (byte8 & 0x70u);
+            const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+            const uint32_t h = ((hb & 0xFFu) << 8)
+                | ((hb & 0xFF00u) << 16)
+                | ((byte8 & 0x08u) << 12)
+                | ((byte8 & 0x80u) << 24);
+#endif
+            Half2U32 hu;
+            hu.u32 = h;
+            hu.h2 = __hmul2(hu.h2, d2);
+            return hu.u32;
+        };
+        uint4* dst_u4 = reinterpret_cast<uint4*>(exp_dst);
+        dst_u4[tid * 2u] = make_uint4(
+            unpack_scaled(q.x & 0xFFu), unpack_scaled((q.x >> 8) & 0xFFu),
+            unpack_scaled((q.x >> 16) & 0xFFu), unpack_scaled((q.x >> 24) & 0xFFu)
+        );
+        dst_u4[tid * 2u + 1u] = make_uint4(
+            unpack_scaled(q.y & 0xFFu), unpack_scaled((q.y >> 8) & 0xFFu),
+            unpack_scaled((q.y >> 16) & 0xFFu), unpack_scaled((q.y >> 24) & 0xFFu)
+        );
     }
 }
 
@@ -17690,6 +18080,8 @@ uint32_t qwen4_dequant_mat_grid_x(int qtype, uint32_t rows, uint32_t cols) {
         work = static_cast<size_t>(rows) * (cols / 8u);
     } else if (qtype == LOOPY_QTYPE_BF16) {
         work = static_cast<size_t>(rows) * (cols / 8u);
+    } else if (qtype == LOOPY_QTYPE_NVFP4) {
+        work = static_cast<size_t>(rows) * (cols / 16u);
     }
     return static_cast<uint32_t>((work + 255u) / 256u);
 }
@@ -18260,21 +18652,22 @@ static std::mutex g_qwen4_batch_smem_mu;
 
 static void qwen4_batch_smem_init_attrs() {
     qwen4_lm_head_rows_init_attrs();
-    if (g_qwen4_batch_smem_limit.load(std::memory_order_acquire) >= 0
-        && g_qwen4_fullx_smem_limit.load(std::memory_order_acquire) >= 0) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 1u;
+    if ((g_qwen4_batch_smem_dev_mask.load(std::memory_order_acquire) & bit) != 0u) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_qwen4_batch_smem_mu);
-    if (g_qwen4_batch_smem_limit.load(std::memory_order_acquire) >= 0
-        && g_qwen4_fullx_smem_limit.load(std::memory_order_acquire) >= 0) {
+    if ((g_qwen4_batch_smem_dev_mask.load(std::memory_order_acquire) & bit) != 0u) {
         return;
     }
-    int dev = 0, optin = 0;
-    cudaGetDevice(&dev);
+    int optin = 0;
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     if (optin <= 48 * 1024) {
         g_qwen4_batch_smem_limit.store(48 * 1024, std::memory_order_release);
         g_qwen4_fullx_smem_limit.store(48 * 1024, std::memory_order_release);
+        g_qwen4_batch_smem_dev_mask.fetch_or(bit, std::memory_order_release);
         return;
     }
     cudaFuncAttributes attr{};
@@ -18313,6 +18706,7 @@ static void qwen4_batch_smem_init_attrs() {
     cudaGetLastError();
     g_qwen4_batch_smem_limit.store(best, std::memory_order_release);
     g_qwen4_fullx_smem_limit.store(best_fullx, std::memory_order_release);
+    g_qwen4_batch_smem_dev_mask.fetch_or(bit, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------
@@ -20473,7 +20867,8 @@ int launch_qwen4_moe_shexp_fused(
     }();
     if (moe_bench_stage != 1) {
         const bool dn_mr_qtype = (down_qtype == LOOPY_QTYPE_Q4_K
-            || down_qtype == LOOPY_QTYPE_Q6_K || down_qtype == LOOPY_QTYPE_Q8_0);
+            || down_qtype == LOOPY_QTYPE_Q6_K || down_qtype == LOOPY_QTYPE_Q8_0
+            || down_qtype == LOOPY_QTYPE_NVFP4);
         if (dn_rgrp_mode != 0 && px != 0 && n_tok >= 2u && !direct_dn && dn_mr_qtype
             && sh_qtype == LOOPY_QTYPE_Q8_0 && (moe_ff % 256u) == 0u) {
             const bool pre_sh = (down_pipe != 0);

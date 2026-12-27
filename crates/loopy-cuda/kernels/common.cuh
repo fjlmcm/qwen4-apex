@@ -295,6 +295,7 @@ static inline cudaError_t loopy_launch_pdl_or_plain(
 #define LOOPY_QTYPE_Q2_K 6
 #define LOOPY_QTYPE_Q3_K 7
 #define LOOPY_QTYPE_BF16 8
+#define LOOPY_QTYPE_NVFP4 9
 
 // Packed Q4_0 matrix view in device memory.
 struct CudaPackedQ4ViewD {

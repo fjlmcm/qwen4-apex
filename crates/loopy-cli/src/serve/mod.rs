@@ -558,11 +558,13 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let total_vram = device.info().total_global_mem_bytes;
                     args.runtime_opts.apply_engram_env();
                     let ple_path = args.runtime_opts.resolved_ple();
-                    let weights = Arc::new(Qwen4Weights::load_from_gguf_with_options(
+                    let tp_size = args.runtime_opts.resolved_qwen4_tp()?;
+                    let weights = Arc::new(Qwen4Weights::load_from_gguf_with_tp(
                         device,
                         &model_path,
                         ple_path.as_deref(),
                         args.runtime_opts.resolved_load_mtp(),
+                        tp_size,
                     )?);
                     let tokenizer = Arc::new(Tokenizer::from_gguf(weights.gguf())?);
                     let q_kv_bits = Qwen4KvBits::resolve(
@@ -686,7 +688,8 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     )));
                     if let Some(ref be) = batch_engine {
                         eprintln!(
-                            "[qwen4-apex] hybrid runtime ready: kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}, vision={}, audio={}",
+                            "[qwen4-apex] hybrid runtime ready: tp={}, kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}, vision={}, audio={}",
+                            weights.tp_size(),
                             be.kv_bits().label(),
                             be.gdn_bf16(),
                             be.physical_kv_tokens(),
@@ -699,7 +702,8 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         );
                     } else {
                         eprintln!(
-                            "[qwen4-apex] single-stream runtime ready: kv_bits={}, ctx_size={}, dflash2={}, vision={}, audio={}",
+                            "[qwen4-apex] single-stream runtime ready: tp={}, kv_bits={}, ctx_size={}, dflash2={}, vision={}, audio={}",
+                            weights.tp_size(),
                             single_engine.kv_bits().label(),
                             args.ctx_size,
                             dflash.is_some(),

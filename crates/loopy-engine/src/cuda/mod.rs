@@ -14,6 +14,7 @@ pub mod qwen4_audio;
 pub mod qwen4_batch;
 pub mod qwen4_dflash;
 pub mod qwen4_paged_kv;
+pub mod qwen4_tp;
 pub mod qwen4_vision;
 pub mod qwen4_weights;
 pub mod weights;
@@ -55,6 +56,7 @@ pub use qwen4_dflash::{
     CudaQwen4DFlash2Drafter, Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats,
 };
 pub use qwen4_audio::CudaQwen4Audio;
+pub use qwen4_tp::{Qwen4TpPeer, Qwen4TpPeerLayer, Qwen4TpScratch};
 pub use qwen4_vision::CudaQwen4Vision;
 pub use qwen4_weights::Qwen4Weights;
 pub use weights::{AssistantWeights, LoadOptions, ModelWeights};

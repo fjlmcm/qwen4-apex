@@ -1153,6 +1153,15 @@ fn execute_qwen4_bench(
         let device = Device::system_default()?;
         args.runtime_opts.apply_engram_env();
         let ple_path = args.runtime_opts.resolved_ple();
+        #[cfg(not(target_os = "macos"))]
+        let weights = Arc::new(Qwen4Weights::load_from_gguf_with_tp(
+            device,
+            &args.model,
+            ple_path.as_deref(),
+            args.runtime_opts.resolved_load_mtp(),
+            args.runtime_opts.resolved_qwen4_tp()?,
+        )?);
+        #[cfg(target_os = "macos")]
         let weights = Arc::new(Qwen4Weights::load_from_gguf_with_options(
             device,
             &args.model,

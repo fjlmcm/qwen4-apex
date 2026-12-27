@@ -376,6 +376,13 @@ impl GgufFile {
 
         if let Some(ple_p) = ple_path {
             let ple_gguf = Self::open_single(ple_p)?;
+            // If `--ple` overrides `per_layer_token_embd.weight` (e.g. Q8_0 engram overriding an
+            // F8_E4M3 base GGUF) without its own `.scale`, drop any stale base `.scale` tensor.
+            if ple_gguf.tensor("per_layer_token_embd.weight").is_some()
+                && ple_gguf.tensor("per_layer_token_embd.scale").is_none()
+            {
+                gguf.tensor_index.remove("per_layer_token_embd.scale");
+            }
             gguf.merge_shard(ple_gguf, true)?;
         }
 

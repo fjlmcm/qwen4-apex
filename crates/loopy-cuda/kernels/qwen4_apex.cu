@@ -4043,4 +4043,111 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
     return static_cast<int32_t>(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(256) q4a_p2p_pack_moe_in_kernel(
+    const float* __restrict__ x,
+    const int32_t* __restrict__ topk_exp,
+    const float* __restrict__ topk_w,
+    uint32_t n_x_elems,
+    uint32_t n_slot_elems,
+    int32_t exp_offset,
+    float* __restrict__ out_x,
+    int32_t* __restrict__ out_exp,
+    float* __restrict__ out_w
+) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    if ((n_x_elems & 3u) == 0u) {
+        const uint32_t n4 = n_x_elems >> 2;
+        const float4* sx = reinterpret_cast<const float4*>(x);
+        float4* dx = reinterpret_cast<float4*>(out_x);
+        for (uint32_t i = tid; i < n4; i += stride) {
+            dx[i] = sx[i];
+        }
+    } else {
+        for (uint32_t i = tid; i < n_x_elems; i += stride) {
+            out_x[i] = x[i];
+        }
+    }
+    for (uint32_t i = tid; i < n_slot_elems; i += stride) {
+        out_exp[i] = topk_exp[i] - exp_offset;
+        out_w[i] = topk_w[i];
+    }
+}
+
+__global__ void __launch_bounds__(256) q4a_vec_add_f32_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    uint32_t n_elems
+) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((n_elems & 3u) == 0u) {
+        const uint32_t n4 = n_elems >> 2;
+        if (tid < n4) {
+            float4 a = reinterpret_cast<float4*>(dst)[tid];
+            const float4 b = reinterpret_cast<const float4*>(src)[tid];
+            a.x += b.x;
+            a.y += b.y;
+            a.z += b.z;
+            a.w += b.w;
+            reinterpret_cast<float4*>(dst)[tid] = a;
+        }
+        return;
+    }
+    if (tid < n_elems) {
+        dst[tid] += src[tid];
+    }
+}
+
+int32_t loopy_cuda_q4a_p2p_pack_moe_in(
+    uint64_t stream,
+    uint64_t x_f32,
+    uint64_t topk_experts_i32,
+    uint64_t topk_weights_f32,
+    uint32_t n_tok,
+    uint32_t d,
+    uint32_t top_k,
+    int32_t exp_offset,
+    uint64_t out_packed,
+    uint32_t exp_byte_offset,
+    uint32_t w_byte_offset
+) {
+    if (n_tok == 0u) return 0;
+    const uint32_t n_x = n_tok * d;
+    const uint32_t n_s = n_tok * top_k;
+    const uint32_t work = ((n_x & 3u) == 0u) ? ((n_x >> 2) > n_s ? (n_x >> 2) : n_s) : (n_x > n_s ? n_x : n_s);
+    const uint32_t blocks = (work + 255u) / 256u;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    uint8_t* base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(out_packed));
+    q4a_p2p_pack_moe_in_kernel<<<blocks > 0u ? blocks : 1u, 256, 0, st>>>(
+        reinterpret_cast<const float*>(static_cast<uintptr_t>(x_f32)),
+        reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(topk_experts_i32)),
+        reinterpret_cast<const float*>(static_cast<uintptr_t>(topk_weights_f32)),
+        n_x,
+        n_s,
+        exp_offset,
+        reinterpret_cast<float*>(base),
+        reinterpret_cast<int32_t*>(base + exp_byte_offset),
+        reinterpret_cast<float*>(base + w_byte_offset)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_q4a_vec_add_f32(
+    uint64_t stream,
+    uint64_t dst_f32,
+    uint64_t src_f32,
+    uint32_t n_elems
+) {
+    if (n_elems == 0u) return 0;
+    const uint32_t work = ((n_elems & 3u) == 0u) ? (n_elems >> 2) : n_elems;
+    const uint32_t blocks = (work + 255u) / 256u;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    q4a_vec_add_f32_kernel<<<blocks > 0u ? blocks : 1u, 256, 0, st>>>(
+        reinterpret_cast<float*>(static_cast<uintptr_t>(dst_f32)),
+        reinterpret_cast<const float*>(static_cast<uintptr_t>(src_f32)),
+        n_elems
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
 } // extern "C"

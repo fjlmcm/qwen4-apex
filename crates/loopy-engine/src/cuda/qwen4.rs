@@ -15,6 +15,7 @@ use loopy_cuda::{
 
 use crate::cuda::gemma4::{EngineConfig, ForwardWindowOutput, PrefillOutput, SamplingMode};
 use crate::cuda::qwen4_paged_kv::Qwen4KvBits;
+use crate::cuda::qwen4_tp::{Qwen4TpPeer, Qwen4TpScratch};
 use crate::cuda::qwen4_weights::{
     Qwen4AttentionWeights, Qwen4GdnBetaAlpha, Qwen4GdnQkvGate, Qwen4GdnWeights, Qwen4HcDownProj,
     Qwen4HcWeights, Qwen4MatrixWeight, Qwen4MoeWeights, Qwen4PleWeights, Qwen4QsaWeights,
@@ -1435,10 +1436,17 @@ struct Qwen4Scratch {
     host_ple: Option<PinnedHostBuffer>,
     ev_start: CudaEvent,
     ev_end: CudaEvent,
+    tp: Option<Qwen4TpScratch>,
 }
 
 impl Qwen4Scratch {
-    fn alloc(device: &CudaDevice, cfg: &Qwen4Config, max_tok: usize, has_mtp: bool) -> Result<Self> {
+    fn alloc(
+        device: &CudaDevice,
+        cfg: &Qwen4Config,
+        max_tok: usize,
+        has_mtp: bool,
+        tp_peer: Option<&Qwen4TpPeer>,
+    ) -> Result<Self> {
         let max_tok = max_tok.max(MAX_VERIFY_TOKENS);
         let d = cfg.hidden_size;
         let hc = cfg.hc_count;
@@ -1599,6 +1607,10 @@ impl Qwen4Scratch {
             host_ple,
             ev_start: CudaEvent::new()?,
             ev_end: CudaEvent::new()?,
+            tp: match tp_peer {
+                Some(peer) => Some(Qwen4TpScratch::new(device, peer, cfg, max_tok)?),
+                None => None,
+            },
         })
     }
 
@@ -2073,7 +2085,13 @@ impl CudaQwen4Engine {
             None
         };
 
-        let scratch = Qwen4Scratch::alloc(&device, cfg, max_scratch_tok, weights.has_mtp())?;
+        let scratch = Qwen4Scratch::alloc(
+            &device,
+            cfg,
+            max_scratch_tok,
+            weights.has_mtp(),
+            weights.tp_peer(),
+        )?;
         let debug_taps = if std::env::var("LOOPY_QWEN4_DEBUG_TAPS").is_ok_and(|v| v == "1") {
             let n = (2 * cfg.n_trunk_layers) * cfg.hc_dim() + cfg.hidden_size;
             Some(device.alloc_zeroed(n * 4, Some("qwen4_debug_taps"))?)
@@ -2837,8 +2855,13 @@ impl CudaQwen4Engine {
                 )));
             }
             self.stream.synchronize()?;
-            self.scratch =
-                Qwen4Scratch::alloc(&self.device, self.weights.config(), target, self.weights.has_mtp())?;
+            self.scratch = Qwen4Scratch::alloc(
+                &self.device,
+                self.weights.config(),
+                target,
+                self.weights.has_mtp(),
+                self.weights.tp_peer(),
+            )?;
             self.ensure_dflash_taps_capacity(target)?;
             self.invalidate_graphs();
         }
@@ -3448,6 +3471,7 @@ impl CudaQwen4Engine {
         kernels: &CudaKernels,
         stream: &CudaStream,
         scratch: &Qwen4Scratch,
+        tp_peer: Option<&Qwen4TpPeer>,
         res_hc_ptr: u64,
         res_hc_out_ptr: u64,
         in_inject_ptr: u64,
@@ -3487,7 +3511,7 @@ impl CudaQwen4Engine {
         } else {
             false
         };
-        Self::encode_moe_inner(moe_w, cfg, kernels, stream, scratch, n_tok, fused)?;
+        Self::encode_moe_inner(moe_w, cfg, kernels, stream, scratch, tp_peer, n_tok, fused)?;
         Ok(flipped)
     }
 
@@ -5611,12 +5635,14 @@ impl CudaQwen4Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_moe_inner(
         moe_w: &Qwen4MoeWeights,
         cfg: &Qwen4Config,
         kernels: &CudaKernels,
         stream: &CudaStream,
         scratch: &Qwen4Scratch,
+        tp_peer: Option<&Qwen4TpPeer>,
         n_tok: u32,
         skip_router: bool,
     ) -> Result<()> {
@@ -5712,6 +5738,26 @@ impl CudaQwen4Engine {
             )));
         }
 
+        let peer_dispatched = if let (Some(peer), Some(tp_s), Some(pl)) =
+            (tp_peer, scratch.tp.as_ref(), moe_w.tp_peer_layer.as_ref())
+        {
+            tp_s.dispatch_peer_start(
+                peer,
+                pl,
+                cfg,
+                kernels,
+                stream,
+                scratch.cur.dev_ptr(),
+                scratch.topk_experts.dev_ptr(),
+                scratch.topk_weights.dev_ptr(),
+                n_tok,
+            )?;
+            true
+        } else {
+            false
+        };
+        let local_n_exp = moe_w.local_n_experts as u32;
+
         let gate_view = moe_w.gate_exps.as_moe_view()?;
         let up_view = moe_w.up_exps.as_moe_view()?;
         let down_view = moe_w.down_exps.as_moe_view()?;
@@ -5723,7 +5769,7 @@ impl CudaQwen4Engine {
                 scratch.topk_weights.dev_ptr(),
                 n_tok,
                 top_k,
-                n_exp,
+                local_n_exp,
                 d,
                 moe_ff,
                 scratch.cur.dev_ptr(),
@@ -5748,7 +5794,7 @@ impl CudaQwen4Engine {
                 scratch.topk_weights.dev_ptr(),
                 n_tok,
                 top_k,
-                n_exp,
+                local_n_exp,
                 d,
                 moe_ff,
                 scratch.cur.dev_ptr(),
@@ -5774,7 +5820,7 @@ impl CudaQwen4Engine {
                 scratch.topk_weights.dev_ptr(),
                 n_tok,
                 top_k,
-                n_exp,
+                local_n_exp,
                 d,
                 moe_ff,
                 scratch.cur.dev_ptr(),
@@ -5791,49 +5837,54 @@ impl CudaQwen4Engine {
                 scratch.block_out.dev_ptr(),
             )?;
         }
-        if fused {
-            return Ok(());
+        if !fused {
+            let g_view = moe_w.gate_exps.as_moe_view()?;
+            let u_view = moe_w.up_exps.as_moe_view()?;
+            let d_view = moe_w.down_exps.as_moe_view()?;
+            kernels.qwen4_moe_routed_forward(
+                stream,
+                scratch.topk_experts.dev_ptr(),
+                scratch.topk_weights.dev_ptr(),
+                n_tok,
+                top_k,
+                local_n_exp,
+                d,
+                moe_ff,
+                scratch.cur.dev_ptr(),
+                g_view,
+                u_view,
+                d_view,
+                scratch.moe_plan.dev_ptr(),
+                scratch.moe_slot_inter.dev_ptr(),
+                scratch.moe_slot_out.dev_ptr(),
+                scratch.block_out.dev_ptr(),
+            )?;
+
+            kernels.qwen4_shexp_swiglu_add(
+                stream,
+                scratch.cur.dev_ptr(),
+                moe_w.shexp_gate_inp.dev_ptr(),
+                g_qt,
+                g_p0,
+                g_p1,
+                u_p0,
+                u_p1,
+                d_p0,
+                d_p1,
+                d,
+                sh_ff,
+                n_tok,
+                scratch.shexp_inter.dev_ptr(),
+                scratch.block_out.dev_ptr(),
+            )?;
         }
-
-        let g_view = moe_w.gate_exps.as_moe_view()?;
-        let u_view = moe_w.up_exps.as_moe_view()?;
-        let d_view = moe_w.down_exps.as_moe_view()?;
-        kernels.qwen4_moe_routed_forward(
-            stream,
-            scratch.topk_experts.dev_ptr(),
-            scratch.topk_weights.dev_ptr(),
-            n_tok,
-            top_k,
-            n_exp,
-            d,
-            moe_ff,
-            scratch.cur.dev_ptr(),
-            g_view,
-            u_view,
-            d_view,
-            scratch.moe_plan.dev_ptr(),
-            scratch.moe_slot_inter.dev_ptr(),
-            scratch.moe_slot_out.dev_ptr(),
-            scratch.block_out.dev_ptr(),
-        )?;
-
-        kernels.qwen4_shexp_swiglu_add(
-            stream,
-            scratch.cur.dev_ptr(),
-            moe_w.shexp_gate_inp.dev_ptr(),
-            g_qt,
-            g_p0,
-            g_p1,
-            u_p0,
-            u_p1,
-            d_p0,
-            d_p1,
-            d,
-            sh_ff,
-            n_tok,
-            scratch.shexp_inter.dev_ptr(),
-            scratch.block_out.dev_ptr(),
-        )?;
+        if peer_dispatched {
+            scratch.tp.as_ref().unwrap().dispatch_peer_finish(
+                stream,
+                scratch.block_out.dev_ptr(),
+                n_tok,
+            )?;
+        }
         Ok(())
     }
 
@@ -6559,6 +6610,7 @@ impl CudaQwen4Engine {
                 &self.kernels,
                 &self.stream,
                 &self.scratch,
+                self.weights.tp_peer(),
                 active_res_ptr,
                 ffn_out_ptr,
                 self.scratch.hc_inject.dev_ptr(),
@@ -7086,6 +7138,7 @@ impl CudaQwen4Engine {
             &self.kernels,
             &self.stream,
             &self.scratch,
+            self.weights.tp_peer(),
             self.scratch.res_hc.dev_ptr(),
             0,
             self.scratch.hc_inject.dev_ptr(),
@@ -8085,6 +8138,7 @@ impl CudaQwen4Engine {
             &self.kernels,
             &self.stream,
             &self.scratch,
+            self.weights.tp_peer(),
             res_hc_cur,
             0,
             inj_cur,

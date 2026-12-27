@@ -55,7 +55,10 @@ pub use pack::{
 #[cfg(feature = "cuda")]
 pub use buffer::{CudaBuffer, CudaBufferView, HostRegistration, PinnedHostBuffer};
 #[cfg(feature = "cuda")]
-pub use device::{profiler_start, profiler_stop, CudaDevice, CudaDeviceInfo, CudaEvent, CudaStream};
+pub use device::{
+    cuda_memcpy_d2h_raw_async, cuda_memcpy_h2d_raw_async, cuda_memcpy_peer_async, profiler_start,
+    profiler_stop, CudaDevice, CudaDeviceInfo, CudaEvent, CudaStream, PortablePinnedBuffer,
+};
 #[cfg(feature = "cuda")]
 pub use qwen4_ref::{gpu_ref_dequant, gpu_ref_math, gpu_ref_matvec, GpuQwen4Ref};
 #[cfg(feature = "cuda")]

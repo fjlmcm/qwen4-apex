@@ -37,6 +37,7 @@ struct LoopyCudaPackedQ6KView {
 int32_t loopy_cuda_device_count(int32_t* out_count);
 int32_t loopy_cuda_device_info(int32_t device_id, struct LoopyCudaDeviceInfo* out_info);
 int32_t loopy_cuda_set_device(int32_t device_id);
+int32_t loopy_cuda_enable_peer_access(int32_t dev_a, int32_t dev_b, int32_t* out_p2p_ok);
 int32_t loopy_cuda_device_synchronize(void);
 const char* loopy_cuda_error_string(int32_t err);
 
@@ -47,6 +48,7 @@ int32_t loopy_cuda_ctx_set_l2_persist_limit(uint64_t bytes, uint64_t* applied_by
 int32_t loopy_cuda_stream_set_l2_persist(uint64_t stream, uint64_t base_ptr, uint64_t num_bytes, float hit_ratio);
 
 int32_t loopy_cuda_event_create(uint64_t* out_event);
+int32_t loopy_cuda_event_create_disable_timing(uint64_t* out_event);
 int32_t loopy_cuda_event_destroy(uint64_t event);
 int32_t loopy_cuda_event_record(uint64_t event, uint64_t stream);
 int32_t loopy_cuda_event_synchronize(uint64_t event);
@@ -55,11 +57,15 @@ int32_t loopy_cuda_event_elapsed_ms(uint64_t start_event, uint64_t end_event, fl
 int32_t loopy_cuda_malloc(uint64_t bytes, uint64_t* out_ptr);
 int32_t loopy_cuda_free(uint64_t ptr);
 int32_t loopy_cuda_malloc_host(uint64_t bytes, uint64_t* out_ptr);
+int32_t loopy_cuda_malloc_host_portable(uint64_t bytes, uint64_t* out_ptr);
 int32_t loopy_cuda_free_host(uint64_t ptr);
 
 int32_t loopy_cuda_memcpy_h2d(uint64_t dst, const void* src, uint64_t bytes, uint64_t stream);
 int32_t loopy_cuda_memcpy_d2h(void* dst, uint64_t src, uint64_t bytes, uint64_t stream);
 int32_t loopy_cuda_memcpy_d2d(uint64_t dst, uint64_t src, uint64_t bytes, uint64_t stream);
+int32_t loopy_cuda_memcpy_peer_async(
+    uint64_t dst, int32_t dst_dev, uint64_t src, int32_t src_dev, uint64_t bytes, uint64_t stream
+);
 int32_t loopy_cuda_memset_async(uint64_t dst, int32_t val, uint64_t bytes, uint64_t stream);
 
 int32_t loopy_cuda_graph_begin_capture(uint64_t stream);

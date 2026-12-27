@@ -21,6 +21,7 @@ use crate::cuda::qwen4_weights::{
     Qwen4Weights,
 };
 use crate::error::{EngineError, Result};
+use crate::qwen4_mm::{build_qwen4_mrope_positions, Qwen4ImageSpan, QWEN4_VIDEO_PAD_ID};
 use crate::qwen4_spec_policy::{
     evaluate_tree3, AdaptiveSpecConfig, BankTriplet, CondLoopBurstPlan,
 };
@@ -43,6 +44,63 @@ const QWEN4_AUTO2_VERIFY_STEP_COST: f64 = 0.28;
 const QWEN4_AUTO2_DRAFT_COST: f64 = 0.06;
 /// MTP steps before auto v2 may turn MTP off for the rest of the generation.
 const QWEN4_AUTO2_MIN_MTP_STEPS: usize = 16;
+
+/// Returns true if any `Qwen4ImageSpan` overlaps `[chunk_start..chunk_start + chunk_len]`.
+#[inline]
+pub(crate) fn chunk_has_vision(
+    chunk_start: usize,
+    chunk_len: usize,
+    vision_spans: &[Qwen4ImageSpan],
+) -> bool {
+    if vision_spans.is_empty() || chunk_len == 0 {
+        return false;
+    }
+    let chunk_end = chunk_start + chunk_len;
+    vision_spans.iter().any(|sp| {
+        let sp_end = sp.token_offset + sp.n_tokens;
+        sp.token_offset < chunk_end && sp_end > chunk_start
+    })
+}
+
+/// Overwrites rows of `embd_buf` (`[chunk_len, hidden_size]` F32) corresponding to `vision_spans`
+/// overlapping `[chunk_start..chunk_start + chunk_len]`.
+pub(crate) fn overwrite_vision_embd(
+    stream: &CudaStream,
+    embd_buf: &CudaBuffer,
+    chunk_start: usize,
+    chunk_len: usize,
+    hidden_size: usize,
+    vision_spans: &[Qwen4ImageSpan],
+) -> Result<()> {
+    if vision_spans.is_empty() || chunk_len == 0 {
+        return Ok(());
+    }
+    let chunk_end = chunk_start + chunk_len;
+    for sp in vision_spans {
+        let sp_start = sp.token_offset;
+        let sp_end = sp.token_offset + sp.n_tokens;
+        let ov_lo = chunk_start.max(sp_start);
+        let ov_hi = chunk_end.min(sp_end);
+        if ov_lo < ov_hi {
+            let src_tok = ov_lo - sp_start;
+            let dst_tok = ov_lo - chunk_start;
+            let n_copy = ov_hi - ov_lo;
+            let src_f32 = &sp.embeds[src_tok * hidden_size..(src_tok + n_copy) * hidden_size];
+            let src_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    src_f32.as_ptr() as *const u8,
+                    src_f32.len() * std::mem::size_of::<f32>(),
+                )
+            };
+            embd_buf.upload_range_async(
+                stream,
+                dst_tok * hidden_size * std::mem::size_of::<f32>(),
+                src_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
 /// Auto v2 cross check: a suffix proposal whose first token disagrees with an MTP draft of at
 /// least this probability is dropped and the MTP draft is verified instead.
 const QWEN4_AUTO2_XCHECK_P: f32 = 0.5;
@@ -1883,6 +1941,12 @@ pub struct CudaQwen4Engine {
     dflash_tap_layers: Vec<usize>,
     spec_sample: Option<Qwen4SpecSampleScratch>,
     verify_sampled_graphs: HashMap<(usize, bool, u8, u32), CudaGraphExec>,
+    /// 3D Interleaved M-RoPE (`sections = [11, 11, 10]`) prompt coordinate table `[prompt_len * 3] i32`.
+    mrope_pos_3d: Option<Arc<CudaBuffer>>,
+    mrope_pos_cap: usize,
+    mrope_pos_len: u32,
+    /// Fixed-address per-slot M-RoPE decode offset `[1] i32` (graph-safe across all CUDA graphs).
+    slot_mrope_deltas: Arc<CudaBuffer>,
 }
 
 impl CudaQwen4Engine {
@@ -2059,6 +2123,7 @@ impl CudaQwen4Engine {
             .map(|l| l.compress_ratio)
             .unwrap_or(0);
         let indexer_top_k = cfg.indexer_top_k;
+        let slot_mrope_deltas = device.alloc_zeroed(16, Some("q4_mrope_deltas"))?;
 
         Ok(Self {
             weights,
@@ -2131,7 +2196,38 @@ impl CudaQwen4Engine {
             dflash_tap_layers: Vec::new(),
             spec_sample: None,
             verify_sampled_graphs: HashMap::new(),
+            mrope_pos_3d: None,
+            mrope_pos_cap: 0,
+            mrope_pos_len: 0,
+            slot_mrope_deltas,
         })
+    }
+
+    #[inline]
+    fn mrope_args(&self) -> (u64, u32, u64) {
+        let pos_ptr = if self.mrope_pos_len > 0 {
+            self.mrope_pos_3d.as_ref().map_or(0, |b| b.dev_ptr())
+        } else {
+            0
+        };
+        (pos_ptr, self.mrope_pos_len, self.slot_mrope_deltas.dev_ptr())
+    }
+
+    fn set_mrope_state(&mut self, pos_3d: &[i32], prompt_len: usize, delta: i32) -> Result<()> {
+        if self.mrope_pos_cap < prompt_len {
+            let cap = prompt_len.max(2048).next_power_of_two();
+            self.mrope_pos_3d = Some(
+                self.device
+                    .alloc_uninit(cap * 3 * std::mem::size_of::<i32>(), Some("q4_mrope_pos3d"))?,
+            );
+            self.mrope_pos_cap = cap;
+        }
+        if let Some(buf) = self.mrope_pos_3d.as_ref() {
+            buf.upload_pod_async(&self.stream, pos_3d)?;
+        }
+        self.slot_mrope_deltas.upload_pod_async(&self.stream, &[delta])?;
+        self.mrope_pos_len = prompt_len as u32;
+        Ok(())
     }
 
     pub fn kv_bits(&self) -> Qwen4KvBits {
@@ -2623,6 +2719,8 @@ impl CudaQwen4Engine {
         if let Some(mtp) = &self.mtp_qsa_cache {
             mtp.reset_ring(&self.stream)?;
         }
+        self.slot_mrope_deltas.zero_async(&self.stream)?;
+        self.mrope_pos_len = 0;
         self.stream.synchronize()?;
         self.token_history.clear();
         self.seq_len = 0;
@@ -4844,6 +4942,9 @@ impl CudaQwen4Engine {
         top_blocks_ptr: u64,
         force_dense_gqa8: bool,
         tree3_mode: bool,
+        mrope_pos_3d: u64,
+        mrope_pos_len: u32,
+        slot_mrope_deltas: u64,
     ) -> Result<()> {
         let n_heads = cfg.n_heads as u32;
         let n_kv = cfg.n_kv_heads as u32;
@@ -4872,7 +4973,7 @@ impl CudaQwen4Engine {
                     let kv_dim = n_kv * hd;
                     let qkv_ptr = scratch.qsa_qkv.dev_ptr();
                     qkv_w.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, qkv_ptr)?;
-                    q4a::qsa_kvwrite_paged(
+                    q4a::qsa_kvwrite_paged_mrope(
                         stream,
                         qkv_ptr,
                         qkv_ptr + (2 * q_dim as u64) * 4,
@@ -4902,12 +5003,15 @@ impl CudaQwen4Engine {
                         scratch.qsa_q.dev_ptr(),
                         scratch.qsa_gate.dev_ptr(),
                         2 * q_dim + 2 * kv_dim,
+                        mrope_pos_3d,
+                        mrope_pos_len,
+                        slot_mrope_deltas,
                     )?;
                 } else {
                     qsa_w.attn_q.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_q_full.dev_ptr())?;
                     qsa_w.attn_k.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_k.dev_ptr())?;
                     qsa_w.attn_v.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_v.dev_ptr())?;
-                    q4a::qsa_kvwrite_paged(
+                    q4a::qsa_kvwrite_paged_mrope(
                         stream,
                         scratch.qsa_q_full.dev_ptr(),
                         scratch.qsa_k.dev_ptr(),
@@ -4937,13 +5041,16 @@ impl CudaQwen4Engine {
                         scratch.qsa_q.dev_ptr(),
                         scratch.qsa_gate.dev_ptr(),
                         0,
+                        mrope_pos_3d,
+                        mrope_pos_len,
+                        slot_mrope_deltas,
                     )?;
                 }
             } else {
                 qsa_w.attn_q.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_q_full.dev_ptr())?;
                 qsa_w.attn_k.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_k.dev_ptr())?;
                 qsa_w.attn_v.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_v.dev_ptr())?;
-                q4a::qsa_kvwrite_paged(
+                q4a::qsa_kvwrite_paged_mrope(
                     stream,
                     scratch.qsa_q_full.dev_ptr(),
                     scratch.qsa_k.dev_ptr(),
@@ -4973,6 +5080,9 @@ impl CudaQwen4Engine {
                     scratch.qsa_q.dev_ptr(),
                     scratch.qsa_gate.dev_ptr(),
                     0,
+                    mrope_pos_3d,
+                    mrope_pos_len,
+                    slot_mrope_deltas,
                 )?;
             }
 
@@ -4982,7 +5092,7 @@ impl CudaQwen4Engine {
             if let Some(idx_w) = &qsa_w.indexer {
                 if let (Some(k_raw_ring), Some(k_pool_f16)) = (&qsa_cache.k_raw_buf, &qsa_cache.k_pool_buf) {
                     idx_w.k_proj.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_idx_k.dev_ptr())?;
-                    q4a::qsa_indexer_update_paged(
+                    q4a::qsa_indexer_update_paged_mrope(
                         stream,
                         scratch.qsa_idx_k.dev_ptr(),
                         idx_w.k_norm.dev_ptr(),
@@ -5002,6 +5112,9 @@ impl CudaQwen4Engine {
                         pos_mode,
                         0,
                         0,
+                        mrope_pos_3d,
+                        mrope_pos_len,
+                        slot_mrope_deltas,
                     )?;
                     if use_sparse_kernel {
                         idx_w.q_proj.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, scratch.qsa_idx_q.dev_ptr())?;
@@ -5014,7 +5127,7 @@ impl CudaQwen4Engine {
                             let mut sub_off = 0u32;
                             while sub_off < n_tok {
                                 let sub_len = (n_tok - sub_off).min(sub_cap);
-                                q4a::qsa_indexer_score_paged(
+                                q4a::qsa_indexer_score_paged_mrope(
                                     stream,
                                     scratch.qsa_idx_q.dev_ptr() + (sub_off as u64) * idx_q_stride,
                                     idx_w.q_norm.dev_ptr(),
@@ -5037,6 +5150,9 @@ impl CudaQwen4Engine {
                                     0,
                                     max_blocks,
                                     block_scores_ptr,
+                                    mrope_pos_3d,
+                                    mrope_pos_len,
+                                    slot_mrope_deltas,
                                 )?;
                                 q4a::qsa_indexer_select_topk(
                                     stream,
@@ -5054,7 +5170,7 @@ impl CudaQwen4Engine {
                                 sub_off += sub_len;
                             }
                         } else {
-                            q4a::qsa_indexer_score_paged(
+                            q4a::qsa_indexer_score_paged_mrope(
                                 stream,
                                 scratch.qsa_idx_q.dev_ptr(),
                                 idx_w.q_norm.dev_ptr(),
@@ -5077,6 +5193,9 @@ impl CudaQwen4Engine {
                                 0,
                                 max_blocks,
                                 block_scores_ptr,
+                                mrope_pos_3d,
+                                mrope_pos_len,
+                                slot_mrope_deltas,
                             )?;
                             q4a::qsa_indexer_select_topk(
                                 stream,
@@ -5915,6 +6034,7 @@ impl CudaQwen4Engine {
             save_replay,
             state_mode,
             join_ple_event,
+            &[],
             None,
         )
     }
@@ -5933,6 +6053,7 @@ impl CudaQwen4Engine {
         save_replay: bool,
         state_mode: TrunkStateMode,
         join_ple_event: bool,
+        vision_spans: &[Qwen4ImageSpan],
         mut stage_spans: Option<&mut Vec<(&'static str, CudaEvent, CudaEvent)>>,
     ) -> Result<()> {
         let cfg = self.weights.config();
@@ -5960,22 +6081,46 @@ impl CudaQwen4Engine {
         } else {
             0
         };
-        if let Qwen4MatrixWeight::Q8_0(p) = &self.weights.token_embd {
-            self.kernels.qwen4_embed_lookup_hc_init_q8_0(
-                &self.stream,
-                p.qs.dev_ptr(),
-                p.scales.dev_ptr(),
-                cfg.vocab_size as u32,
-                d,
-                embed_tok_ids,
-                n_tok,
-                embed_state_ptr,
-                0,
-                embed_indirect,
-                self.scratch.embd.dev_ptr(),
-                hc,
-                self.scratch.res_hc.dev_ptr(),
-            )?;
+        let has_vis = !embed_indirect && chunk_has_vision(start_pos as usize, n_tok as usize, vision_spans);
+        if !has_vis {
+            if let Qwen4MatrixWeight::Q8_0(p) = &self.weights.token_embd {
+                self.kernels.qwen4_embed_lookup_hc_init_q8_0(
+                    &self.stream,
+                    p.qs.dev_ptr(),
+                    p.scales.dev_ptr(),
+                    cfg.vocab_size as u32,
+                    d,
+                    embed_tok_ids,
+                    n_tok,
+                    embed_state_ptr,
+                    0,
+                    embed_indirect,
+                    self.scratch.embd.dev_ptr(),
+                    hc,
+                    self.scratch.res_hc.dev_ptr(),
+                )?;
+            } else {
+                Self::encode_embed_lookup(
+                    &self.weights,
+                    &self.kernels,
+                    &self.stream,
+                    embed_tok_ids,
+                    n_tok,
+                    embed_state_ptr,
+                    0,
+                    embed_indirect,
+                    self.scratch.embd.dev_ptr(),
+                )?;
+
+                self.kernels.qwen4_hc_init(
+                    &self.stream,
+                    self.scratch.embd.dev_ptr(),
+                    n_tok,
+                    hc,
+                    d,
+                    self.scratch.res_hc.dev_ptr(),
+                )?;
+            }
         } else {
             Self::encode_embed_lookup(
                 &self.weights,
@@ -5988,7 +6133,14 @@ impl CudaQwen4Engine {
                 embed_indirect,
                 self.scratch.embd.dev_ptr(),
             )?;
-
+            overwrite_vision_embd(
+                &self.stream,
+                &self.scratch.embd,
+                start_pos as usize,
+                n_tok as usize,
+                d as usize,
+                vision_spans,
+            )?;
             self.kernels.qwen4_hc_init(
                 &self.stream,
                 self.scratch.embd.dev_ptr(),
@@ -6321,6 +6473,7 @@ impl CudaQwen4Engine {
                 }
                 Qwen4AttentionWeights::Qsa(qsa_w) => {
                     let qsa_cache = self.qsa_caches[il].as_ref().unwrap();
+                    let (mrope_pos_3d, mrope_pos_len, slot_mrope_deltas) = self.mrope_args();
                     Self::encode_qsa_layer(
                         qsa_w,
                         qsa_cache,
@@ -6338,6 +6491,9 @@ impl CudaQwen4Engine {
                         top_blocks_ptr,
                         force_dense_gqa8,
                         is_tree3,
+                        mrope_pos_3d,
+                        mrope_pos_len,
+                        slot_mrope_deltas,
                     )?;
                 }
             }
@@ -6728,7 +6884,7 @@ impl CudaQwen4Engine {
         update_state: bool,
         copy_res_to_draft: bool,
     ) -> Result<()> {
-        self.encode_mtp_layer_head_mode(
+        self.encode_mtp_layer_head_mode_vision(
             n_tok,
             start_pos,
             indirect_pos,
@@ -6743,6 +6899,7 @@ impl CudaQwen4Engine {
             update_state,
             copy_res_to_draft,
             false,
+            &[],
         )
     }
 
@@ -6763,6 +6920,44 @@ impl CudaQwen4Engine {
         update_state: bool,
         copy_res_to_draft: bool,
         top2: bool,
+    ) -> Result<()> {
+        self.encode_mtp_layer_head_mode_vision(
+            n_tok,
+            start_pos,
+            indirect_pos,
+            dense_splits,
+            use_sparse_kernel,
+            max_blocks,
+            block_scores_ptr,
+            top_blocks_ptr,
+            h_in_ptr,
+            tok_ids_ptr,
+            run_head_argmax,
+            update_state,
+            copy_res_to_draft,
+            top2,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mtp_layer_head_mode_vision(
+        &self,
+        n_tok: u32,
+        start_pos: u32,
+        indirect_pos: bool,
+        dense_splits: u32,
+        use_sparse_kernel: bool,
+        max_blocks: u32,
+        block_scores_ptr: u64,
+        top_blocks_ptr: u64,
+        h_in_ptr: u64,
+        tok_ids_ptr: u64,
+        run_head_argmax: bool,
+        update_state: bool,
+        copy_res_to_draft: bool,
+        top2: bool,
+        vision_spans: &[Qwen4ImageSpan],
     ) -> Result<()> {
         let mtp = self
             .weights
@@ -6793,6 +6988,16 @@ impl CudaQwen4Engine {
             indirect_pos,
             self.scratch.embd.dev_ptr(),
         )?;
+        if !indirect_pos && !vision_spans.is_empty() {
+            overwrite_vision_embd(
+                &self.stream,
+                &self.scratch.embd,
+                start_pos as usize + 1,
+                n_tok as usize,
+                d as usize,
+                vision_spans,
+            )?;
+        }
 
         self.kernels.qwen4_mtp_eh_concat(
             &self.stream,
@@ -6831,6 +7036,7 @@ impl CudaQwen4Engine {
         let force_dense_gqa8 = self.is_tree3_active();
         match &mtp.layer.attn {
             Qwen4AttentionWeights::Qsa(qsa_w) => {
+                let (mrope_pos_3d, mrope_pos_len, slot_mrope_deltas) = self.mrope_args();
                 Self::encode_qsa_layer(
                     qsa_w,
                     mtp_cache,
@@ -6848,6 +7054,9 @@ impl CudaQwen4Engine {
                     top_blocks_ptr,
                     force_dense_gqa8,
                     false,
+                    mrope_pos_3d,
+                    mrope_pos_len,
+                    slot_mrope_deltas,
                 )?;
             }
             Qwen4AttentionWeights::Gdn(_) => {
@@ -6931,6 +7140,18 @@ impl CudaQwen4Engine {
         h_in_ptr: u64,
         tok_ids_ptr: u64,
     ) -> Result<()> {
+        self.encode_mtp_kv_refresh_vision(n_tok, start_pos, indirect_mode, h_in_ptr, tok_ids_ptr, &[])
+    }
+
+    fn encode_mtp_kv_refresh_vision(
+        &self,
+        n_tok: u32,
+        start_pos: u32,
+        indirect_mode: i32,
+        h_in_ptr: u64,
+        tok_ids_ptr: u64,
+        vision_spans: &[Qwen4ImageSpan],
+    ) -> Result<()> {
         let mtp = self
             .weights
             .mtp
@@ -6956,6 +7177,16 @@ impl CudaQwen4Engine {
             false,
             self.scratch.embd.dev_ptr(),
         )?;
+        if indirect_mode == 0 && !vision_spans.is_empty() {
+            overwrite_vision_embd(
+                &self.stream,
+                &self.scratch.embd,
+                start_pos as usize + 1,
+                n_tok as usize,
+                d as usize,
+                vision_spans,
+            )?;
+        }
 
         self.kernels.qwen4_mtp_eh_concat(
             &self.stream,
@@ -7023,7 +7254,8 @@ impl CudaQwen4Engine {
             self.scratch.qsa_v.dev_ptr(),
         )?;
         if mtp_cache.compact_kv {
-            q4a::qsa_kvwrite_paged(
+            let (mrope_pos_3d, mrope_pos_len, slot_mrope_deltas) = self.mrope_args();
+            q4a::qsa_kvwrite_paged_mrope(
                 &self.stream,
                 0,
                 self.scratch.qsa_k.dev_ptr(),
@@ -7053,6 +7285,9 @@ impl CudaQwen4Engine {
                 0,
                 0,
                 0,
+                mrope_pos_3d,
+                mrope_pos_len,
+                slot_mrope_deltas,
             )?;
             if let Some(idx_w) = &qsa_w.indexer {
                 if let (Some(k_raw_ring), Some(k_pool_f16)) =
@@ -7065,7 +7300,7 @@ impl CudaQwen4Engine {
                         n_tok,
                         self.scratch.qsa_idx_k.dev_ptr(),
                     )?;
-                    q4a::qsa_indexer_update_paged(
+                    q4a::qsa_indexer_update_paged_mrope(
                         &self.stream,
                         self.scratch.qsa_idx_k.dev_ptr(),
                         idx_w.k_norm.dev_ptr(),
@@ -7085,6 +7320,9 @@ impl CudaQwen4Engine {
                         indirect_mode,
                         0,
                         0,
+                        mrope_pos_3d,
+                        mrope_pos_len,
+                        slot_mrope_deltas,
                     )?;
                 }
             }
@@ -9502,7 +9740,17 @@ impl CudaQwen4Engine {
         sampling: SamplingMode,
         populate_mtp: bool,
     ) -> Result<PrefillOutput> {
-        self.prefill_impl(tokens, sampling, populate_mtp, None)
+        self.prefill_impl(tokens, &[], sampling, populate_mtp, None)
+    }
+
+    pub fn prefill_with_vision_and_mtp(
+        &mut self,
+        tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        sampling: SamplingMode,
+        populate_mtp: bool,
+    ) -> Result<PrefillOutput> {
+        self.prefill_impl(tokens, vision_spans, sampling, populate_mtp, None)
     }
 
     pub fn prefill_with_dflash_taps<F>(
@@ -9514,12 +9762,26 @@ impl CudaQwen4Engine {
     where
         F: FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>,
     {
-        self.prefill_impl(tokens, sampling, false, Some(&mut on_chunk_taps))
+        self.prefill_impl(tokens, &[], sampling, false, Some(&mut on_chunk_taps))
+    }
+
+    pub fn prefill_with_vision_and_dflash_taps<F>(
+        &mut self,
+        tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        sampling: SamplingMode,
+        mut on_chunk_taps: F,
+    ) -> Result<PrefillOutput>
+    where
+        F: FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>,
+    {
+        self.prefill_impl(tokens, vision_spans, sampling, false, Some(&mut on_chunk_taps))
     }
 
     fn prefill_impl(
         &mut self,
         tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
         sampling: SamplingMode,
         populate_mtp: bool,
         mut on_chunk_taps: Option<&mut dyn FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>>,
@@ -9527,10 +9789,20 @@ impl CudaQwen4Engine {
         if tokens.is_empty() {
             return Err(EngineError::InvalidArgument("prefill requires >= 1 token".into()));
         }
+        if !vision_spans.is_empty() && !self.compact_kv {
+            return Err(EngineError::Unsupported(
+                "Qwen4 multimodal prefill requires compact_kv=true (enabled automatically when --mmproj is loaded)".into(),
+            ));
+        }
         self.warmup()?;
         self.reset()?;
         self.set_l2_persist_window(0, 0)?;
         self.ensure_kv_capacity(tokens.len() + 64)?;
+
+        if !vision_spans.is_empty() {
+            let (pos_3d, delta) = build_qwen4_mrope_positions(tokens.len(), vision_spans);
+            self.set_mrope_state(&pos_3d, tokens.len(), delta)?;
+        }
 
         let wall_start = Instant::now();
         let cfg = self.weights.config().clone();
@@ -9563,7 +9835,27 @@ impl CudaQwen4Engine {
         let mut last_logits = None;
 
         // Pre-populate token_history so PleHasher has exact prompt history across chunks.
-        self.token_history.extend_from_slice(tokens);
+        // Per Qwen4 multimodal spec, `<|video_pad|>` maps to `ple_image_token_id` (248056) for PLE.
+        let ple_mapped_buf: Option<Vec<u32>> = if !vision_spans.is_empty()
+            && tokens.iter().any(|&t| t == QWEN4_VIDEO_PAD_ID)
+        {
+            Some(
+                tokens
+                    .iter()
+                    .map(|&t| {
+                        if t == QWEN4_VIDEO_PAD_ID {
+                            cfg.ple_image_token_id
+                        } else {
+                            t
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let eff_tokens: &[u32] = ple_mapped_buf.as_deref().unwrap_or(tokens);
+        self.token_history.extend_from_slice(eff_tokens);
         if let Some(dh) = self.draft_head.as_mut() {
             dh.clear();
             if do_mtp {
@@ -9574,7 +9866,7 @@ impl CudaQwen4Engine {
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(chunk_cap);
-            let chunk = &tokens[offset..offset + chunk_len];
+            let chunk = &eff_tokens[offset..offset + chunk_len];
             let is_last_chunk = offset + chunk_len == tokens.len();
             let end_pos = offset + chunk_len - 1;
             let use_sparse = kpool > 0 && (end_pos + 1) > dense_limit;
@@ -9622,7 +9914,7 @@ impl CudaQwen4Engine {
 
             self.scratch.ev_start.record(&self.stream)?;
 
-            self.encode_trunk_layers(
+            self.encode_trunk_layers_inner(
                 chunk_len as u32,
                 offset as u32,
                 false,
@@ -9634,6 +9926,8 @@ impl CudaQwen4Engine {
                 false,
                 TrunkStateMode::Normal,
                 false,
+                vision_spans,
+                None,
             )?;
 
             if let Some(cb) = on_chunk_taps.as_deref_mut() {
@@ -9767,15 +10061,16 @@ impl CudaQwen4Engine {
                         self.scratch.ev_start.record(&self.stream)?;
                     }
                     if mtp_kv_refresh_enabled() {
-                        self.encode_mtp_kv_refresh(
+                        self.encode_mtp_kv_refresh_vision(
                             n_pairs as u32,
                             offset as u32,
                             0,
                             h_saved_ptr,
                             mtp_tok_ptr,
+                            vision_spans,
                         )?;
                     } else {
-                        self.encode_mtp_layer(
+                        self.encode_mtp_layer_head_mode_vision(
                             n_pairs as u32,
                             offset as u32,
                             false,
@@ -9789,6 +10084,8 @@ impl CudaQwen4Engine {
                             false,
                             false,
                             false,
+                            false,
+                            vision_spans,
                         )?;
                     }
                     self.scratch.ev_end.record(&self.stream)?;
@@ -9812,6 +10109,9 @@ impl CudaQwen4Engine {
             offset += chunk_len;
         }
 
+        // Clear prompt 3D table active flag so all subsequent decode/verify CUDA graphs
+        // cleanly use `kv_pos + slot_mrope_deltas[0]` with zero graph invalidation!
+        self.mrope_pos_len = 0;
         self.seq_len = tokens.len();
         let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
         let eff_gb_s = if total_gpu_ms > 0.0 {
@@ -10782,6 +11082,7 @@ impl CudaQwen4Engine {
             save_replay,
             TrunkStateMode::Normal,
             false,
+            &[],
             Some(&mut spans),
         )?;
 
@@ -13397,6 +13698,21 @@ impl CudaQwen4Engine {
         &mut self,
         prompt_tokens: &[u32],
         cfg: &GenerateConfig,
+        on_tokens: F,
+    ) -> Result<GenerationOutput>
+    where
+        F: FnMut(&[u32]) -> bool,
+    {
+        self.generate_with_vision_callback(prompt_tokens, &[], cfg, on_tokens)
+    }
+
+    /// Full end-to-end multimodal generation with Qwen4 ViT embeddings + 3D Interleaved M-RoPE
+    /// + MTP / Suffix speculative decoding.
+    pub fn generate_with_vision_callback<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        cfg: &GenerateConfig,
         mut on_tokens: F,
     ) -> Result<GenerationOutput>
     where
@@ -13414,8 +13730,9 @@ impl CudaQwen4Engine {
             && matches!(cfg.spec_mode, SpecMode::Mtp { .. } | SpecMode::Auto);
 
         let t0 = Instant::now();
-        let prefill_out = self.prefill_with_mtp(
+        let prefill_out = self.prefill_with_vision_and_mtp(
             prompt_tokens,
+            vision_spans,
             if greedy {
                 SamplingMode::Greedy
             } else {

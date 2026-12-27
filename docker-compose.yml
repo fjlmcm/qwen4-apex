@@ -16,12 +16,14 @@ services:
       LOOPY_MODELS_DIR: /models
       LOOPY_API_KEY: ${LOOPY_API_KEY:-}
       # Optional comma-separated built-in models to pull automatically on startup:
-      #   32 GB GPU (RTX 5090): qwen4-35b
-      #   48 GB-96 GB GPU (near-lossless UD-Q6_K_XL > FP8):
-      #     qwen4-35b-ud-q6_k_xl,qwen4-35b-engram-q8_0
+      #   32 GB GPU (RTX 5090): qwen4-35b,qwen4-35b-mmproj
+      #   48 GB-96 GB GPU (near-lossless UD-Q6_K_XL > FP8 + native Vision/Video):
+      #     qwen4-35b-ud-q6_k_xl,qwen4-35b-engram-q8_0,qwen4-35b-mmproj
       LOOPY_PULL_MODELS: ${LOOPY_PULL_MODELS:-}
-      # Set to /models/engram-Q8_0.gguf_file when serving Unsloth split UD-Q6_K_XL / UD-Q8_K_XL:
+      # Set to /models/Qwen4-35B-A3B-engram-Q8_0.gguf_file when serving Unsloth split UD-Q6_K_XL / UD-Q8_K_XL:
       LOOPY_QWEN4_PLE: ${LOOPY_QWEN4_PLE:-}
+      # Optional override for mmproj-BF16.gguf (auto-discovered in /models; set "off" to disable Vision/Video):
+      LOOPY_QWEN4_MMPROJ: ${LOOPY_QWEN4_MMPROJ:-}
       # Set to 1 on 32 GB GPUs to run near-lossless UD-Q6_K_XL without the 1.8 GiB built-in MTP layer:
       LOOPY_QWEN4_NO_MTP: ${LOOPY_QWEN4_NO_MTP:-0}
       # Set to 1 for BF16 GDN recurrent state (higher concurrency & ~2x smaller recurrent state):

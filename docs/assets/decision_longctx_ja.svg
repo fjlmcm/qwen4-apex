@@ -20,8 +20,8 @@
     .val { font-size: 10.6px; font-weight: 700; fill: #f8fafc; }
   </style>
   <rect x="2" y="2" width="956" height="440" rx="14" fill="url(#bgD)" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="34" class="font title">Qwen4-Apex v0.1.0 · 1M 長文脈高速化 ＆ ネイティブ 0-Decode 意思決定エンジン</text>
-  <text x="32" y="53" class="font sub">FP16 Tensor-Core インデクサ + 2-Pass Top-K（1M TTFT 3.12x）· Packed Ragged POST /v1/decide（最大 675K/h）</text>
+  <text x="32" y="34" class="font title">Qwen4-Apex v0.2.0 · 1M 長文脈高速化 ＆ マルチモーダル 0-Decode 意思決定</text>
+  <text x="32" y="53" class="font sub">FP16 TC インデクサ（1M 3.12x）· テキスト 675K/h · 画像 103K/h ＆ MP4 動画 55K/h（3,557 tok 規約キャッシュ共有）</text>
 
   <rect x="24" y="68" width="448" height="338" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <text x="40" y="90" class="font pt">1. フル 1M ニードルデコード ＆ TTFT（全構成 PASS）</text>
@@ -79,5 +79,5 @@
   <rect x="504" y="358" width="45" height="15" rx="4" fill="url(#sG)"/>
   <text x="557" y="370" class="mono lbl-d">197,300/h (3.42x 低速!)</text>
 
-  <text x="480" y="427" text-anchor="middle" class="mono" font-size="9.6" fill="#94a3b8">全 5 GPU 512K FP8 ニードル合格: 5090 58.7s/155.6 · PRO 6000 63.5s/159.5 · 48G 84.6s/179.2 · H800 106.3s/121.9 · A800 139.4s/97.0</text>
+  <text x="480" y="427" text-anchor="middle" class="mono" font-size="9.6" fill="#94a3b8">マルチモーダル /v1/decide (3,557 キャッシュ): 5090 102.9K 図/h &amp; 55.4K 動画/h · 4090 48G 8/8 65.7K 図/h &amp; 6/6 40.8K 動画/h</text>
 </svg>

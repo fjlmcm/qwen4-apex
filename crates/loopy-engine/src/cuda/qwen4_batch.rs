@@ -16,7 +16,8 @@ use loopy_cuda::{
 use crate::cuda::batch::{BatchEngineConfig, BatchRunStats, BatchStepOutput, BatchStreamOutput};
 use crate::cuda::gemma4::{PrefillOutput, SamplingMode};
 use crate::cuda::qwen4::{
-    exact_prefill_max_tokens, gather_ple_rows_parallel, qwen4_fuse_gdn_ba_enabled,
+    chunk_has_vision, exact_prefill_max_tokens, gather_ple_rows_parallel, overwrite_vision_embd,
+    qwen4_fuse_gdn_ba_enabled,
     qwen4_fuse_gdn_conv_enabled, qwen4_fuse_gdn_norm_enabled, qwen4_fuse_hcup_enabled,
     qwen4_fuse_postnorm_enabled, qwen4_fuse_router_enabled, qwen4_hc_postnorm_down_mode,
     qwen4_merge_ple_kv_enabled, qwen4_merge_qkv_enabled,
@@ -30,6 +31,7 @@ use crate::cuda::qwen4_weights::{
     Qwen4Weights,
 };
 use crate::error::{EngineError, Result};
+use crate::qwen4_mm::{build_qwen4_mrope_positions, Qwen4ImageSpan, QWEN4_VIDEO_PAD_ID};
 use crate::speculative::StopReason;
 
 /// Maximum concurrent request slots supported by `BatchQwen4Engine` (`qwen4-apex`).
@@ -120,6 +122,7 @@ impl Qwen4BatchOptions {
 pub struct Qwen4DecideSlotInput<'a> {
     pub slot: usize,
     pub prompt: &'a [u32],
+    pub vision_spans: &'a [Qwen4ImageSpan],
     pub radix_anchor: usize,
     pub spec: Q4aDecideSpec,
     pub allow_cascade: bool,
@@ -217,6 +220,7 @@ impl BatchedGdnState {
 struct CascadeSlotBackup {
     saved_len: usize,
     saved_history_len: usize,
+    saved_mrope_delta: i32,
     gdn_convs: Vec<Arc<CudaBuffer>>,
     gdn_ssms: Vec<Arc<CudaBuffer>>,
     ple_convs: Vec<Arc<CudaBuffer>>,
@@ -667,6 +671,14 @@ pub struct BatchQwen4Engine {
     /// Graph key: `(n_active, n_dense, splits_and_mb_key, lm_mode)`
     batch_graphs: HashMap<(usize, usize, usize, u8), CudaGraphExec>,
     warmed_up: bool,
+    /// 3D Interleaved M-RoPE (`sections = [11, 11, 10]`) coordinate table `[prompt_len * 3] i32`
+    /// active during single-slot multimodal prefill (`mrope_pos_len = 0` otherwise).
+    mrope_pos_3d: Option<Arc<CudaBuffer>>,
+    mrope_pos_cap: usize,
+    mrope_pos_len: u32,
+    /// Fixed-address per-slot M-RoPE decode offset `[max_batch] i32` (graph-safe across C=1..128!).
+    slot_mrope_deltas: Arc<CudaBuffer>,
+    slot_mrope_deltas_host: Vec<i32>,
 }
 
 impl BatchQwen4Engine {
@@ -785,6 +797,7 @@ impl BatchQwen4Engine {
             reserve_bytes,
         )?;
         let prefix_cache = Qwen4PrefixCache::new(options.prefix_cache_entries);
+        let slot_mrope_deltas = device.alloc_zeroed((max_batch * 4).max(16), Some("q4b_mrope_deltas"))?;
 
         let mut eff_opts = options;
         eff_opts.max_ctx = max_ctx;
@@ -813,7 +826,47 @@ impl BatchQwen4Engine {
             scratch,
             batch_graphs: HashMap::new(),
             warmed_up: false,
+            mrope_pos_3d: None,
+            mrope_pos_cap: 0,
+            mrope_pos_len: 0,
+            slot_mrope_deltas,
+            slot_mrope_deltas_host: vec![0i32; max_batch],
         })
+    }
+
+    #[inline]
+    fn mrope_args(&self) -> (u64, u32, u64) {
+        let pos_ptr = if self.mrope_pos_len > 0 {
+            self.mrope_pos_3d.as_ref().map_or(0, |b| b.dev_ptr())
+        } else {
+            0
+        };
+        (pos_ptr, self.mrope_pos_len, self.slot_mrope_deltas.dev_ptr())
+    }
+
+    fn set_slot_mrope_state(
+        &mut self,
+        slot: usize,
+        pos_3d: &[i32],
+        prompt_len: usize,
+        delta: i32,
+    ) -> Result<()> {
+        if self.mrope_pos_cap < prompt_len {
+            let cap = prompt_len.max(2048).next_power_of_two();
+            self.mrope_pos_3d = Some(
+                self.device
+                    .alloc_uninit(cap * 3 * std::mem::size_of::<i32>(), Some("q4b_mrope_pos3d"))?,
+            );
+            self.mrope_pos_cap = cap;
+        }
+        if let Some(buf) = self.mrope_pos_3d.as_ref() {
+            buf.upload_pod_async(&self.stream, pos_3d)?;
+        }
+        self.slot_mrope_deltas_host[slot] = delta;
+        self.slot_mrope_deltas
+            .upload_range_async(&self.stream, slot * 4, &delta.to_le_bytes())?;
+        self.mrope_pos_len = prompt_len as u32;
+        Ok(())
     }
 
     pub fn weights(&self) -> &Arc<Qwen4Weights> {
@@ -927,6 +980,13 @@ impl BatchQwen4Engine {
         self.cascade_backups.remove(&slot);
         self.slot_history[slot].clear();
         self.slot_lens[slot] = 0;
+        self.slot_mrope_deltas_host[slot] = 0;
+        self.slot_mrope_deltas.copy_d2d_async(
+            slot * 4,
+            self.zero_template.dev_ptr(),
+            4,
+            &self.stream,
+        )?;
         Ok(())
     }
 
@@ -945,10 +1005,22 @@ impl BatchQwen4Engine {
     /// Attempts to restore the longest cached exact prefix of `prompt` into empty `slot`.
     /// Returns the number of restored prefix tokens (`0` on miss).
     pub fn match_prefix_cache(&mut self, slot: usize, prompt: &[u32]) -> Result<usize> {
+        self.match_prefix_cache_up_to(slot, prompt, prompt.len())
+    }
+
+    /// Like `match_prefix_cache`, but caps the matched prefix at `max_prefix_len` (used to stop
+    /// before the first multimodal vision token while still allowing exact matches of length
+    /// `max_prefix_len` when `prompt.len() > max_prefix_len`).
+    pub fn match_prefix_cache_up_to(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        max_prefix_len: usize,
+    ) -> Result<usize> {
         if !self.prefix_cache.is_enabled() {
             return Ok(0);
         }
-        let Some(idx) = self.prefix_cache.find_longest_match(prompt) else {
+        let Some(idx) = self.prefix_cache.find_longest_match_up_to(prompt, max_prefix_len) else {
             self.prefix_cache.misses += 1;
             return Ok(0);
         };
@@ -1069,6 +1141,7 @@ impl BatchQwen4Engine {
         let ple_bytes = self.ple_slot_elems * 4;
         let saved_len = self.slot_lens[slot];
         let saved_history_len = self.slot_history[slot].len();
+        let saved_mrope_delta = self.slot_mrope_deltas_host[slot];
 
         let entry = self.cascade_backups.entry(slot);
         let backup = match entry {
@@ -1105,6 +1178,7 @@ impl BatchQwen4Engine {
                 v.insert(CascadeSlotBackup {
                     saved_len,
                     saved_history_len,
+                    saved_mrope_delta,
                     gdn_convs,
                     gdn_ssms,
                     ple_convs,
@@ -1114,6 +1188,7 @@ impl BatchQwen4Engine {
         };
         backup.saved_len = saved_len;
         backup.saved_history_len = saved_history_len;
+        backup.saved_mrope_delta = saved_mrope_delta;
 
         for (i, gdn) in self.gdn_states.iter().flatten().enumerate() {
             backup.gdn_convs[i].copy_d2d_async(
@@ -1201,6 +1276,12 @@ impl BatchQwen4Engine {
         self.qsa_pool.sync_page_table_async(&self.stream)?;
         self.slot_lens[slot] = backup.saved_len;
         self.slot_history[slot].truncate(backup.saved_history_len);
+        self.slot_mrope_deltas_host[slot] = backup.saved_mrope_delta;
+        self.slot_mrope_deltas.upload_range_async(
+            &self.stream,
+            slot * 4,
+            &backup.saved_mrope_delta.to_le_bytes(),
+        )?;
         Ok(())
     }
 
@@ -1989,6 +2070,7 @@ impl BatchQwen4Engine {
             max_blocks,
             block_scores_ptr,
             top_blocks_ptr,
+            &[],
         )
     }
 
@@ -2003,6 +2085,7 @@ impl BatchQwen4Engine {
         max_blocks: u32,
         block_scores_ptr: u64,
         top_blocks_ptr: u64,
+        vision_spans: &[Qwen4ImageSpan],
     ) -> Result<()> {
         let cfg = self.weights.config();
         let hc = cfg.hc_count as u32;
@@ -2015,22 +2098,43 @@ impl BatchQwen4Engine {
             0
         };
 
-        if let Qwen4MatrixWeight::Q8_0(p) = &self.weights.token_embd {
-            self.kernels.qwen4_embed_lookup_hc_init_q8_0(
-                &self.stream,
-                p.qs.dev_ptr(),
-                p.scales.dev_ptr(),
-                cfg.vocab_size as u32,
-                d,
-                self.scratch.tok_ids.dev_ptr(),
-                n_tok,
-                0,
-                0,
-                false,
-                self.scratch.embd.dev_ptr(),
-                hc,
-                self.scratch.res_hc.dev_ptr(),
-            )?;
+        let has_vis = slot_single
+            .is_some_and(|(_, start_pos)| chunk_has_vision(start_pos as usize, n_tok as usize, vision_spans));
+        if !has_vis {
+            if let Qwen4MatrixWeight::Q8_0(p) = &self.weights.token_embd {
+                self.kernels.qwen4_embed_lookup_hc_init_q8_0(
+                    &self.stream,
+                    p.qs.dev_ptr(),
+                    p.scales.dev_ptr(),
+                    cfg.vocab_size as u32,
+                    d,
+                    self.scratch.tok_ids.dev_ptr(),
+                    n_tok,
+                    0,
+                    0,
+                    false,
+                    self.scratch.embd.dev_ptr(),
+                    hc,
+                    self.scratch.res_hc.dev_ptr(),
+                )?;
+            } else {
+                Self::encode_embed(
+                    &self.weights,
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.tok_ids.dev_ptr(),
+                    n_tok,
+                    self.scratch.embd.dev_ptr(),
+                )?;
+                self.kernels.qwen4_hc_init(
+                    &self.stream,
+                    self.scratch.embd.dev_ptr(),
+                    n_tok,
+                    hc,
+                    d,
+                    self.scratch.res_hc.dev_ptr(),
+                )?;
+            }
         } else {
             Self::encode_embed(
                 &self.weights,
@@ -2039,6 +2143,14 @@ impl BatchQwen4Engine {
                 self.scratch.tok_ids.dev_ptr(),
                 n_tok,
                 self.scratch.embd.dev_ptr(),
+            )?;
+            overwrite_vision_embd(
+                &self.stream,
+                &self.scratch.embd,
+                slot_single.unwrap().1 as usize,
+                n_tok as usize,
+                d as usize,
+                vision_spans,
             )?;
             self.kernels.qwen4_hc_init(
                 &self.stream,
@@ -2187,6 +2299,7 @@ impl BatchQwen4Engine {
                 }
                 Qwen4AttentionWeights::Qsa(qsa_w) => {
                     let layer_bufs = self.qsa_pool.layers[il].as_ref().unwrap();
+                    let (mrope_pos_3d, mrope_pos_len, slot_mrope_deltas) = self.mrope_args();
                     Self::encode_qsa_layer(
                         qsa_w,
                         layer_bufs,
@@ -2205,6 +2318,9 @@ impl BatchQwen4Engine {
                         &self.stream,
                         &self.scratch,
                         n_tok,
+                        mrope_pos_3d,
+                        mrope_pos_len,
+                        slot_mrope_deltas,
                     )?;
                 }
             }
@@ -2840,6 +2956,9 @@ impl BatchQwen4Engine {
         stream: &CudaStream,
         scratch: &BatchQwen4Scratch,
         n_tok: u32,
+        mrope_pos_3d: u64,
+        mrope_pos_len: u32,
+        slot_mrope_deltas: u64,
     ) -> Result<()> {
         let n_heads = cfg.n_heads as u32;
         let n_kv = cfg.n_kv_heads as u32;
@@ -2868,7 +2987,7 @@ impl BatchQwen4Engine {
                 let kv_dim = n_kv * hd;
                 let qkv_ptr = scratch.qsa_qkv.dev_ptr();
                 qkv_w.encode_gemm(kernels, stream, scratch.cur.dev_ptr(), n_tok, qkv_ptr)?;
-                q4a::qsa_kvwrite_paged(
+                q4a::qsa_kvwrite_paged_mrope(
                     stream,
                     qkv_ptr,
                     qkv_ptr + (2 * q_dim as u64) * 4,
@@ -2898,6 +3017,9 @@ impl BatchQwen4Engine {
                     scratch.qsa_q.dev_ptr(),
                     scratch.qsa_gate.dev_ptr(),
                     2 * q_dim + 2 * kv_dim,
+                    mrope_pos_3d,
+                    mrope_pos_len,
+                    slot_mrope_deltas,
                 )?;
             } else {
                 qsa_w.attn_q.encode_gemm(
@@ -2921,7 +3043,7 @@ impl BatchQwen4Engine {
                     n_tok,
                     scratch.qsa_v.dev_ptr(),
                 )?;
-                q4a::qsa_kvwrite_paged(
+                q4a::qsa_kvwrite_paged_mrope(
                     stream,
                     scratch.qsa_q_full.dev_ptr(),
                     scratch.qsa_k.dev_ptr(),
@@ -2951,6 +3073,9 @@ impl BatchQwen4Engine {
                     scratch.qsa_q.dev_ptr(),
                     scratch.qsa_gate.dev_ptr(),
                     0,
+                    mrope_pos_3d,
+                    mrope_pos_len,
+                    slot_mrope_deltas,
                 )?;
             }
         } else {
@@ -2975,7 +3100,7 @@ impl BatchQwen4Engine {
                 n_tok,
                 scratch.qsa_v.dev_ptr(),
             )?;
-            q4a::qsa_kvwrite_paged(
+            q4a::qsa_kvwrite_paged_mrope(
                 stream,
                 scratch.qsa_q_full.dev_ptr(),
                 scratch.qsa_k.dev_ptr(),
@@ -3005,6 +3130,9 @@ impl BatchQwen4Engine {
                 scratch.qsa_q.dev_ptr(),
                 scratch.qsa_gate.dev_ptr(),
                 0,
+                mrope_pos_3d,
+                mrope_pos_len,
+                slot_mrope_deltas,
             )?;
         }
 
@@ -3026,7 +3154,7 @@ impl BatchQwen4Engine {
                     scratch.qsa_idx_k.dev_ptr(),
                 )?;
                 if let Some(rm) = ragged {
-                    q4a::qsa_indexer_update_ragged(
+                    q4a::qsa_indexer_update_ragged_mrope(
                         stream,
                         scratch.qsa_idx_k.dev_ptr(),
                         idx_w.k_norm.dev_ptr(),
@@ -3043,9 +3171,10 @@ impl BatchQwen4Engine {
                         rope_dim,
                         rope_theta,
                         eps,
+                        slot_mrope_deltas,
                     )?;
                 } else {
-                    q4a::qsa_indexer_update_paged(
+                    q4a::qsa_indexer_update_paged_mrope(
                         stream,
                         scratch.qsa_idx_k.dev_ptr(),
                         idx_w.k_norm.dev_ptr(),
@@ -3065,6 +3194,9 @@ impl BatchQwen4Engine {
                         0,
                         batch_pos_ptr,
                         batch_slots_ptr,
+                        mrope_pos_3d,
+                        mrope_pos_len,
+                        slot_mrope_deltas,
                     )?;
                 }
 
@@ -3092,7 +3224,7 @@ impl BatchQwen4Engine {
                         let mut sub_off = 0u32;
                         while sub_off < n_sparse {
                             let sub_len = (n_sparse - sub_off).min(sub_cap);
-                            q4a::qsa_indexer_score_paged(
+                            q4a::qsa_indexer_score_paged_mrope(
                                 stream,
                                 scratch.qsa_idx_q.dev_ptr() + (sub_off as u64) * idx_q_stride,
                                 idx_w.q_norm.dev_ptr(),
@@ -3115,6 +3247,9 @@ impl BatchQwen4Engine {
                                 0,
                                 max_blocks,
                                 block_scores_ptr,
+                                mrope_pos_3d,
+                                mrope_pos_len,
+                                slot_mrope_deltas,
                             )?;
                             q4a::qsa_indexer_select_topk(
                                 stream,
@@ -3132,7 +3267,7 @@ impl BatchQwen4Engine {
                             sub_off += sub_len;
                         }
                     } else {
-                        q4a::qsa_indexer_score_paged(
+                        q4a::qsa_indexer_score_paged_mrope(
                             stream,
                             scratch.qsa_idx_q.dev_ptr(),
                             idx_w.q_norm.dev_ptr(),
@@ -3155,6 +3290,9 @@ impl BatchQwen4Engine {
                             sub_u32(batch_slots_ptr),
                             max_blocks,
                             block_scores_ptr,
+                            mrope_pos_3d,
+                            mrope_pos_len,
+                            slot_mrope_deltas,
                         )?;
                         q4a::qsa_indexer_select_topk(
                             stream,
@@ -3290,6 +3428,7 @@ impl BatchQwen4Engine {
         &mut self,
         slot: usize,
         tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
         start_pos: usize,
         chunk_size: usize,
         run_head: bool,
@@ -3324,6 +3463,11 @@ impl BatchQwen4Engine {
             .ensure_slot_writable(&self.stream, slot, start_pos, total_end)?;
         self.qsa_pool.sync_page_table_async(&self.stream)?;
 
+        if !vision_spans.is_empty() {
+            let (pos_3d, delta) = build_qwen4_mrope_positions(total_end, vision_spans);
+            self.set_slot_mrope_state(slot, &pos_3d, total_end, delta)?;
+        }
+
         let wall_start = Instant::now();
         let cfg = self.weights.config().clone();
         let max_moe_tok = (MOE_PREFILL_MAX_PAIRS / cfg.n_experts_used.max(1)).max(1);
@@ -3340,7 +3484,26 @@ impl BatchQwen4Engine {
             usize::MAX
         };
 
-        self.slot_history[slot].extend_from_slice(tokens);
+        let ple_mapped_buf: Option<Vec<u32>> = if !vision_spans.is_empty()
+            && tokens.iter().any(|&t| t == QWEN4_VIDEO_PAD_ID)
+        {
+            Some(
+                tokens
+                    .iter()
+                    .map(|&t| {
+                        if t == QWEN4_VIDEO_PAD_ID {
+                            cfg.ple_image_token_id
+                        } else {
+                            t
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let eff_tokens: &[u32] = ple_mapped_buf.as_deref().unwrap_or(tokens);
+        self.slot_history[slot].extend_from_slice(eff_tokens);
 
         let mut total_gpu_ms = 0.0f64;
         let mut first_token = 0u32;
@@ -3350,7 +3513,7 @@ impl BatchQwen4Engine {
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(eff_chunk);
             self.last_prefill_chunk_len = chunk_len;
-            let chunk = &tokens[offset..offset + chunk_len];
+            let chunk = &eff_tokens[offset..offset + chunk_len];
             let abs_pos = start_pos + offset;
             let is_last_chunk = offset + chunk_len == tokens.len();
             let end_pos = abs_pos + chunk_len - 1;
@@ -3447,14 +3610,16 @@ impl BatchQwen4Engine {
             };
 
             self.scratch.ev_start.record(&self.stream)?;
-            self.encode_layers(
+            self.encode_layers_with_mode(
                 chunk_len as u32,
                 Some((slot, abs_pos as u32)),
+                None,
                 attn_splits,
                 if use_sparse { 0 } else { chunk_len as u32 },
                 max_blocks,
                 scores_ptr,
                 top_ptr,
+                vision_spans,
             )?;
 
             if is_last_chunk && run_head {
@@ -3588,6 +3753,7 @@ impl BatchQwen4Engine {
             offset += chunk_len;
         }
 
+        self.mrope_pos_len = 0;
         self.slot_lens[slot] = total_end;
         let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
         let eff_gb_s = if total_gpu_ms > 0.0 {
@@ -3614,7 +3780,7 @@ impl BatchQwen4Engine {
         chunk_size: usize,
         sampling_mode: SamplingMode,
     ) -> Result<PrefillOutput> {
-        self.prefill_slot_internal(slot, tokens, 0, chunk_size, true, sampling_mode, None)
+        self.prefill_slot_internal(slot, tokens, &[], 0, chunk_size, true, sampling_mode, None)
     }
 
     pub fn prefill_slot_at(
@@ -3625,7 +3791,39 @@ impl BatchQwen4Engine {
         chunk_size: usize,
         sampling_mode: SamplingMode,
     ) -> Result<PrefillOutput> {
-        self.prefill_slot_internal(slot, tokens, start_pos, chunk_size, true, sampling_mode, None)
+        self.prefill_slot_internal(
+            slot,
+            tokens,
+            &[],
+            start_pos,
+            chunk_size,
+            true,
+            sampling_mode,
+            None,
+        )
+    }
+
+    /// Prefills a multimodal prompt (or post-prefix-cache suffix) into `slot` starting at
+    /// `start_pos` with Qwen4 ViT embeddings and exact 3D Interleaved M-RoPE (`sections = [11, 11, 10]`).
+    pub fn prefill_slot_vision_at(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        start_pos: usize,
+        chunk_size: usize,
+        sampling_mode: SamplingMode,
+    ) -> Result<PrefillOutput> {
+        self.prefill_slot_internal(
+            slot,
+            tokens,
+            vision_spans,
+            start_pos,
+            chunk_size,
+            true,
+            sampling_mode,
+            None,
+        )
     }
 
     /// Prefills a suffix into `slot` starting at `start_pos` WITHOUT running the LM Head (used for
@@ -3640,6 +3838,29 @@ impl BatchQwen4Engine {
         let _ = self.prefill_slot_internal(
             slot,
             tokens,
+            &[],
+            start_pos,
+            chunk_size,
+            false,
+            SamplingMode::Greedy,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Prefills a multimodal suffix into `slot` starting at `start_pos` WITHOUT running the LM Head.
+    pub fn prefill_slot_vision_no_head_at(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        start_pos: usize,
+        chunk_size: usize,
+    ) -> Result<()> {
+        let _ = self.prefill_slot_internal(
+            slot,
+            tokens,
+            vision_spans,
             start_pos,
             chunk_size,
             false,
@@ -3665,6 +3886,32 @@ impl BatchQwen4Engine {
         self.prefill_slot_internal(
             slot,
             tokens,
+            &[],
+            start_pos,
+            chunk_size,
+            true,
+            SamplingMode::Greedy,
+            Some((param, mask, hist_tokens)),
+        )
+    }
+
+    /// Multimodal variant of `prefill_slot_sampled_at` with Qwen4 ViT embeddings + 3D M-RoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_slot_vision_sampled_at(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        start_pos: usize,
+        chunk_size: usize,
+        param: Q4aSampleParam,
+        mask: Option<&[u32]>,
+        hist_tokens: &[u32],
+    ) -> Result<PrefillOutput> {
+        self.prefill_slot_internal(
+            slot,
+            tokens,
+            vision_spans,
             start_pos,
             chunk_size,
             true,
@@ -3975,6 +4222,7 @@ impl BatchQwen4Engine {
                 max_blocks,
                 scores_ptr,
                 top_ptr,
+                &[],
             )?;
 
             if capture_final_hidden {
@@ -4186,6 +4434,8 @@ impl BatchQwen4Engine {
         let mut specs_vec = Vec::with_capacity(n_req);
 
         // Phase 0: Prefix cache lookup + cold-leader shared rubric fill.
+        // For multimodal inputs, cap prefix matching/saving at the first visual token so the
+        // shared pure-text system rubric is 100% bit-exact reusable across all images & videos!
         for (i, inp) in inputs.iter().enumerate() {
             let slot = inp.slot;
             if inp.prompt.is_empty() {
@@ -4194,14 +4444,23 @@ impl BatchQwen4Engine {
                 )));
             }
             self.reset_slot(slot)?;
-            let mut cursor = self.match_prefix_cache(slot, inp.prompt)?;
+            let first_vision_tok = inp
+                .vision_spans
+                .iter()
+                .map(|s| s.token_offset)
+                .min()
+                .unwrap_or(inp.prompt.len())
+                .min(inp.prompt.len());
+            let mut cursor =
+                self.match_prefix_cache_up_to(slot, inp.prompt, first_vision_tok)?;
             cached_lens[i] = cursor;
 
             let safe_limit = if inp.allow_cascade && inp.rollback_tokens > 0 {
                 inp.prompt.len().saturating_sub(inp.rollback_tokens)
             } else {
                 inp.prompt.len().saturating_sub(1)
-            };
+            }
+            .min(first_vision_tok);
             let eff_anchor = inp.radix_anchor.min(safe_limit);
             if cursor == 0 && eff_anchor >= 32 && self.prefix_cache.is_enabled() {
                 self.prefill_slot_no_head_at(slot, &inp.prompt[..eff_anchor], 0, 1024)?;
@@ -4212,33 +4471,71 @@ impl BatchQwen4Engine {
             specs_vec.push(inp.spec);
         }
 
-        if n_req >= 2 && packed_prefill_enabled() {
-            // Phase 1 (cascade-enabled requests): pack all pre-rollback payloads into ONE ragged pass,
+        let any_vision = inputs.iter().any(|inp| !inp.vision_spans.is_empty());
+        let all_post_vision_text = inputs.iter().all(|inp| {
+            let vis_end = inp
+                .vision_spans
+                .iter()
+                .map(|s| s.token_offset + s.n_tokens)
+                .max()
+                .unwrap_or(0);
+            vis_end < inp.prompt.len()
+        });
+
+        if n_req >= 2 && packed_prefill_enabled() && (!any_vision || all_post_vision_text) {
+            // Phase 1: prefill multimodal segments (3D M-RoPE) and/or pre-rollback text payloads,
             // then snapshot `<0.05 ms` cascade backup for every cascade-enabled slot.
-            let mut stage1_reqs: Vec<(usize, &[u32], usize)> = Vec::new();
+            let mut stage1_text_reqs: Vec<(usize, &[u32], usize)> = Vec::new();
             let mut cascade_slots: Vec<usize> = Vec::new();
             for (i, inp) in inputs.iter().enumerate() {
-                if inp.allow_cascade
+                let is_cascade = inp.allow_cascade
                     && inp.rollback_tokens > 0
-                    && inp.rollback_tokens < inp.prompt.len()
-                {
-                    let split_at = inp.prompt.len() - inp.rollback_tokens;
+                    && inp.rollback_tokens < inp.prompt.len();
+                let split_at = if is_cascade {
+                    inp.prompt.len() - inp.rollback_tokens
+                } else {
+                    inp.vision_spans
+                        .iter()
+                        .map(|s| s.token_offset + s.n_tokens)
+                        .max()
+                        .unwrap_or(0)
+                };
+                if !inp.vision_spans.is_empty() {
                     if cursors[i] < split_at {
-                        stage1_reqs.push((inp.slot, &inp.prompt[cursors[i]..split_at], cursors[i]));
+                        self.prefill_slot_vision_no_head_at(
+                            inp.slot,
+                            &inp.prompt[cursors[i]..split_at],
+                            inp.vision_spans,
+                            cursors[i],
+                            1024,
+                        )?;
+                        cursors[i] = split_at;
+                    }
+                    if is_cascade {
+                        cascade_slots.push(inp.slot);
+                    }
+                } else if is_cascade {
+                    if cursors[i] < split_at {
+                        stage1_text_reqs.push((
+                            inp.slot,
+                            &inp.prompt[cursors[i]..split_at],
+                            cursors[i],
+                        ));
                         cursors[i] = split_at;
                     }
                     cascade_slots.push(inp.slot);
                 }
             }
-            if !stage1_reqs.is_empty() {
-                self.prefill_slots_packed_core(&stage1_reqs, 1024, false)?;
+            if !stage1_text_reqs.is_empty() {
+                self.prefill_slots_packed_core(&stage1_text_reqs, 1024, false)?;
             }
             for slot in cascade_slots {
                 self.save_cascade_backup(slot)?;
             }
 
-            // Phase 2: pack ALL `n_req` final suffixes into ONE ragged forward pass,
-            // writing every request's final hidden state directly into `decide_hidden_dev[i]`!
+            // Phase 2: pack ALL `n_req` pure-text trailing suffixes (e.g. `<think></think>`) into
+            // ONE ragged forward pass (using per-slot `slot_mrope_deltas[slot]`), writing every
+            // request's final hidden state directly into `decide_hidden_dev[i]`!
             let mut stage2_reqs: Vec<(usize, &[u32], usize)> = Vec::with_capacity(n_req);
             for (i, inp) in inputs.iter().enumerate() {
                 let c = cursors[i].min(inp.prompt.len().saturating_sub(1));
@@ -4246,7 +4543,7 @@ impl BatchQwen4Engine {
             }
             self.prefill_slots_packed_core(&stage2_reqs, 1024, true)?;
         } else {
-            // Single-request or BATCH_EXACT=1 serial path.
+            // Single-request or BATCH_EXACT=1 serial path (supports both text and multimodal!).
             for (i, inp) in inputs.iter().enumerate() {
                 let slot = inp.slot;
                 let mut cursor = cursors[i];
@@ -4256,18 +4553,38 @@ impl BatchQwen4Engine {
                 {
                     let split_at = inp.prompt.len() - inp.rollback_tokens;
                     if cursor < split_at {
-                        self.prefill_slot_no_head_at(
-                            slot,
-                            &inp.prompt[cursor..split_at],
-                            cursor,
-                            1024,
-                        )?;
+                        if !inp.vision_spans.is_empty() {
+                            self.prefill_slot_vision_no_head_at(
+                                slot,
+                                &inp.prompt[cursor..split_at],
+                                inp.vision_spans,
+                                cursor,
+                                1024,
+                            )?;
+                        } else {
+                            self.prefill_slot_no_head_at(
+                                slot,
+                                &inp.prompt[cursor..split_at],
+                                cursor,
+                                1024,
+                            )?;
+                        }
                         cursor = split_at;
                     }
                     self.save_cascade_backup(slot)?;
                     self.prefill_slot_no_head_at(slot, &inp.prompt[cursor..], cursor, 1024)?;
                 } else if cursor < inp.prompt.len() {
-                    self.prefill_slot_no_head_at(slot, &inp.prompt[cursor..], cursor, 1024)?;
+                    if !inp.vision_spans.is_empty() {
+                        self.prefill_slot_vision_no_head_at(
+                            slot,
+                            &inp.prompt[cursor..],
+                            inp.vision_spans,
+                            cursor,
+                            1024,
+                        )?;
+                    } else {
+                        self.prefill_slot_no_head_at(slot, &inp.prompt[cursor..], cursor, 1024)?;
+                    }
                 }
                 let last_chunk_len = self.last_prefill_chunk_len.max(1);
                 let src_last_cur =

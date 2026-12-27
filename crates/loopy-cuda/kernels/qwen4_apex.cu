@@ -71,6 +71,68 @@ __device__ __forceinline__ void q4a_apply_partial_imrope(
     }
 }
 
+// Official Qwen4 Interleaved 3D M-RoPE (sections = [11, 11, 10, 0], rope_dim = 64):
+//   j % 3 == 0 (11 pairs: 0,3,...,30) -> pos_t
+//   j % 3 == 1 (11 pairs: 1,4,...,31) -> pos_h
+//   j % 3 == 2 (10 pairs: 2,5,...,29) -> pos_w
+__device__ __forceinline__ void q4a_apply_partial_imrope_3d(
+    float* __restrict__ vec,
+    int32_t pos_t,
+    int32_t pos_h,
+    int32_t pos_w,
+    uint32_t rope_dim,
+    float rope_theta,
+    uint32_t tid,
+    uint32_t stride
+) {
+    const uint32_t half = rope_dim >> 1;
+    const float rope_dim_f = static_cast<float>(rope_dim);
+    const bool fast_1e7 = (rope_dim == 64u) && (rope_theta == 10000000.0f);
+    for (uint32_t j = tid; j < half; j += stride) {
+        const uint32_t m = j % 3u;
+        const float pos_f = static_cast<float>(m == 0u ? pos_t : (m == 1u ? pos_h : pos_w));
+        const float inv_freq = fast_1e7
+            ? kQ4aImropeInvFreq1e7[j]
+            : (1.0f / powf(rope_theta, 2.0f * static_cast<float>(j) / rope_dim_f));
+        float s, c;
+        sincosf(pos_f * inv_freq, &s, &c);
+        const float x0 = vec[j];
+        const float x1 = vec[j + half];
+        vec[j]        = x0 * c - x1 * s;
+        vec[j + half] = x0 * s + x1 * c;
+    }
+}
+
+__device__ __forceinline__ void q4a_apply_partial_imrope_dispatch(
+    float* __restrict__ vec,
+    uint32_t pos,
+    uint32_t slot,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    const int32_t* __restrict__ slot_mrope_deltas,
+    uint32_t rope_dim,
+    float rope_theta,
+    uint32_t tid,
+    uint32_t stride
+) {
+    if (mrope_pos_3d != nullptr && pos < mrope_pos_len) {
+        const size_t base = static_cast<size_t>(pos) * 3u;
+        q4a_apply_partial_imrope_3d(
+            vec,
+            __ldg(&mrope_pos_3d[base + 0u]),
+            __ldg(&mrope_pos_3d[base + 1u]),
+            __ldg(&mrope_pos_3d[base + 2u]),
+            rope_dim, rope_theta, tid, stride
+        );
+    } else {
+        const int32_t delta = (slot_mrope_deltas != nullptr) ? __ldg(&slot_mrope_deltas[slot]) : 0;
+        const int32_t eff = static_cast<int32_t>(pos) + delta;
+        q4a_apply_partial_imrope(
+            vec, static_cast<uint32_t>(eff > 0 ? eff : 0), rope_dim, rope_theta, tid, stride
+        );
+    }
+}
+
 __device__ __forceinline__ uint32_t q4a_resolve_pos(
     uint32_t tok,
     uint32_t imm_start_pos,
@@ -370,7 +432,10 @@ __global__ void q4a_qsa_kvwrite_paged_kernel(
     const uint32_t* __restrict__ batch_slots,
     float* __restrict__ q_out,
     float* __restrict__ gate_out,
-    uint32_t qkv_stride
+    uint32_t qkv_stride,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    const int32_t* __restrict__ slot_mrope_deltas
 ) {
     LOOPY_PDL_ENTRY();
     __shared__ float smem_head[512];
@@ -381,6 +446,7 @@ __global__ void q4a_qsa_kvwrite_paged_kernel(
     if (tok >= n_tok || head_dim > 512u) return;
 
     const uint32_t pos = q4a_resolve_pos(tok, imm_start_pos, state, indirect_pos, batch_pos);
+    const uint32_t slot = q4a_resolve_slot(tok, imm_slot, batch_slots);
     const uint32_t rope_pos = ((indirect_pos == 4 || indirect_pos == 5) && tok == 2u) ? (pos - 1u) : pos;
     const size_t q_row_stride = (qkv_stride != 0u) ? static_cast<size_t>(qkv_stride) : static_cast<size_t>(n_heads) * (2u * head_dim);
     const size_t kv_row_stride = (qkv_stride != 0u) ? static_cast<size_t>(qkv_stride) : static_cast<size_t>(n_kv) * head_dim;
@@ -406,7 +472,10 @@ __global__ void q4a_qsa_kvwrite_paged_kernel(
             }
         }
         __syncthreads();
-        q4a_apply_partial_imrope(smem_head, rope_pos, rope_dim, rope_theta, threadIdx.x, blockDim.x);
+        q4a_apply_partial_imrope_dispatch(
+            smem_head, rope_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+            rope_dim, rope_theta, threadIdx.x, blockDim.x
+        );
         __syncthreads();
         for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
             q_dst[i] = smem_head[i];
@@ -415,7 +484,6 @@ __global__ void q4a_qsa_kvwrite_paged_kernel(
         const uint32_t kvh = kv_only ? h_all : (h_all - n_heads);
         if (kvh >= n_kv) return;
 
-        const uint32_t slot = q4a_resolve_slot(tok, imm_slot, batch_slots);
         const size_t phys_tok = q4a_phys_tok_idx(page_table, max_pages, slot, pos);
         const size_t row_idx = phys_tok * n_kv + kvh;
 
@@ -444,7 +512,10 @@ __global__ void q4a_qsa_kvwrite_paged_kernel(
             }
         }
         __syncthreads();
-        q4a_apply_partial_imrope(smem_head, rope_pos, rope_dim, rope_theta, threadIdx.x, blockDim.x);
+        q4a_apply_partial_imrope_dispatch(
+            smem_head, rope_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+            rope_dim, rope_theta, threadIdx.x, blockDim.x
+        );
         __syncthreads();
         q4a_store_kv_row<KV_FMT>(smem_head, kv_k_data, kv_k_scales, row_idx, head_dim);
     }
@@ -474,7 +545,10 @@ __global__ void q4a_qsa_indexer_update_ring_kernel(
     const DeviceStepState* __restrict__ state,
     int indirect_pos,
     const uint32_t* __restrict__ batch_pos,
-    const uint32_t* __restrict__ batch_slots
+    const uint32_t* __restrict__ batch_slots,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    const int32_t* __restrict__ slot_mrope_deltas
 ) {
     LOOPY_PDL_ENTRY();
     __shared__ float smem_k[256];
@@ -518,7 +592,10 @@ __global__ void q4a_qsa_indexer_update_ring_kernel(
                 smem_k[i] = smem_k[i] * inv * __ldg(&indexer_k_norm[i]);
             }
             __syncthreads();
-            q4a_apply_partial_imrope(smem_k, blk_start_pos, rope_dim, rope_theta, threadIdx.x, blockDim.x);
+            q4a_apply_partial_imrope_dispatch(
+                smem_k, blk_start_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+                rope_dim, rope_theta, threadIdx.x, blockDim.x
+            );
             __syncthreads();
             const size_t phys_blk = q4a_phys_kpool_blk_idx(page_table, max_pages, slot, b);
             for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
@@ -548,7 +625,10 @@ __global__ void q4a_qsa_indexer_prefill_pool_kernel(
     uint32_t rope_dim,
     float rope_theta,
     float eps,
-    uint32_t first_blk
+    uint32_t first_blk,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    const int32_t* __restrict__ slot_mrope_deltas
 ) {
     LOOPY_PDL_ENTRY();
     __shared__ float smem_k[256];
@@ -583,7 +663,10 @@ __global__ void q4a_qsa_indexer_prefill_pool_kernel(
         smem_k[i] = smem_k[i] * inv * __ldg(&indexer_k_norm[i]);
     }
     __syncthreads();
-    q4a_apply_partial_imrope(smem_k, blk_start, rope_dim, rope_theta, threadIdx.x, blockDim.x);
+    q4a_apply_partial_imrope_dispatch(
+        smem_k, blk_start, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+        rope_dim, rope_theta, threadIdx.x, blockDim.x
+    );
     __syncthreads();
     const size_t phys_blk = q4a_phys_kpool_blk_idx(page_table, max_pages, slot, b);
     for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
@@ -638,7 +721,10 @@ __global__ void q4a_qsa_indexer_score_paged_fp16_kernel(
     const uint32_t* __restrict__ batch_pos,
     const uint32_t* __restrict__ batch_slots,
     uint32_t max_blocks,
-    float* __restrict__ block_scores
+    float* __restrict__ block_scores,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    const int32_t* __restrict__ slot_mrope_deltas
 ) {
     LOOPY_PDL_ENTRY();
     alignas(16) __shared__ float smem_q[8][256];
@@ -651,6 +737,7 @@ __global__ void q4a_qsa_indexer_score_paged_fp16_kernel(
     const uint32_t base_pos = q4a_resolve_pos(0u, imm_start_pos, state, indirect_pos, batch_pos);
     const uint32_t pos = is_tree3_b ? (base_pos + 1u)
         : q4a_resolve_pos(tok, imm_start_pos, state, indirect_pos, batch_pos);
+    const uint32_t slot = q4a_resolve_slot(tok, imm_slot, batch_slots);
     const uint32_t L = pos + 1u;
     const uint32_t n_complete = L / kpool;
     const uint32_t eff_complete = (n_complete < max_blocks) ? n_complete : max_blocks;
@@ -671,7 +758,10 @@ __global__ void q4a_qsa_indexer_score_paged_fp16_kernel(
             smem_q[h][i] = smem_q[h][i] * inv * __ldg(&indexer_q_norm[i]);
         }
         __syncthreads();
-        q4a_apply_partial_imrope(smem_q[h], pos, rope_dim, rope_theta, threadIdx.x, blockDim.x);
+        q4a_apply_partial_imrope_dispatch(
+            smem_q[h], pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+            rope_dim, rope_theta, threadIdx.x, blockDim.x
+        );
         __syncthreads();
     }
 
@@ -680,7 +770,6 @@ __global__ void q4a_qsa_indexer_score_paged_fp16_kernel(
     const uint32_t n_warps = blockDim.x >> 5;
     const uint32_t global_warp = blockIdx.x * n_warps + warp;
     const uint32_t total_warps = gridDim.x * n_warps;
-    const uint32_t slot = q4a_resolve_slot(tok, imm_slot, batch_slots);
     const float inv_sqrt_d = rsqrtf(static_cast<float>(indexer_head_dim));
     float* dst_scores = block_scores + static_cast<size_t>(tok) * max_blocks;
 
@@ -747,7 +836,10 @@ __global__ void __launch_bounds__(256) q4a_qsa_indexer_score_paged_tc_kernel(
     uint32_t imm_start_pos,
     const uint32_t* __restrict__ batch_pos,
     uint32_t max_blocks,
-    float* __restrict__ block_scores
+    float* __restrict__ block_scores,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    const int32_t* __restrict__ slot_mrope_deltas
 ) {
 #if __CUDA_ARCH__ >= 800
     LOOPY_PDL_ENTRY();
@@ -823,7 +915,10 @@ __global__ void __launch_bounds__(256) q4a_qsa_indexer_score_paged_tc_kernel(
                 smem_qf[warp][i] = smem_qf[warp][i] * inv * __ldg(&indexer_q_norm[i]);
             }
             __syncwarp();
-            q4a_apply_partial_imrope(smem_qf[warp], smem_pos[m], rope_dim, rope_theta, lane, 32u);
+            q4a_apply_partial_imrope_dispatch(
+                smem_qf[warp], smem_pos[m], imm_slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+                rope_dim, rope_theta, lane, 32u
+            );
             __syncwarp();
             #pragma unroll
             for (uint32_t it = 0u; it < 4u; ++it) {
@@ -2933,7 +3028,8 @@ __global__ void __launch_bounds__(128) q4a_qsa_indexer_update_ragged_kernel(
     uint32_t kpool,
     uint32_t rope_dim,
     float rope_theta,
-    float eps
+    float eps,
+    const int32_t* __restrict__ slot_mrope_deltas
 ) {
     LOOPY_PDL_ENTRY();
     __shared__ float smem_k[256];
@@ -2980,7 +3076,10 @@ __global__ void __launch_bounds__(128) q4a_qsa_indexer_update_ragged_kernel(
                 smem_k[i] = smem_k[i] * inv * __ldg(&indexer_k_norm[i]);
             }
             __syncthreads();
-            q4a_apply_partial_imrope(smem_k, blk_start, rope_dim, rope_theta, threadIdx.x, blockDim.x);
+            q4a_apply_partial_imrope_dispatch(
+                smem_k, blk_start, slot, nullptr, 0u, slot_mrope_deltas,
+                rope_dim, rope_theta, threadIdx.x, blockDim.x
+            );
             __syncthreads();
             const size_t phys_blk = q4a_phys_kpool_blk_idx(page_table, max_pages, slot, b);
             for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
@@ -3144,7 +3243,8 @@ int32_t loopy_cuda_q4a_qsa_kvwrite_paged(
     uint32_t n_tok, uint32_t n_heads, uint32_t n_kv, uint32_t head_dim,
     uint32_t rope_dim, float rope_theta, float eps, uint32_t imm_start_pos,
     uint64_t state, int32_t indirect_pos, uint64_t batch_pos, uint64_t batch_slots,
-    uint64_t q_out, uint64_t gate_out, uint32_t qkv_stride
+    uint64_t q_out, uint64_t gate_out, uint32_t qkv_stride,
+    uint64_t mrope_pos_3d, uint32_t mrope_pos_len, uint64_t slot_mrope_deltas
 ) {
     const bool has_q = (q_full != 0ULL);
     const bool has_kv = (k_in != 0ULL && v_in != 0ULL);
@@ -3176,7 +3276,10 @@ int32_t loopy_cuda_q4a_qsa_kvwrite_paged(
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(batch_slots)),
             reinterpret_cast<float*>(static_cast<uintptr_t>(q_out)),
             reinterpret_cast<float*>(static_cast<uintptr_t>(gate_out)),
-            qkv_stride
+            qkv_stride,
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(mrope_pos_3d)),
+            mrope_pos_len,
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(slot_mrope_deltas))
         );
     };
     if (kv_fmt == Q4A_KV_FMT_FP8_64) launch(q4a_qsa_kvwrite_paged_kernel<Q4A_KV_FMT_FP8_64>);
@@ -3190,7 +3293,8 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_paged(
     uint64_t k_raw_ring, uint64_t k_pool_pages, uint64_t page_table, uint32_t max_pages,
     uint32_t imm_slot, uint32_t n_tok, uint32_t indexer_head_dim, uint32_t kpool,
     uint32_t rope_dim, float rope_theta, float eps, uint32_t imm_start_pos,
-    uint64_t state, int32_t indirect_pos, uint64_t batch_pos, uint64_t batch_slots
+    uint64_t state, int32_t indirect_pos, uint64_t batch_pos, uint64_t batch_slots,
+    uint64_t mrope_pos_3d, uint32_t mrope_pos_len, uint64_t slot_mrope_deltas
 ) {
     if (n_tok == 0u || indexer_head_dim == 0u || kpool == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
@@ -3207,7 +3311,10 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_paged(
             reinterpret_cast<const DeviceStepState*>(static_cast<uintptr_t>(state)),
             indirect_pos,
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(batch_pos)),
-            reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(batch_slots))
+            reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(batch_slots)),
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(mrope_pos_3d)),
+            mrope_pos_len,
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(slot_mrope_deltas))
         );
         return static_cast<int32_t>(cudaGetLastError());
     }
@@ -3224,7 +3331,10 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_paged(
             reinterpret_cast<__half*>(static_cast<uintptr_t>(k_pool_pages)),
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(page_table)),
             max_pages, imm_slot, imm_start_pos, n_tok, indexer_head_dim, kpool,
-            rope_dim, rope_theta, eps, first_blk
+            rope_dim, rope_theta, eps, first_blk,
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(mrope_pos_3d)),
+            mrope_pos_len,
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(slot_mrope_deltas))
         );
     }
     const uint32_t tail_count = (n_tok < Q4A_KRAW_RING_CAP) ? n_tok : Q4A_KRAW_RING_CAP;
@@ -3242,7 +3352,8 @@ int32_t loopy_cuda_q4a_qsa_indexer_score_paged(
     uint32_t n_tok, uint32_t indexer_n_heads, uint32_t indexer_head_dim,
     uint32_t kpool, uint32_t n_top_pool, uint32_t rope_dim, float rope_theta, float eps,
     uint32_t imm_start_pos, uint64_t state, int32_t indirect_pos,
-    uint64_t batch_pos, uint64_t batch_slots, uint32_t max_blocks, uint64_t block_scores
+    uint64_t batch_pos, uint64_t batch_slots, uint32_t max_blocks, uint64_t block_scores,
+    uint64_t mrope_pos_3d, uint32_t mrope_pos_len, uint64_t slot_mrope_deltas
 ) {
     if (n_tok == 0u || indexer_n_heads == 0u || kpool == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
@@ -3271,7 +3382,10 @@ int32_t loopy_cuda_q4a_qsa_indexer_score_paged(
             rope_dim, rope_theta, eps, imm_start_pos,
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(batch_pos)),
             max_blocks,
-            reinterpret_cast<float*>(static_cast<uintptr_t>(block_scores))
+            reinterpret_cast<float*>(static_cast<uintptr_t>(block_scores)),
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(mrope_pos_3d)),
+            mrope_pos_len,
+            reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(slot_mrope_deltas))
         );
         return static_cast<int32_t>(cudaGetLastError());
     }
@@ -3294,7 +3408,10 @@ int32_t loopy_cuda_q4a_qsa_indexer_score_paged(
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(batch_pos)),
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(batch_slots)),
         max_blocks,
-        reinterpret_cast<float*>(static_cast<uintptr_t>(block_scores))
+        reinterpret_cast<float*>(static_cast<uintptr_t>(block_scores)),
+        reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(mrope_pos_3d)),
+        mrope_pos_len,
+        reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(slot_mrope_deltas))
     );
     return static_cast<int32_t>(cudaGetLastError());
 }
@@ -3768,7 +3885,8 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
     uint64_t stream, uint64_t k_raw_in, uint64_t indexer_k_norm,
     uint64_t k_raw_ring, uint64_t k_pool_pages, uint64_t page_table, uint32_t max_pages,
     uint64_t seg_slots, uint64_t seg_offsets, uint64_t seg_start_pos, uint32_t n_segs,
-    uint32_t indexer_head_dim, uint32_t kpool, uint32_t rope_dim, float rope_theta, float eps
+    uint32_t indexer_head_dim, uint32_t kpool, uint32_t rope_dim, float rope_theta, float eps,
+    uint64_t slot_mrope_deltas
 ) {
     if (n_segs == 0u || kpool == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
@@ -3782,7 +3900,8 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_slots)),
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_offsets)),
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_start_pos)),
-        n_segs, indexer_head_dim, kpool, rope_dim, rope_theta, eps
+        n_segs, indexer_head_dim, kpool, rope_dim, rope_theta, eps,
+        reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(slot_mrope_deltas))
     );
     return static_cast<int32_t>(cudaGetLastError());
 }

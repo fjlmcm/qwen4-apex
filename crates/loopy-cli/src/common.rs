@@ -12,10 +12,11 @@ use loopy_engine::MetalQwen4Engine as Qwen4EngineImpl;
 use loopy_engine::{DSparkWeights, Inkling2Weights, MetalDSparkDrafter, MetalInkling2Engine};
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
-    dspark_policy_from_env_with, generate_dspark, generate_qwen4_dflash2, warmup_dspark,
-    warmup_qwen4_dflash2, CudaDSparkDrafter, CudaInkling2Engine, CudaQwen4DFlash2Drafter,
-    CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, GenerationOutput, Inkling2RepackMode,
-    Inkling2Weights, Q4DFlashOptions, Q4DFlashRunStats,
+    dspark_policy_from_env_with, generate_dspark, generate_qwen4_dflash2,
+    generate_qwen4_dflash2_with_vision, warmup_dspark, warmup_qwen4_dflash2, CudaDSparkDrafter,
+    CudaInkling2Engine, CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions,
+    DSparkRunStats, GenerationOutput, Inkling2RepackMode, Inkling2Weights, Q4DFlashOptions,
+    Q4DFlashRunStats, Qwen4ImageSpan,
 };
 #[cfg(target_os = "macos")]
 use loopy_engine::GenerationOutput;
@@ -535,17 +536,95 @@ pub fn qwen4_generate<F>(
 where
     F: FnMut(&[u32]) -> bool,
 {
+    qwen4_generate_with_vision(engine, dflash, last_dflash, prompt_tokens, &[], cfg, on_tokens)
+}
+
+/// Multimodal variant of `qwen4_generate`, routing visual spans + 3D M-RoPE through DFlash2 or MTP.
+#[cfg(not(target_os = "macos"))]
+pub fn qwen4_generate_with_vision<F>(
+    engine: &mut CudaQwen4Engine,
+    dflash: &mut Option<CudaQwen4DFlash2Drafter>,
+    last_dflash: &mut Option<Q4DFlashRunStats>,
+    prompt_tokens: &[u32],
+    vision_spans: &[Qwen4ImageSpan],
+    cfg: &GenerateConfig,
+    on_tokens: F,
+) -> anyhow::Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
     *last_dflash = None;
     if matches!(cfg.spec_mode, SpecMode::Auto | SpecMode::Mtp { .. }) {
         if let Some(drafter) = dflash.as_mut() {
             let mut stats = Q4DFlashRunStats::default();
-            let out =
-                generate_qwen4_dflash2(engine, drafter, prompt_tokens, cfg, &mut stats, on_tokens)?;
+            let out = if vision_spans.is_empty() {
+                generate_qwen4_dflash2(engine, drafter, prompt_tokens, cfg, &mut stats, on_tokens)?
+            } else {
+                generate_qwen4_dflash2_with_vision(
+                    engine,
+                    drafter,
+                    prompt_tokens,
+                    vision_spans,
+                    cfg,
+                    &mut stats,
+                    on_tokens,
+                )?
+            };
             *last_dflash = Some(stats);
             return Ok(out);
         }
     }
-    Ok(engine.generate_with_callback(prompt_tokens, cfg, on_tokens)?)
+    if vision_spans.is_empty() {
+        Ok(engine.generate_with_callback(prompt_tokens, cfg, on_tokens)?)
+    } else {
+        Ok(engine.generate_with_vision_callback(prompt_tokens, vision_spans, cfg, on_tokens)?)
+    }
+}
+
+/// Resolves the Qwen4 multimodal vision projector GGUF (`--mmproj`, `LOOPY_QWEN4_MMPROJ`,
+/// or sibling `mmproj-BF16.gguf` / `mmproj-F16.gguf` beside the model or its parent directory).
+#[cfg(not(target_os = "macos"))]
+pub fn resolve_qwen4_mmproj(model: &Path, mmproj: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Some(p) = mmproj {
+        return crate::models::resolve_model_arg(p)
+            .ok()
+            .or_else(|| Some(p.to_path_buf()));
+    }
+    if let Ok(env_p) = std::env::var("LOOPY_QWEN4_MMPROJ") {
+        let trimmed = env_p.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "0" | "false"
+        ) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    let names = [
+        "mmproj-BF16.gguf",
+        "mmproj-F16.gguf",
+        "mmproj-F32.gguf",
+        "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        "mmproj-Qwen4-35B-A3B-F16.gguf",
+    ];
+    let mut dirs: Vec<&Path> = Vec::new();
+    if let Some(d) = model.parent() {
+        dirs.push(d);
+        if let Some(p) = d.parent() {
+            dirs.push(p);
+        }
+    }
+    for dir in dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 /// Loaded Metal runtime for Inkling 2 (`inkling2`, `inkling2_loop`).

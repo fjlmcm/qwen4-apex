@@ -214,7 +214,11 @@ pub(super) fn chat(req: &ChatCompletionRequest, arch: ModelArch) -> Result<(), P
         }
         match &msg.content {
             None if !calls.is_empty() => {}
-            Some(value) if text_or_glimmer_media(value, arch == ModelArch::Glimmer) => {}
+            Some(value)
+                if text_or_glimmer_media(
+                    value,
+                    matches!(arch, ModelArch::Glimmer | ModelArch::Qwen4),
+                ) => {}
             _ => {
                 return Err(Problem::invalid(
                     "messages",
@@ -305,6 +309,9 @@ pub(super) fn messages(req: &AnthropicMessagesRequest, arch: ModelArch) -> Resul
                 {
                     tools_supported(arch, true)?
                 }
+                ("user", Some("image"))
+                    if matches!(arch, ModelArch::Glimmer | ModelArch::Qwen4)
+                        && block["source"].is_object() => {}
                 ("user", Some("tool_result"))
                     if named(&block["tool_use_id"]) && block.get("content").is_none_or(text) =>
                 {

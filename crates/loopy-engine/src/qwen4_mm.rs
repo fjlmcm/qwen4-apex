@@ -1,0 +1,282 @@
+//! Platform-independent Qwen4-35B-A3B Multimodal Vision & Video preprocessing, layout math,
+//! 3D Interleaved M-RoPE (`sections = [11, 11, 10]`) coordinate generation, and span types.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use image::ImageReader;
+
+use crate::error::{EngineError, Result};
+use crate::glimmer_mm::GlimmerTemporalPair;
+
+pub const QWEN4_PATCH_SIZE: u32 = 16;
+pub const QWEN4_MERGE_SIZE: u32 = 2;
+pub const QWEN4_SPATIAL_FACTOR: u32 = QWEN4_PATCH_SIZE * QWEN4_MERGE_SIZE; // 32
+pub const QWEN4_POS_GRID: u32 = 48; // 48 x 48 = 2304
+pub const QWEN4_MAX_IMAGE_TOKENS: u32 = 4096;
+pub const QWEN4_DEFAULT_VIDEO_FRAME_TOKENS: u32 = 256;
+
+pub const QWEN4_VISION_START_ID: u32 = 248_053;
+pub const QWEN4_VISION_END_ID: u32 = 248_054;
+pub const QWEN4_IMAGE_PAD_ID: u32 = 248_056;
+pub const QWEN4_VIDEO_PAD_ID: u32 = 248_057;
+
+/// Effective max merged image tokens (`LOOPY_QWEN4_MAX_IMAGE_TOKENS`, default 2048 on >=28 GiB
+/// GPUs and 1024 on smaller GPUs, clamped to `[64, 4096]`).
+pub fn default_qwen4_max_image_tokens() -> u32 {
+    if let Some(v) = std::env::var("LOOPY_QWEN4_MAX_IMAGE_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        return v.clamp(64, QWEN4_MAX_IMAGE_TOKENS);
+    }
+    2048
+}
+
+/// Effective max merged tokens per 2-frame video temporal group (`LOOPY_QWEN4_MAX_VIDEO_FRAME_TOKENS`).
+pub fn default_qwen4_max_video_frame_tokens() -> u32 {
+    if let Some(v) = std::env::var("LOOPY_QWEN4_MAX_VIDEO_FRAME_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        return v.clamp(16, default_qwen4_max_image_tokens());
+    }
+    QWEN4_DEFAULT_VIDEO_FRAME_TOKENS
+}
+
+/// Smart-resizes `(orig_h, orig_w)` to multiples of `factor` (`32` = `patch_size 16 * merge 2`)
+/// such that `(target_h / factor) * (target_w / factor) <= max_tokens` while preserving aspect ratio.
+pub fn qwen4_smart_resize(orig_h: u32, orig_w: u32, max_tokens: u32) -> (u32, u32) {
+    let factor = QWEN4_SPATIAL_FACTOR as f64;
+    let min_pixels = (QWEN4_SPATIAL_FACTOR as f64 * QWEN4_SPATIAL_FACTOR as f64) * 4.0;
+    let max_pixels = (max_tokens.max(1) as f64) * factor * factor;
+
+    let mut h = orig_h.max(1) as f64;
+    let mut w = orig_w.max(1) as f64;
+    let mut h_bar = ((h / factor).round().max(1.0)) * factor;
+    let mut w_bar = ((w / factor).round().max(1.0)) * factor;
+
+    if h_bar * w_bar > max_pixels {
+        let beta = ((h * w) / max_pixels).sqrt();
+        h_bar = ((h / beta / factor).floor().max(1.0)) * factor;
+        w_bar = ((w / beta / factor).floor().max(1.0)) * factor;
+    } else if h_bar * w_bar < min_pixels {
+        let beta = (min_pixels / (h * w)).sqrt();
+        h_bar = ((h * beta / factor).ceil().max(1.0)) * factor;
+        w_bar = ((w * beta / factor).ceil().max(1.0)) * factor;
+    }
+    while (h_bar / factor) * (w_bar / factor) > max_tokens.max(1) as f64 {
+        if h_bar >= w_bar && h_bar > factor {
+            h_bar -= factor;
+        } else if w_bar > factor {
+            w_bar -= factor;
+        } else {
+            break;
+        }
+    }
+    h = h_bar.max(factor);
+    w = w_bar.max(factor);
+    (h as u32, w as u32)
+}
+
+/// Inspects compressed image header without full pixel decode, returning
+/// `(orig_h, orig_w, grid_h, grid_w, ph, pw, n_merged)`.
+pub fn inspect_qwen4_image_tokens(
+    image_bytes: &[u8],
+    max_image_tokens: u32,
+) -> Result<(u32, u32, u32, u32, u32, u32, usize)> {
+    let reader = ImageReader::new(Cursor::new(image_bytes))
+        .with_guessed_format()
+        .map_err(|e| EngineError::InvalidArgument(format!("failed to read image header: {e}")))?;
+    let (orig_w, orig_h) = reader
+        .into_dimensions()
+        .map_err(|e| EngineError::InvalidArgument(format!("failed to parse image dimensions: {e}")))?;
+    if orig_w == 0 || orig_h == 0 {
+        return Err(EngineError::InvalidArgument(
+            "image has zero width or height".into(),
+        ));
+    }
+    let (target_h, target_w) = qwen4_smart_resize(orig_h, orig_w, max_image_tokens);
+    let grid_h = target_h / QWEN4_PATCH_SIZE;
+    let grid_w = target_w / QWEN4_PATCH_SIZE;
+    let ph = grid_h / QWEN4_MERGE_SIZE;
+    let pw = grid_w / QWEN4_MERGE_SIZE;
+    Ok((orig_h, orig_w, grid_h, grid_w, ph, pw, (ph * pw) as usize))
+}
+
+/// Computes Qwen4 target patch grid `(grid_h, grid_w, ph, pw, n_merged)` for a video frame pair.
+pub fn inspect_qwen4_video_frame_tokens(
+    orig_h: u32,
+    orig_w: u32,
+    max_frame_tokens: u32,
+) -> (u32, u32, u32, u32, usize) {
+    let (target_h, target_w) = qwen4_smart_resize(orig_h, orig_w, max_frame_tokens);
+    let grid_h = target_h / QWEN4_PATCH_SIZE;
+    let grid_w = target_w / QWEN4_PATCH_SIZE;
+    let ph = grid_h / QWEN4_MERGE_SIZE;
+    let pw = grid_w / QWEN4_MERGE_SIZE;
+    (grid_h, grid_w, ph, pw, (ph * pw) as usize)
+}
+
+/// Decoded raw RGB8 image + Qwen4 target patch grid for GPU bicubic resize & ViT encoding.
+#[derive(Clone, Debug)]
+pub struct Qwen4DecodedRgb {
+    pub rgb: Vec<u8>,
+    pub orig_h: u32,
+    pub orig_w: u32,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    pub ph: u32,
+    pub pw: u32,
+    pub n_merged: usize,
+}
+
+pub fn decode_qwen4_rgb(image_bytes: &[u8], max_image_tokens: u32) -> Result<Qwen4DecodedRgb> {
+    let img = image::load_from_memory(image_bytes)
+        .map_err(|e| EngineError::InvalidArgument(format!("failed to decode image: {e}")))?;
+    let rgb_img = img.to_rgb8();
+    let (orig_w, orig_h) = rgb_img.dimensions();
+    let (target_h, target_w) = qwen4_smart_resize(orig_h, orig_w, max_image_tokens);
+    let grid_h = target_h / QWEN4_PATCH_SIZE;
+    let grid_w = target_w / QWEN4_PATCH_SIZE;
+    let ph = grid_h / QWEN4_MERGE_SIZE;
+    let pw = grid_w / QWEN4_MERGE_SIZE;
+    Ok(Qwen4DecodedRgb {
+        rgb: rgb_img.into_raw(),
+        orig_h,
+        orig_w,
+        grid_h,
+        grid_w,
+        ph,
+        pw,
+        n_merged: (ph * pw) as usize,
+    })
+}
+
+/// Raw (unencoded) image or 2-frame video temporal-group span attached to a Qwen4 prompt.
+#[derive(Clone, Debug)]
+pub struct Qwen4RawMedia {
+    /// Index in `prompt_tokens` where the `n_merged` `<|image_pad|>` or `<|video_pad|>` tokens start.
+    pub token_offset: usize,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    pub ph: u32,
+    pub pw: u32,
+    pub n_merged: usize,
+    /// Original compressed image bytes when `temporal_pair` is `None`.
+    pub bytes: Arc<Vec<u8>>,
+    /// Pre-decoded 2-frame RGB8 temporal pair for video groups (`rgb_t0`, `rgb_t1`, `orig_h`, `orig_w`).
+    pub temporal_pair: Option<Arc<GlimmerTemporalPair>>,
+}
+
+/// GPU-encoded Qwen4 visual embedding span (`[n_tokens * llm_dim]` F32, already projected via `mm.2`).
+#[derive(Clone, Debug)]
+pub struct Qwen4ImageSpan {
+    /// Index in `prompt_tokens` where the `n_tokens` visual pad tokens start.
+    pub token_offset: usize,
+    /// Number of merged visual tokens (`ph * pw == embeds.len() / llm_dim`).
+    pub n_tokens: usize,
+    /// Post-merge height (`grid_h / 2`) for 3D Interleaved M-RoPE.
+    pub ph: u32,
+    /// Post-merge width (`grid_w / 2`) for 3D Interleaved M-RoPE.
+    pub pw: u32,
+    /// Flattened `[n_tokens, llm_dim]` F32 embeddings.
+    pub embeds: Arc<Vec<f32>>,
+}
+
+/// Builds official Qwen3-VL / Qwen4 3D Interleaved M-RoPE coordinates `[prompt_len * 3]`
+/// (`[pt, ph, pw]` per token) and returns `(pos_3d, mrope_delta)` where
+/// `mrope_delta = final_mrope_pos - prompt_len` (`<= 0`) so every subsequent generated token at
+/// KV index `p >= prompt_len` has scalar 1D position `p + mrope_delta`.
+pub fn build_qwen4_mrope_positions(
+    prompt_len: usize,
+    spans: &[Qwen4ImageSpan],
+) -> (Vec<i32>, i32) {
+    let mut pos_3d = vec![0i32; prompt_len * 3];
+    let mut sorted: Vec<&Qwen4ImageSpan> = spans.iter().collect();
+    sorted.sort_by_key(|s| s.token_offset);
+
+    let mut cur_tok = 0usize;
+    let mut mrope_pos = 0i32;
+
+    for sp in sorted {
+        let start = sp.token_offset.min(prompt_len);
+        let end = (sp.token_offset + sp.n_tokens).min(prompt_len);
+        while cur_tok < start {
+            pos_3d[cur_tok * 3] = mrope_pos;
+            pos_3d[cur_tok * 3 + 1] = mrope_pos;
+            pos_3d[cur_tok * 3 + 2] = mrope_pos;
+            cur_tok += 1;
+            mrope_pos += 1;
+        }
+        let base = mrope_pos;
+        let pw = sp.pw.max(1) as usize;
+        let ph = sp.ph.max(1) as i32;
+        for local in 0..(end - start) {
+            let t_idx = start + local;
+            let y = (local / pw) as i32;
+            let x = (local % pw) as i32;
+            pos_3d[t_idx * 3] = base;
+            pos_3d[t_idx * 3 + 1] = base + y;
+            pos_3d[t_idx * 3 + 2] = base + x;
+        }
+        cur_tok = end;
+        mrope_pos = base + ph.max(pw as i32);
+    }
+
+    while cur_tok < prompt_len {
+        pos_3d[cur_tok * 3] = mrope_pos;
+        pos_3d[cur_tok * 3 + 1] = mrope_pos;
+        pos_3d[cur_tok * 3 + 2] = mrope_pos;
+        cur_tok += 1;
+        mrope_pos += 1;
+    }
+
+    let delta = mrope_pos - prompt_len as i32;
+    (pos_3d, delta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_smart_resize_multiples_of_32() {
+        let (h, w) = qwen4_smart_resize(1080, 1920, 2048);
+        assert_eq!(h % 32, 0);
+        assert_eq!(w % 32, 0);
+        assert!((h / 32) * (w / 32) <= 2048);
+
+        let (h2, w2) = qwen4_smart_resize(4000, 3000, 256);
+        assert_eq!(h2 % 32, 0);
+        assert_eq!(w2 % 32, 0);
+        assert!((h2 / 32) * (w2 / 32) <= 256);
+    }
+
+    #[test]
+    fn test_build_mrope_positions_single_image() {
+        // 3 text tokens, then 2x3=6 image tokens, then 2 text tokens (total 11 tokens).
+        let span = Qwen4ImageSpan {
+            token_offset: 3,
+            n_tokens: 6,
+            ph: 2,
+            pw: 3,
+            embeds: Arc::new(Vec::new()),
+        };
+        let (pos, delta) = build_qwen4_mrope_positions(11, &[span]);
+        // Text 0..3 -> (0,0,0), (1,1,1), (2,2,2)
+        assert_eq!(&pos[0..9], &[0, 0, 0, 1, 1, 1, 2, 2, 2]);
+        // Image 3..9 -> base=3, (3, 3+y, 3+x) for y in 0..2, x in 0..3
+        assert_eq!(
+            &pos[9..27],
+            &[
+                3, 3, 3, 3, 3, 4, 3, 3, 5,
+                3, 4, 3, 3, 4, 4, 3, 4, 5,
+            ]
+        );
+        // Next text starts at 3 + max(2, 3) = 6 -> (6,6,6), (7,7,7)
+        assert_eq!(&pos[27..33], &[6, 6, 6, 7, 7, 7]);
+        // final_mrope_pos = 8, prompt_len = 11 -> delta = -3
+        assert_eq!(delta, -3);
+    }
+}

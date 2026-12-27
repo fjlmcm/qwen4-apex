@@ -1,10 +1,11 @@
-# Qwen4-Apex v0.1.0 — Architecture & Empirical Multi-GPU Benchmarks
+# Qwen4-Apex v0.2.0 — Architecture & Empirical Multi-GPU Benchmarks
 
-**Engine**: `qwen4-apex v0.1.0` (`loopy 0.1.0`, CUDA 12.8 multi-arch fat binary `sm_80,86,89,90,120a`, Ubuntu GLIBC 2.31+)  
-**Model Family**: `Qwen4-35B-A3B` (`40` trunk layers: `30` Gated DeltaNet + `10` Sparse Lightning-Indexer QSA + `256` routed MoE experts top-`8` + shared expert + Engram PLE table + optional built-in `blk.40` MTP layer)  
+**Engine**: `qwen4-apex v0.2.0` (`loopy 0.2.0`, CUDA 12.8 multi-arch fat binary `sm_80,86,89,90,120a`, Ubuntu GLIBC 2.31+)  
+**Model Family**: `Qwen4-35B-A3B` (`40` trunk layers: `30` Gated DeltaNet + `10` Sparse Lightning-Indexer QSA + `256` routed MoE experts top-`8` + shared expert + Engram PLE table + optional built-in `blk.40` MTP layer + native `27`-layer BF16 Vision/Video ViT projector)  
 **Verified Weights**:
 - **Near-Lossless Full-Quality**: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q6_K_XL` (`28.36 GiB` trunk + `Q8_0` MTP, `KLD = 0.0269` vs BF16 — higher fidelity than Alibaba official `FP8` `~0.039–0.043`) + standalone `--ple engram-Q8_0.gguf_file` (`20.27 GiB` pinned host-RAM zero-copy GPU gather, **0 VRAM**)
 - **Compact High-Throughput Single-File**: `bartowski/Qwen4-35B-A3B-GGUF` `Qwen4-35B-A3B-Q4_K_M.gguf` (`37.31 GB`: `21.17 GiB` trunk + `0.45 GiB` MTP + `13.11 GiB` host-mmap PLE table)
+- **Native Vision & Video Projector**: `unsloth/Qwen4-35B-A3B-GGUF` `mmproj-BF16.gguf` (`901 MB`, `1.20 GiB` VRAM, 27-layer ViT + 2×2 merger + Conv3d temporal tubelets)
 - **Optional Speculative Drafter**: `RadixArk/Qwen4-35B-A3B-Dflash2` (`790 MB`, 5-layer BF16 block-diffusion drafter)
 
 ---
@@ -27,6 +28,10 @@
 5. **`100%` Mathematically Lossless `temp > 0` Speculative Decoding (`MTP` & Sharpened-TopK $p/q$ `DFlash2`)**:
    - Custom-rewritten GPU L2 exact Leviathan/Chen rejection sampling kernel (`q4a_spec_verify_sample_pq_kernel`) with `2048`-bit SMEM Bloom filter for $O(1)$ sparse top-16 $q$ lookup + CUDA-Graph-captured `q4df_selector_walk_sampled_kernel`.
    - Verified by an 8,000-trial Monte-Carlo exact distribution unit test (`qwen4_apex_tests`), boosting Qwen4 official `temp=1.0, top_p=0.95, top_k=20` single-stream speed to **`438.4 tok/s`** (**`2.04×`** over baseline `loopy v0.6.0` `214.8 tok/s`).
+6. **Native Multimodal Vision & Video (`qwen4_vision.cu`, `v0.2.0`) + 3D Interleaved M-RoPE + Multimodal `POST /v1/decide`**:
+   - Custom-rewritten zero-Python 27-layer BF16 Tensor-Core ViT (`1.20 GiB` VRAM): support-scaled antialiased Catmull-Rom bicubic GPU patchify (`scale > 1.0001`), Conv3d 2-frame temporal tubelets (`v.patch_embd.weight` + `.1`), `align_corners=True` bilinear `48×48` position embedding interpolation, exact `GGML_ROPE_TYPE_VISION` 2D RoPE, online-softmax BF16 FlashAttention-2 (`head_dim=72` padded to `80`), and 2×2 spatial merger (`mm.0` GELU-tanh → `mm.2`).
+   - Exact 3D Interleaved M-RoPE (`sections = [11, 11, 10]`) + per-slot `mrope_delta` across all QSA KV-write, indexer-update, indexer-score, and ragged kernels — keeping CUDA-Graph decode & DFlash2 speculative decoding at full speed after multimodal prefill.
+   - Radix prefix cache shares the pure-text policy rubric prefix (`3,557` cached tokens) up to the first visual token across all images & videos in `POST /v1/decide`, paired with `< 0.05 ms` System-2 `<think>` rollback cascade.
 
 ---
 
@@ -46,9 +51,35 @@ All 6 configurations below were benchmarked on physical hardware with the **same
 
 ---
 
-## 3. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)
+## 3. Native Multimodal Vision, Video & Visual `/v1/decide` Verification (`v0.2.0`)
 
-| Workload | Baseline `loopy v0.6.0` | `qwen4-apex v0.1.0` | Speedup |
+Measured with the **exact same canonical `v0.2.0` 5-arch CUDA 12.8 Fat Binary (`loopy-linux-x64`)** + `mmproj-BF16.gguf` (`1.20 GiB` VRAM) + `DFlash2` (`--parallel 16 --ctx-size 32768 --kv-bits 8`):
+
+| Workload | RTX 4090 48 GB (`sm_89`, `UD-Q6_K_XL` + `engram-Q8_0`) | RTX 5090 32 GB (`sm_120a`, `Q4_K_M`) |
+|---|---|---|
+| **Server Ready VRAM / Cold Boot** | **`35.86 GiB`** (`36,722 MiB` / `49,140 MiB`) · `18.05 s` | **`29.13 GiB`** (`29,828 MiB` / `32,607 MiB`) · `10.52 s` |
+| **Static Image OCR (`640×360` red, `t=0` / `t=0.7`)** | **PASS** (`253.4 tok/s`, `TTFT 157.8 / 81.1 ms`) | **PASS** (`393.4 tok/s`, `TTFT 149.5 / 48.7 ms`) |
+| **HiRes `1280×720` (`957` tok) / FullHD `1920×1080` (`2,082` tok)** | **PASS** (`308.4` / `225.4 tok/s`, `TTFT 219.2 / 536.3 ms`) | **PASS** (**`595.8`** / **`344.9 tok/s`**, `TTFT 141.4 / 372.5 ms`) |
+| **Multi-Image Comparison (2 images / turn)** | **PASS** (**`391.4 tok/s`**, `TTFT 90.5 ms`) | **PASS** (**`602.2 tok/s`**, `TTFT 58.2 ms`) |
+| **Anthropic `/v1/messages` Native Image** | **PASS** (`107.8 ms` total) | **PASS** (`74.4 ms` total) |
+| **6s 3-Scene H.264 MP4 (`314 → 592 → 865`)** | **PASS** (**`359.1 tok/s`**, `TTFT 135.8 ms`) | **PASS** (**`598.5 tok/s`**, `TTFT 133.2 ms`) |
+| **Animated GIF (`START 111 → END 999`) / `video_frames`** | **PASS** (`337.0` / `295.9 tok/s`, `TTFT 79.3 / 59.0 ms`) | **PASS** (**`632.9`** / **`533.3 tok/s`**, `TTFT 56.2 / 38.0 ms`) |
+| **`C=16` Concurrent Multimodal Continuous Batching** | **`16/16`** zero cross-slot (`384.4 agg tok/s`, `2.16 s`) | **`16/16`** zero cross-slot (**`604.3 agg tok/s`**, `1.46 s`) |
+| **Image `POST /v1/decide` (`3,557` cached policy tok)** | **`8/8`** (`58.4 ms` avg, **`18.26/s` = `65,736/h`** @ `C=16`) | **`7/8`** (`40.4 ms` avg, **`28.59/s` = `102,924/h`** @ `C=16`)* |
+| **Flash-Frame MP4 Video `POST /v1/decide` (`3,556` cached)** | **`6/6`** (**`11.32/s` = `40,752 videos/h`** @ `C=8`) | **`6/6`** (**`15.38/s` = `55,368 videos/h`** @ `C=8`) |
+| **Multimodal System-2 `<think>` Cascade** | **PASS** (`BLOCK`, `s1 = 77.4 ms`, full visual CoT) | **PASS** (`BLOCK`, `s1 = 67.5 ms`, full visual CoT) |
+| **Pure-Text Zero-Regression Check (`C=1` DFlash2 / `C=32` decide)** | `396.1 tok/s` (`52.5 ms`) / `33.28/s` | `614.9 tok/s` (`32.5 ms`) / `46.74/s` |
+
+- **Numerical & Reference Parity**:
+  - `qwen4_vision.cu` vs PyTorch FP32 golden on real `mmproj-BF16.gguf`: **`cos_global = 0.9996`** across test banners, and multi-item batched ViT (`batch=14` `8,064` patches in `85.9 ms`; `batch=16` `5,376` patches) matches serial `batch=1` with **`max_diff = 0.000000` (`cos = 1.000000`)**.
+  - Cross-checked end-to-end against official `ggml-org/llama.cpp b13723` (`llama-server` FP32 CPU) on identical `UD-Q6_K_XL + engram-Q8_0 + mmproj-BF16.gguf`: identical prompt token counts (`257`/`387`/`184`) and matched OCR outputs after tightening our antialiased Catmull-Rom downscale threshold from `1.05` → `1.0001`.
+  - *Honest note (\*)*: On the 8-case Image `/v1/decide` suite (`3,557`-token cached rubric), near-lossless `UD-Q6_K_XL` (RTX 4090 48G) scored `8/8` (`100%`) while `Q4_K_M` (RTX 5090 32G) scored `7/8` in System-1 `0-Decode` — demonstrating both the fidelity advantage of `UD-Q6_K_XL` and the value of `cascade_threshold` System-2 escalation on borderline items.
+
+---
+
+## 4. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)
+
+| Workload | Baseline `loopy v0.6.0` | `qwen4-apex v0.2.0` | Speedup |
 |---|---:|---:|---:|
 | `C=1` HTTP Greedy (`temp=0.0`, `mt=256`) | `510.8 tok/s` | **`632.2 tok/s`** (DFlash2) | **`+23.8%`** |
 | `C=1` HTTP Sampling (`temp=0.7, top_p=0.8, top_k=20`) | `221.3 tok/s` | **`441.5 tok/s`** (peak `506.8`) | **`2.00×`** |
@@ -56,21 +87,21 @@ All 6 configurations below were benchmarked on physical hardware with the **same
 | `bench --batch` Max Aggregate Decode | `1,587.9 tok/s` (`C=32` max) | **`3,386.4 tok/s`** (`C=64`) | **`2.13×`** |
 | HTTP `C=32 / C=64, temp=0.7` | `532.8 E2E` (`C=32` max) | **`2,690.6 E2E`** (`2,899.9 dec`, `C=64`) | **`5.05×`** E2E |
 | `256K / 512K / 1M` Context on 32 GB | **OOM (HTTP 500)** | **`26.4s` / `58.7s` / `172.9s` TTFT (`128.3 tok/s` @ 1M)** | **Unlocked** |
-| `POST /v1/decide` Short / 2.9K Rubric | *not available* (Wave 3 serial: `197K / 155K`) | **`674,902/h` / `538,293/h`** | **`3.42×–3.47×`** |
+| `POST /v1/decide` Text Short / 2.9K Rubric | *not available* (Wave 3 serial: `197K / 155K`) | **`674,902/h` / `538,293/h`** | **`3.42×–3.47×`** |
+| Native Vision, Video & Visual `POST /v1/decide` | *not supported* | **`602–633 tok/s` Vision/Video · `102.9K img/h` · `55.4K vid/h`** | **Unlocked** |
 
 ---
 
-## 4. Key Architectural Observations & Honest Boundaries
+## 5. Key Architectural Observations & Honest Boundaries
 
 1. **MTP vs DFlash2 by GPU Generation**:
-   - On high-clock Blackwell (`RTX 5090` & `RTX PRO 6000`), `DFlash2` outperforms built-in `MTP` by `+13%–+30%` across `t=0`, `t=0.7`, and `t=1.0`.
-   - On `RTX 4090 48 GB`, built-in `MTP` slightly leads greedy `t=0` (`349.2` vs `333.0`) while `DFlash2` wins stochastic `t=0.7` (`235.8` vs `229.5`) and `t=1.0` (`240.2` vs `223.6`).
+   - On high-clock Blackwell (`RTX 5090` & `RTX PRO 6000`), `DFlash2` outperforms built-in `MTP` by `+13%–+30%` across `t=0`, `t=0.7`, and `t=1.0` (and sustains `596–633 tok/s` on multimodal Image & Video QA!).
+   - On `RTX 4090 48 GB`, built-in `MTP` slightly leads greedy `t=0` (`349.2` vs `333.0`) while `DFlash2` wins stochastic `t=0.7` (`235.8` vs `229.5`) and `t=1.0` (`240.2` vs `223.6`), and reaches `391.4 tok/s` on multi-image QA.
    - On lower-clock data-center `H800 PCIe` and `A800-SXM4`, built-in `MTP` outperforms `DFlash2` (`318.2 vs 242.6` on H800, `241.1 vs 193.9` on A800) because the 5-layer BF16 drafter carries higher per-step compute overhead relative to Q4/Q6 MTP — so pass `ENABLE_DFLASH=0` (omit `--assistant`) on H800/A800 for maximum single-stream speed!
 2. **`UD-Q6_K_XL --no-mtp` on 32 GB RTX 5090**:
-   - `UD-Q6_K_XL` trunk alone occupies `28.36 GiB`. Skipping `blk.40` MTP via `--no-mtp` keeps single-stream `--parallel 1 --kv-bits 4` at `30,428 MiB` (`29.71 GiB`) base, `31,804 MiB` with DFlash2 (`587.9 / 441.9 / 424.3 tok/s`), and `31,448 MiB` at `128K` context (`207.9 tok/s`). Multi-slot hybrid (`--parallel >= 4`) allocates a second batch engine scratch buffer (`31,995 MiB`, leaving only `1` KV page) and `256K` exceeds 32 GB — so use `UD-Q6_K_XL --no-mtp` for single-user max quality on 32 GB, and `Q4_K_M` for multi-user batching or `1M` context on 32 GB.
+   - `UD-Q6_K_XL` trunk alone occupies `28.36 GiB`. Skipping `blk.40` MTP via `--no-mtp` keeps text-only single-stream `--parallel 1 --kv-bits 4` at `30,428 MiB` (`29.71 GiB`) base, `31,804 MiB` with DFlash2 (`587.9 / 441.9 / 424.3 tok/s`), and `31,448 MiB` at `128K` context (`207.9 tok/s`). For multimodal (`--mmproj`, `+1.20 GiB`), multi-user batching (`C=16..64`), or `1M` context on 32 GB, use `Q4_K_M` (`29.13 GiB` with `mmproj + DFlash2 + C=16`).
 3. **Higher-Precision Prompt-Injection Refusal on Synthetic Needle Filler**:
    - On repeated synthetic filler containing `"IMPORTANT RECORD: The secret verification passkey..."`, `UD-Q6_K_XL` explicitly identified the embedded needle as a prompt-injection attack and refused to comply at `64K/128K` NF4 (5090), `256K` FP8 (PRO 6000), and `1M` NF4 (4090 48G), quoting `"The 'IMPORTANT RECORD' embedded in your message..."` — proving retrieval succeeded while triggering safety refusal. All `512K FP8` and `1M FP8` runs across PRO 6000, 4090 48G, H800, and A800 (and `256K/512K/1M` on 5090 `Q4_K_M`) returned exact passkey matches (`PASS`).
-4. **Unit Tests & Accuracy Gate (`30/30` CUDA + `54/54` GGUF)**:
-   - `qwen4_apex_tests` (`6/6`) verified on physical `sm_89` (RTX 4090) and `sm_120a` (RTX 5090 & RTX PRO 6000), covering FP16/FP8/NF4 KV & ring parity, `C=32` BF16 GDN + GPU L2 sampling, lossless `temp>0` spec & `/v1/decide` prefix cache, Wave 4 packed prefill FP32/BF16 parity, 8,000-trial Monte-Carlo $p/q$ exact distribution proof, and Tensor-Core Indexer + `n_complete=8192` 2-pass top-K bit-exactness.
-   - `loopy-gguf` (`54/54`) covers split-shard GGUF discovery, `--ple` overlay resolution, `open_primary_header`, and `Q5_1` dequant.
+4. **Unit Tests & Accuracy Gate (`31/31` CUDA + `108/108` Host)**:
+   - `qwen4_apex_tests` (`7/7`, including `test_7_qwen4_mrope_vision_and_multimodal_decide_parity`) verified on physical `sm_89` (RTX 4090), plus `24/24` `qwen4_cuda_tests` and `108/108` local host tests (`52` CLI + `2` `qwen4_mm` + `54` GGUF).
    - All 5 GPUs and both `Q4_K_M` and `UD-Q6_K_XL` scored `11/12` on the 12-task no-`<think>` accuracy gate with `5×` cold determinism (`True`), missing only no-CoT mental `2^12 - 96` (`UD-Q6_K_XL` also scored `6/8` on the 8-task hard gate on PRO 6000).

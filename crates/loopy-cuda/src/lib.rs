@@ -34,6 +34,8 @@ pub mod qwen4_apex;
 pub mod qwen4_dflash;
 #[cfg(feature = "cuda")]
 pub mod qwen4_ref;
+#[cfg(feature = "cuda")]
+pub mod qwen4_vision;
 
 pub use error::{CudaError, Result};
 pub use mmap_advice::{

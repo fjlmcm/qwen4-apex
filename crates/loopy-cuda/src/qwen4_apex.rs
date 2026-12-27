@@ -135,6 +135,9 @@ extern "C" {
         q_out: u64,
         gate_out: u64,
         qkv_stride: u32,
+        mrope_pos_3d: u64,
+        mrope_pos_len: u32,
+        slot_mrope_deltas: u64,
     ) -> i32;
 
     fn loopy_cuda_q4a_qsa_indexer_update_paged(
@@ -157,6 +160,9 @@ extern "C" {
         indirect_pos: i32,
         batch_pos: u64,
         batch_slots: u64,
+        mrope_pos_3d: u64,
+        mrope_pos_len: u32,
+        slot_mrope_deltas: u64,
     ) -> i32;
 
     fn loopy_cuda_q4a_qsa_indexer_score_paged(
@@ -182,6 +188,9 @@ extern "C" {
         batch_slots: u64,
         max_blocks: u32,
         block_scores: u64,
+        mrope_pos_3d: u64,
+        mrope_pos_len: u32,
+        slot_mrope_deltas: u64,
     ) -> i32;
 
     fn loopy_cuda_q4a_qsa_indexer_select_topk(
@@ -431,6 +440,7 @@ extern "C" {
         rope_dim: u32,
         rope_theta: f32,
         eps: f32,
+        slot_mrope_deltas: u64,
     ) -> i32;
 }
 
@@ -478,6 +488,49 @@ pub fn qsa_kvwrite_paged(
     gate_out: u64,
     qkv_stride: u32,
 ) -> Result<()> {
+    qsa_kvwrite_paged_mrope(
+        stream, q_full, k_in, v_in, q_norm, k_norm, kv_k_data, kv_k_scales, kv_v_data,
+        kv_v_scales, kv_fmt, page_table, max_pages, imm_slot, n_tok, n_heads, n_kv, head_dim,
+        rope_dim, rope_theta, eps, imm_start_pos, state, indirect_pos, batch_pos, batch_slots,
+        q_out, gate_out, qkv_stride, 0, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_kvwrite_paged_mrope(
+    stream: &CudaStream,
+    q_full: u64,
+    k_in: u64,
+    v_in: u64,
+    q_norm: u64,
+    k_norm: u64,
+    kv_k_data: u64,
+    kv_k_scales: u64,
+    kv_v_data: u64,
+    kv_v_scales: u64,
+    kv_fmt: u32,
+    page_table: u64,
+    max_pages: u32,
+    imm_slot: u32,
+    n_tok: u32,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    rope_theta: f32,
+    eps: f32,
+    imm_start_pos: u32,
+    state: u64,
+    indirect_pos: i32,
+    batch_pos: u64,
+    batch_slots: u64,
+    q_out: u64,
+    gate_out: u64,
+    qkv_stride: u32,
+    mrope_pos_3d: u64,
+    mrope_pos_len: u32,
+    slot_mrope_deltas: u64,
+) -> Result<()> {
     let rc = unsafe {
         loopy_cuda_q4a_qsa_kvwrite_paged(
             stream.raw(),
@@ -509,6 +562,9 @@ pub fn qsa_kvwrite_paged(
             q_out,
             gate_out,
             qkv_stride,
+            mrope_pos_3d,
+            mrope_pos_len,
+            slot_mrope_deltas,
         )
     };
     chk(rc, "loopy_cuda_q4a_qsa_kvwrite_paged")
@@ -536,6 +592,38 @@ pub fn qsa_indexer_update_paged(
     batch_pos: u64,
     batch_slots: u64,
 ) -> Result<()> {
+    qsa_indexer_update_paged_mrope(
+        stream, k_raw_in, indexer_k_norm, k_raw_ring, k_pool_pages, page_table, max_pages,
+        imm_slot, n_tok, indexer_head_dim, kpool, rope_dim, rope_theta, eps, imm_start_pos, state,
+        indirect_pos, batch_pos, batch_slots, 0, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer_update_paged_mrope(
+    stream: &CudaStream,
+    k_raw_in: u64,
+    indexer_k_norm: u64,
+    k_raw_ring: u64,
+    k_pool_pages: u64,
+    page_table: u64,
+    max_pages: u32,
+    imm_slot: u32,
+    n_tok: u32,
+    indexer_head_dim: u32,
+    kpool: u32,
+    rope_dim: u32,
+    rope_theta: f32,
+    eps: f32,
+    imm_start_pos: u32,
+    state: u64,
+    indirect_pos: i32,
+    batch_pos: u64,
+    batch_slots: u64,
+    mrope_pos_3d: u64,
+    mrope_pos_len: u32,
+    slot_mrope_deltas: u64,
+) -> Result<()> {
     let rc = unsafe {
         loopy_cuda_q4a_qsa_indexer_update_paged(
             stream.raw(),
@@ -557,6 +645,9 @@ pub fn qsa_indexer_update_paged(
             indirect_pos,
             batch_pos,
             batch_slots,
+            mrope_pos_3d,
+            mrope_pos_len,
+            slot_mrope_deltas,
         )
     };
     chk(rc, "loopy_cuda_q4a_qsa_indexer_update_paged")
@@ -587,6 +678,42 @@ pub fn qsa_indexer_score_paged(
     max_blocks: u32,
     block_scores: u64,
 ) -> Result<()> {
+    qsa_indexer_score_paged_mrope(
+        stream, q_idx_in, indexer_q_norm, k_pool_pages, page_table, max_pages, imm_slot, n_tok,
+        indexer_n_heads, indexer_head_dim, kpool, n_top_pool, rope_dim, rope_theta, eps,
+        imm_start_pos, state, indirect_pos, batch_pos, batch_slots, max_blocks, block_scores,
+        0, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer_score_paged_mrope(
+    stream: &CudaStream,
+    q_idx_in: u64,
+    indexer_q_norm: u64,
+    k_pool_pages: u64,
+    page_table: u64,
+    max_pages: u32,
+    imm_slot: u32,
+    n_tok: u32,
+    indexer_n_heads: u32,
+    indexer_head_dim: u32,
+    kpool: u32,
+    n_top_pool: u32,
+    rope_dim: u32,
+    rope_theta: f32,
+    eps: f32,
+    imm_start_pos: u32,
+    state: u64,
+    indirect_pos: i32,
+    batch_pos: u64,
+    batch_slots: u64,
+    max_blocks: u32,
+    block_scores: u64,
+    mrope_pos_3d: u64,
+    mrope_pos_len: u32,
+    slot_mrope_deltas: u64,
+) -> Result<()> {
     let rc = unsafe {
         loopy_cuda_q4a_qsa_indexer_score_paged(
             stream.raw(),
@@ -611,6 +738,9 @@ pub fn qsa_indexer_score_paged(
             batch_slots,
             max_blocks,
             block_scores,
+            mrope_pos_3d,
+            mrope_pos_len,
+            slot_mrope_deltas,
         )
     };
     chk(rc, "loopy_cuda_q4a_qsa_indexer_score_paged")
@@ -1120,6 +1250,33 @@ pub fn qsa_indexer_update_ragged(
     rope_theta: f32,
     eps: f32,
 ) -> Result<()> {
+    qsa_indexer_update_ragged_mrope(
+        stream, k_raw_in, indexer_k_norm, k_raw_ring, k_pool_pages, page_table, max_pages,
+        seg_slots, seg_offsets, seg_start_pos, n_segs, indexer_head_dim, kpool, rope_dim,
+        rope_theta, eps, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer_update_ragged_mrope(
+    stream: &CudaStream,
+    k_raw_in: u64,
+    indexer_k_norm: u64,
+    k_raw_ring: u64,
+    k_pool_pages: u64,
+    page_table: u64,
+    max_pages: u32,
+    seg_slots: u64,
+    seg_offsets: u64,
+    seg_start_pos: u64,
+    n_segs: u32,
+    indexer_head_dim: u32,
+    kpool: u32,
+    rope_dim: u32,
+    rope_theta: f32,
+    eps: f32,
+    slot_mrope_deltas: u64,
+) -> Result<()> {
     let rc = unsafe {
         loopy_cuda_q4a_qsa_indexer_update_ragged(
             stream.raw(),
@@ -1138,6 +1295,7 @@ pub fn qsa_indexer_update_ragged(
             rope_dim,
             rope_theta,
             eps,
+            slot_mrope_deltas,
         )
     };
     chk(rc, "loopy_cuda_q4a_qsa_indexer_update_ragged")

@@ -13,7 +13,8 @@ use loopy_cuda::qwen4_apex::{
 };
 use loopy_engine::{
     BatchEngineConfig, BatchQwen4Engine, CudaQwen4Engine, Device, EngineConfig, GenerateConfig,
-    Qwen4BatchOptions, Qwen4DecideSlotInput, Qwen4KvBits, Qwen4Weights, SamplingMode, SpecMode,
+    Qwen4BatchOptions, Qwen4DecideSlotInput, Qwen4ImageSpan, Qwen4KvBits, Qwen4Weights,
+    SamplingMode, SpecMode,
 };
 use loopy_gguf::{build_mini_qwen4_gguf, GgufFile, MiniQwen4Spec};
 
@@ -368,6 +369,7 @@ fn test_qwen4_apex_temp_gt_0_lossless_spec_and_decide_prefix_cache() {
         Qwen4DecideSlotInput {
             slot: 0,
             prompt: &p0,
+            vision_spans: &[],
             radix_anchor: shared_sys.len(),
             spec: dspec,
             allow_cascade: true,
@@ -376,6 +378,7 @@ fn test_qwen4_apex_temp_gt_0_lossless_spec_and_decide_prefix_cache() {
         Qwen4DecideSlotInput {
             slot: 1,
             prompt: &p1,
+            vision_spans: &[],
             radix_anchor: shared_sys.len(),
             spec: dspec,
             allow_cascade: false,
@@ -856,5 +859,192 @@ fn test_qwen4_apex_wave4_tc_indexer_and_2pass_topk_long_context() {
     assert_eq!(
         tie_top, expected_tie,
         "all-tie >4096 fallback must pick ascending blocks 0..n_top_pool bit-for-bit!"
+    );
+}
+
+#[test]
+fn test_7_qwen4_mrope_vision_and_multimodal_decide_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let spec = qwen4_shaped_mini_spec();
+    let d = spec.hidden_size;
+    let raw = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(raw).expect("parse mini qwen4 gguf"));
+    let dev = Device::new(0).expect("cuda device 0");
+    let weights = Arc::new(Qwen4Weights::load_from_gguf_file(dev, gguf).expect("load weights"));
+
+    // Build a 48-token shared system prefix + 6-token (2x3) visual span + 8-token text suffix.
+    let shared_sys: Vec<u32> = (10..58).collect();
+    let mut prompt_mm = shared_sys.clone();
+    let vis_offset = prompt_mm.len();
+    prompt_mm.extend_from_slice(&[200, 200, 200, 200, 200, 200]); // 6 placeholder visual tokens
+    prompt_mm.extend_from_slice(&[60, 61, 62, 63, 64, 65, 66, 67]);
+
+    // Deterministic synthetic visual embeddings [6, d].
+    let mut embeds = vec![0.0f32; 6 * d];
+    for t in 0..6 {
+        for c in 0..d {
+            embeds[t * d + c] = (((t * 131 + c * 17) % 97) as f32 - 48.0) * 0.015;
+        }
+    }
+    let span_2x3 = Qwen4ImageSpan {
+        token_offset: vis_offset,
+        n_tokens: 6,
+        ph: 2,
+        pw: 3,
+        embeds: Arc::new(embeds.clone()),
+    };
+    let span_1x6 = Qwen4ImageSpan {
+        token_offset: vis_offset,
+        n_tokens: 6,
+        ph: 1,
+        pw: 6,
+        embeds: Arc::new(embeds),
+    };
+
+    // 1. Single-stream compact_kv vs BatchQwen4Engine multimodal prefill + 6-step decode parity!
+    let mut single = CudaQwen4Engine::new_with_kv_options(
+        Arc::clone(&weights),
+        EngineConfig::default(),
+        Qwen4KvBits::Fp16,
+        true,
+    )
+    .expect("single engine compact_kv");
+    let pf_single = single
+        .prefill_with_vision_and_mtp(&prompt_mm, std::slice::from_ref(&span_2x3), SamplingMode::Logits, false)
+        .expect("single mm prefill");
+    let mut single_toks = vec![pf_single.next_token_id];
+    let mut cur_tok = pf_single.next_token_id;
+    for _ in 0..5 {
+        let step = single
+            .forward_window(&[cur_tok], SamplingMode::Greedy)
+            .expect("single mm decode");
+        cur_tok = step.token_ids[0];
+        single_toks.push(cur_tok);
+    }
+
+    // Check 3D M-RoPE non-degeneracy: 2x3 grid must differ from 1x6 grid!
+    let pf_1x6 = single
+        .prefill_with_vision_and_mtp(&prompt_mm, std::slice::from_ref(&span_1x6), SamplingMode::Logits, false)
+        .expect("single 1x6 prefill");
+    let diff_2d_vs_1d = max_abs_diff(
+        pf_single.logits.as_ref().unwrap(),
+        pf_1x6.logits.as_ref().unwrap(),
+    );
+    assert!(
+        diff_2d_vs_1d > 1e-4,
+        "3D M-RoPE 2x3 grid should differ from 1x6 grid, got max_diff={diff_2d_vs_1d}"
+    );
+
+    let mut batch = BatchQwen4Engine::from_weights_with_options(
+        Arc::clone(&weights),
+        BatchEngineConfig {
+            max_batch: 4,
+            initial_full_kv_capacity: 256,
+            ..BatchEngineConfig::default()
+        },
+        Qwen4BatchOptions {
+            kv_bits: Qwen4KvBits::Fp16,
+            mega_pool: false,
+            max_ctx: 256,
+            gdn_bf16: false,
+            prefix_cache_entries: 8,
+        },
+    )
+    .expect("batch engine");
+    let pf_batch = batch
+        .prefill_slot_vision_at(
+            0,
+            &prompt_mm,
+            std::slice::from_ref(&span_2x3),
+            0,
+            64,
+            SamplingMode::Logits,
+        )
+        .expect("batch mm prefill");
+    let logit_diff = max_abs_diff(
+        pf_single.logits.as_ref().unwrap(),
+        pf_batch.logits.as_ref().unwrap(),
+    );
+    assert!(
+        logit_diff < 5e-3,
+        "Single vs Batch multimodal prefill logits diverged: max_diff={logit_diff}"
+    );
+    let mut batch_toks = vec![pf_batch.next_token_id];
+    let mut b_cur = pf_batch.next_token_id;
+    for _ in 0..5 {
+        let out = batch.step_batch(&[(0, b_cur)]).expect("batch mm step");
+        b_cur = out.slot_tokens[0].1;
+        batch_toks.push(b_cur);
+    }
+    assert_eq!(
+        single_toks, batch_toks,
+        "Single vs Batch 6-token multimodal decode must match with 3D M-RoPE delta!"
+    );
+
+    // 2. Multimodal `/v1/decide`: shared pure-text prefix cache hit BEFORE image + System-2 cascade restore!
+    let mut dspec = Q4aDecideSpec {
+        n_labels: 3,
+        temperature: 1.0,
+        cand_counts: [0; Q4A_MAX_DECIDE_LABELS],
+        cand_ids: [0; Q4A_MAX_DECIDE_LABELS * Q4A_MAX_LABEL_VARS],
+    };
+    for k in 0..3 {
+        dspec.cand_counts[k] = 1;
+        dspec.cand_ids[k * Q4A_MAX_LABEL_VARS] = (100 + k) as u32;
+    }
+    let mut prompt_mm2 = shared_sys.clone();
+    prompt_mm2.extend_from_slice(&[200, 200, 200, 200, 200, 200]);
+    prompt_mm2.extend_from_slice(&[70, 71, 72, 73, 74, 75, 76, 77]);
+
+    let dec_inputs = vec![
+        Qwen4DecideSlotInput {
+            slot: 0,
+            prompt: &prompt_mm,
+            vision_spans: std::slice::from_ref(&span_2x3),
+            radix_anchor: shared_sys.len(),
+            spec: dspec,
+            allow_cascade: true,
+            rollback_tokens: 2,
+        },
+        Qwen4DecideSlotInput {
+            slot: 1,
+            prompt: &prompt_mm2,
+            vision_spans: std::slice::from_ref(&span_2x3),
+            radix_anchor: shared_sys.len(),
+            spec: dspec,
+            allow_cascade: false,
+            rollback_tokens: 2,
+        },
+    ];
+    let dec_out = batch.decide_slots_batch(&dec_inputs).expect("mm decide batch");
+    assert_eq!(dec_out.len(), 2);
+    assert_eq!(dec_out[0].1, 0, "cold leader fills shared rubric cache");
+    assert_eq!(
+        dec_out[1].1,
+        shared_sys.len(),
+        "sibling multimodal request must hit shared pure-text prefix cache before image!"
+    );
+
+    // Verify cascade backup restores exact slot_mrope_delta & state bit-for-bit vs fresh multimodal prefill!
+    batch.restore_cascade_backup(0).expect("restore mm cascade");
+    let step_cas = batch
+        .step_batch(&[(0, prompt_mm[prompt_mm.len() - 2])])
+        .expect("mm cascade step");
+    batch.reset_slot(2).expect("reset slot 2");
+    batch
+        .prefill_slot_vision_no_head_at(
+            2,
+            &prompt_mm[..prompt_mm.len() - 2],
+            std::slice::from_ref(&span_2x3),
+            0,
+            64,
+        )
+        .expect("fresh mm prefill");
+    let step_ref = batch
+        .step_batch(&[(2, prompt_mm[prompt_mm.len() - 2])])
+        .expect("fresh mm step");
+    assert_eq!(
+        step_cas.slot_tokens[0].1, step_ref.slot_tokens[0].1,
+        "multimodal cascade restore must match fresh prefill bit-for-bit!"
     );
 }

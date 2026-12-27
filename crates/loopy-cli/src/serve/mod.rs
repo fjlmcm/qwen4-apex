@@ -23,8 +23,9 @@ use loopy_core::ModelArch;
 use loopy_engine::{
     warmup_dspark, warmup_qwen4_dflash2, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter,
     CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4DFlash2Drafter, CudaQwen4Engine,
-    DSparkCudaOptions, Device, EngineConfig, GlimmerCudaOptions, Inkling2Weights, Q4DFlashOptions,
-    Qwen4BatchOptions, Qwen4KvBits, Qwen4Weights, INKLING2_MAX_BATCH_SEQS, QWEN4_MAX_BATCH_SEQS,
+    CudaQwen4Vision, DSparkCudaOptions, Device, EngineConfig, GlimmerCudaOptions, Inkling2Weights,
+    Q4DFlashOptions, Qwen4BatchOptions, Qwen4KvBits, Qwen4Weights, INKLING2_MAX_BATCH_SEQS,
+    QWEN4_MAX_BATCH_SEQS,
 };
 use loopy_engine::{BatchEngineConfig, BatchGemma4Engine, MAX_BATCH_SEQS};
 #[cfg(not(target_os = "macos"))]
@@ -33,7 +34,7 @@ use loopy_gguf::{ReasoningEffort, Tokenizer};
 use tokio::sync::Mutex;
 
 #[cfg(not(target_os = "macos"))]
-use crate::common::{resolve_inkling2_repack, resolve_spec_mode_for_arch};
+use crate::common::{resolve_inkling2_repack, resolve_qwen4_mmproj, resolve_spec_mode_for_arch};
 use crate::common::{
     detect_model_arch, open_weights, LoadedRuntime, RuntimeOpts,
 };
@@ -562,7 +563,33 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         total_vram,
                         args.ctx_size,
                     )?;
-                    let mut single_engine = CudaQwen4Engine::new_with_kv_bits(
+                    let mmproj_path =
+                        resolve_qwen4_mmproj(&model_path, args.runtime_opts.mmproj.as_deref());
+                    let vision = if let Some(ref mp) = mmproj_path {
+                        anyhow::ensure!(
+                            mp.exists(),
+                            "Qwen4 multimodal vision projector GGUF not found: {}",
+                            mp.display()
+                        );
+                        let mm_gguf = GgufFile::open(mp)?;
+                        let vis =
+                            CudaQwen4Vision::load(&mm_gguf, weights.config().hidden_size)?;
+                        eprintln!(
+                            "[qwen4-apex] loaded native 27-layer ViT projector {} ({:.2} GiB VRAM)",
+                            mp.display(),
+                            vis.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                        );
+                        Some(vis)
+                    } else {
+                        None
+                    };
+                    let has_vis = vision.is_some();
+                    // Enable compact QSA path when vision is loaded so 3D Interleaved M-RoPE works
+                    // seamlessly across FP16, FP8, and NF4 KV caches while keeping text-only identical.
+                    let force_compact = has_vis
+                        || std::env::var("LOOPY_QWEN4_COMPACT_KV")
+                            .is_ok_and(|v| v.trim() != "0");
+                    let mut single_engine = CudaQwen4Engine::new_with_kv_options(
                         Arc::clone(&weights),
                         EngineConfig {
                             fp16_acc: args.fp16_acc,
@@ -571,6 +598,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                             ..EngineConfig::default()
                         },
                         q_kv_bits,
+                        force_compact,
                     )?;
                     let dflash = match args.assistant.as_deref() {
                         Some(ap) if DFlash2Config::is_dflash2_path(ap) => {
@@ -628,21 +656,23 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     )));
                     if let Some(ref be) = batch_engine {
                         eprintln!(
-                            "[qwen4-apex] hybrid runtime ready: kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}",
+                            "[qwen4-apex] hybrid runtime ready: kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}, vision={}",
                             be.kv_bits().label(),
                             be.gdn_bf16(),
                             be.physical_kv_tokens(),
                             be.total_pages(),
                             eff_batch,
                             args.ctx_size,
-                            dflash.is_some()
+                            dflash.is_some(),
+                            has_vis
                         );
                     } else {
                         eprintln!(
-                            "[qwen4-apex] single-stream runtime ready: kv_bits={}, ctx_size={}, dflash2={}",
+                            "[qwen4-apex] single-stream runtime ready: kv_bits={}, ctx_size={}, dflash2={}, vision={}",
                             single_engine.kv_bits().label(),
                             args.ctx_size,
-                            dflash.is_some()
+                            dflash.is_some(),
+                            has_vis
                         );
                     }
                     let base_spec = if dflash.is_some()
@@ -661,6 +691,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         single_engine,
                         dflash,
                         batch_engine,
+                        vision,
                         Arc::clone(&tokenizer),
                         spec_mode,
                         draft_len,
@@ -672,7 +703,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         ServeBackend::Qwen4Hybrid { tx },
                         eff_batch,
                         spec_label,
-                        false,
+                        has_vis,
                     )
                 }
                 #[cfg(target_os = "macos")]
@@ -1169,6 +1200,7 @@ mod tests {
             let job = engine_pool::InferenceJob {
                 prompt_tokens: vec![2],
                 glimmer_images: vec![],
+                qwen4_media: vec![],
                 max_tokens: 1,
                 sampling: loopy_core::SamplingParams::greedy(),
                 stop_sequences: vec![],

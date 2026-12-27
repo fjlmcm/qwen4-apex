@@ -59,7 +59,7 @@ FROM ${BUILD_MODE}-builder AS selected-builder
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
 
 LABEL org.opencontainers.image.title="qwen4-apex" \
-      org.opencontainers.image.description="Native CUDA + Rust inference & decision engine for Qwen4-35B-A3B (1M context, split GGUF + zero-VRAM --ple Engram, lossless temp>0 DFlash2/MTP, 128-slot packed batching, 0-decode /v1/decide) across 32GB-96GB GPUs (sm_80/86/89/90/120a)" \
+      org.opencontainers.image.description="Native CUDA + Rust multimodal inference & decision engine for Qwen4-35B-A3B (27-layer BF16 ViT Vision & Video + 3D Interleaved M-RoPE, 1M context, split GGUF + zero-VRAM --ple Engram, lossless temp>0 DFlash2/MTP, 128-slot packed batching, multimodal 0-decode /v1/decide) across 32GB-96GB GPUs (sm_80/86/89/90/120a)" \
       org.opencontainers.image.source="https://github.com/fjlmcm/qwen4-apex" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
@@ -67,6 +67,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    ffmpeg \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --shell /bin/bash loopy \
@@ -92,8 +93,10 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # Default command serves Qwen4-35B-A3B at 262,144 context with FP8 KV on port 8000.
-# - 32 GB GPU (RTX 5090):      LOOPY_PULL_MODELS="qwen4-35b"
+# - 32 GB GPU (RTX 5090):
+#     LOOPY_PULL_MODELS="qwen4-35b,qwen4-35b-mmproj"
 # - 48 GB–96 GB GPU (4090-48G / A800 / H800 / PRO 6000):
-#     LOOPY_PULL_MODELS="qwen4-35b-ud-q6_k_xl,qwen4-35b-engram-q8_0"
-#     LOOPY_MODEL="qwen4-35b-ud-q6_k_xl" LOOPY_QWEN4_PLE="/models/engram-Q8_0.gguf_file"
+#     LOOPY_PULL_MODELS="qwen4-35b-ud-q6_k_xl,qwen4-35b-engram-q8_0,qwen4-35b-mmproj"
+#     LOOPY_MODEL="qwen4-35b-ud-q6_k_xl" LOOPY_QWEN4_PLE="/models/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+#   (`mmproj-BF16.gguf` in /models is auto-discovered, or override via LOOPY_QWEN4_MMPROJ / --mmproj)
 CMD ["serve", "qwen4-35b", "--ctx-size", "262144", "--kv-bits", "8", "--host", "0.0.0.0", "--port", "8000"]

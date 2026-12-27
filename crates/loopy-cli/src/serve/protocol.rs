@@ -13,8 +13,11 @@ use axum::{Extension, Json};
 use loopy_core::{ModelArch, SamplingParams};
 use loopy_engine::{
     decode_data_url_image, decode_data_url_video, decode_glimmer_video_frames_groups,
-    decode_glimmer_video_groups, default_glimmer_max_image_tokens, inspect_glimmer_image_tokens,
-    GlimmerRawImage, GlimmerVideoGroup, GlimmerVideoOptions, StopReason,
+    decode_glimmer_video_groups, default_glimmer_max_image_tokens,
+    default_qwen4_max_image_tokens, default_qwen4_max_video_frame_tokens,
+    inspect_glimmer_image_tokens, inspect_qwen4_image_tokens, inspect_qwen4_video_frame_tokens,
+    GlimmerRawImage, GlimmerVideoGroup, GlimmerVideoOptions, Qwen4RawMedia, StopReason,
+    QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
 };
 use loopy_gguf::{
     format_gemma4_openai_chat, format_inkling2_chat_with_effort, format_qwen4_openai_chat,
@@ -343,12 +346,12 @@ fn img_sentinel(idx: usize) -> String {
     format!("{IMG_SENTINEL_PREFIX}{idx}{IMG_SENTINEL_SUFFIX}")
 }
 
-fn tokenize_prompt_with_glimmer_images(
+fn tokenize_prompt_with_media(
     state: &AppState,
     prompt: &str,
     images: Vec<GlimmerMediaItem>,
     prefix_split_byte: Option<usize>,
-) -> Result<(Vec<u32>, Vec<GlimmerRawImage>, usize), Problem> {
+) -> Result<(Vec<u32>, Vec<GlimmerRawImage>, Vec<Qwen4RawMedia>, usize), Problem> {
     if prompt_cannot_fit(state, prompt) {
         return Err(Problem::new(
             StatusCode::BAD_REQUEST,
@@ -384,16 +387,121 @@ fn tokenize_prompt_with_glimmer_images(
                 .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
             toks.extend_from_slice(&tail_toks);
         }
-        return Ok((toks, Vec::new(), prefix_tok_len));
+        return Ok((toks, Vec::new(), Vec::new(), prefix_tok_len));
     }
 
     if !state.has_vision {
-        return Err(Problem::field(
-            "messages",
-            "vision_not_loaded",
-            "Multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf).",
-        ));
+        let hint = if state.arch == ModelArch::Qwen4 {
+            "Multimodal image/video input requires --mmproj (mmproj-BF16.gguf)."
+        } else {
+            "Multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)."
+        };
+        return Err(Problem::field("messages", "vision_not_loaded", hint));
     }
+
+    if state.arch == ModelArch::Qwen4 {
+        let vision_start_id = state
+            .tokenizer
+            .token_to_id("<|vision_start|>")
+            .unwrap_or(QWEN4_VISION_START_ID);
+        let vision_end_id = state
+            .tokenizer
+            .token_to_id("<|vision_end|>")
+            .unwrap_or(QWEN4_VISION_END_ID);
+        let image_pad_id = state
+            .tokenizer
+            .token_to_id("<|image_pad|>")
+            .unwrap_or(QWEN4_IMAGE_PAD_ID);
+        let video_pad_id = state
+            .tokenizer
+            .token_to_id("<|video_pad|>")
+            .unwrap_or(QWEN4_VIDEO_PAD_ID);
+        let max_img_toks = default_qwen4_max_image_tokens();
+        let max_vid_toks = default_qwen4_max_video_frame_tokens();
+
+        let mut q4_spans = Vec::with_capacity(images.len());
+        let mut rest = tail_prompt;
+        for (idx, item) in images.into_iter().enumerate() {
+            let marker = img_sentinel(idx);
+            let (before, after) = rest.split_once(&marker).ok_or_else(|| {
+                Problem::new(
+                    StatusCode::BAD_REQUEST,
+                    "tokenize_error",
+                    "Internal media placeholder mismatch while formatting chat prompt.",
+                )
+            })?;
+            let add_bos = first_seg && state.tokenizer.add_bos_token();
+            first_seg = false;
+            if !before.is_empty() || add_bos {
+                let seg_toks = state.tokenizer.encode(before, add_bos).map_err(|e| {
+                    Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string())
+                })?;
+                toks.extend_from_slice(&seg_toks);
+            }
+            match item {
+                GlimmerMediaItem::Image(raw_bytes) => {
+                    let (_, _, grid_h, grid_w, ph, pw, n_merged) =
+                        inspect_qwen4_image_tokens(&raw_bytes, max_img_toks).map_err(|e| {
+                            Problem::field("messages", "invalid_image", e.to_string())
+                        })?;
+                    toks.push(vision_start_id);
+                    let token_offset = toks.len();
+                    toks.resize(token_offset + n_merged, image_pad_id);
+                    toks.push(vision_end_id);
+                    q4_spans.push(Qwen4RawMedia {
+                        token_offset,
+                        grid_h,
+                        grid_w,
+                        ph,
+                        pw,
+                        n_merged,
+                        bytes: std::sync::Arc::new(raw_bytes),
+                        temporal_pair: None,
+                    });
+                }
+                GlimmerMediaItem::Video(groups) => {
+                    for grp in groups {
+                        // Official Qwen4 video format (`processing_qwen4.py`):
+                        // `<{ts:.1} seconds><|vision_start|><|video_pad|>...<|vision_end|>`
+                        let ts_label = format!("<{:.1} seconds>", grp.timestamp_sec);
+                        let ts_toks = state.tokenizer.encode(&ts_label, false).map_err(|e| {
+                            Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string())
+                        })?;
+                        toks.extend_from_slice(&ts_toks);
+                        let budget = (grp.tokens_per_group as u32)
+                            .clamp(16, max_vid_toks.max(max_img_toks))
+                            .min(max_vid_toks);
+                        let (grid_h, grid_w, ph, pw, n_merged) =
+                            inspect_qwen4_video_frame_tokens(grp.pair.orig_h, grp.pair.orig_w, budget);
+                        toks.push(vision_start_id);
+                        let token_offset = toks.len();
+                        toks.resize(token_offset + n_merged, video_pad_id);
+                        toks.push(vision_end_id);
+                        q4_spans.push(Qwen4RawMedia {
+                            token_offset,
+                            grid_h,
+                            grid_w,
+                            ph,
+                            pw,
+                            n_merged,
+                            bytes: std::sync::Arc::new(Vec::new()),
+                            temporal_pair: Some(grp.pair),
+                        });
+                    }
+                }
+            }
+            rest = after;
+        }
+        if !rest.is_empty() || first_seg {
+            let add_bos = first_seg && state.tokenizer.add_bos_token();
+            let seg_toks = state.tokenizer.encode(rest, add_bos).map_err(|e| {
+                Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string())
+            })?;
+            toks.extend_from_slice(&seg_toks);
+        }
+        return Ok((toks, Vec::new(), q4_spans, prefix_tok_len));
+    }
+
     let image_start_id = state.tokenizer.token_to_id("<|image_start|>").unwrap_or(200094);
     let patch_id = state.tokenizer.token_to_id("<|patch|>").unwrap_or(200092);
     let image_end_id = state.tokenizer.token_to_id("<|image_end|>").unwrap_or(200095);
@@ -477,7 +585,7 @@ fn tokenize_prompt_with_glimmer_images(
             .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
         toks.extend_from_slice(&seg_toks);
     }
-    Ok((toks, spans, prefix_tok_len))
+    Ok((toks, spans, Vec::new(), prefix_tok_len))
 }
 
 fn resolve_request_lora(
@@ -579,8 +687,8 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
     if limit == Some(0) {
         return Err(Problem::field("max_tokens", "invalid_value", "max_tokens must be positive."));
     }
-    let (prompt_tokens, glimmer_images, _) =
-        tokenize_prompt_with_glimmer_images(state, &prompt, images, None)?;
+    let (prompt_tokens, glimmer_images, qwen4_media, _) =
+        tokenize_prompt_with_media(state, &prompt, images, None)?;
     let prompt_len = prompt_tokens.len();
     if prompt_len == 0 {
         return Err(Problem::new(StatusCode::BAD_REQUEST, "empty_prompt", "The prompt produced no tokens."));
@@ -594,6 +702,7 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
     dispatch_job(&state.backend, &state.metrics, InferenceJob {
         prompt_tokens,
         glimmer_images,
+        qwen4_media,
         max_tokens,
         sampling,
         stop_sequences: stops,
@@ -1284,7 +1393,7 @@ pub async fn chat_completions(
     let json_instruction = resolve_response_format_instruction(req.response_format.as_ref());
 
     let mut raw_images: Vec<GlimmerMediaItem> = Vec::new();
-    let allow_images = state.arch == ModelArch::Glimmer;
+    let allow_images = matches!(state.arch, ModelArch::Glimmer | ModelArch::Qwen4);
     let mut rich_messages: Vec<RichChatMessage> = Vec::with_capacity(req.messages.len());
     for m in req.messages {
         let content = match extract_text_and_glimmer_images(
@@ -1959,7 +2068,9 @@ pub async fn completions(
 fn convert_anthropic_messages(
     system: Option<&Value>,
     messages: Vec<AnthropicMessageInput>,
-) -> Vec<RichChatMessage> {
+    allow_images: bool,
+    images_out: &mut Vec<GlimmerMediaItem>,
+) -> Result<Vec<RichChatMessage>, Problem> {
     let mut out = Vec::new();
     let sys_text = extract_text_from_value(system);
     if !sys_text.trim().is_empty() {
@@ -1990,6 +2101,53 @@ fn convert_anthropic_messages(
                                     tool_call_id: id,
                                     name: None,
                                 });
+                            }
+                            Some("image") if allow_images => {
+                                let src = blk.get("source");
+                                let src_type = src.and_then(|s| s.get("type")).and_then(|v| v.as_str());
+                                let data_url = match src_type {
+                                    Some("base64") => {
+                                        let media_type = src
+                                            .and_then(|s| s.get("media_type"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("image/png");
+                                        let data = src
+                                            .and_then(|s| s.get("data"))
+                                            .and_then(|v| v.as_str())
+                                            .ok_or_else(|| {
+                                                Problem::field(
+                                                    "messages",
+                                                    "invalid_image",
+                                                    "Anthropic base64 image requires source.data.",
+                                                )
+                                            })?;
+                                        format!("data:{media_type};base64,{data}")
+                                    }
+                                    Some("url") => src
+                                        .and_then(|s| s.get("url"))
+                                        .and_then(|v| v.as_str())
+                                        .ok_or_else(|| {
+                                            Problem::field(
+                                                "messages",
+                                                "invalid_image",
+                                                "Anthropic url image requires source.url.",
+                                            )
+                                        })?
+                                        .to_string(),
+                                    _ => {
+                                        return Err(Problem::field(
+                                            "messages",
+                                            "invalid_image",
+                                            "Anthropic image block requires source.type = 'base64' or 'url'.",
+                                        ));
+                                    }
+                                };
+                                let bytes = decode_data_url_image(&data_url).map_err(|e| {
+                                    Problem::field("messages", "invalid_image", e.to_string())
+                                })?;
+                                let idx = images_out.len();
+                                images_out.push(GlimmerMediaItem::Image(bytes));
+                                text_parts.push(img_sentinel(idx));
                             }
                             _ => {
                                 if let Some(t) = blk.get("text").and_then(|v| v.as_str()) {
@@ -2049,7 +2207,7 @@ fn convert_anthropic_messages(
             other => out.push(RichChatMessage::simple(role, other.to_string())),
         }
     }
-    out
+    Ok(out)
 }
 
 pub async fn anthropic_messages(
@@ -2152,7 +2310,17 @@ pub async fn anthropic_messages(
         }
     };
 
-    let rich_messages = convert_anthropic_messages(req.system.as_ref(), req.messages);
+    let mut raw_images: Vec<GlimmerMediaItem> = Vec::new();
+    let allow_images = matches!(state.arch, ModelArch::Glimmer | ModelArch::Qwen4);
+    let rich_messages = match convert_anthropic_messages(
+        req.system.as_ref(),
+        req.messages,
+        allow_images,
+        &mut raw_images,
+    ) {
+        Ok(m) => m,
+        Err(problem) => return api.error(problem),
+    };
     let tool_schemas = tool_schemas_map(&tools);
     let opts = OpenAiChatFormatOptions {
         add_generation_prompt: true,
@@ -2165,7 +2333,7 @@ pub async fn anthropic_messages(
     let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
     let submitted = submit(&state, Generation {
         prompt: prompt_text,
-        images: Vec::new(),
+        images: raw_images,
         limit: req.max_tokens,
         sampling,
         stops,
@@ -2820,106 +2988,109 @@ pub async fn decide_endpoint(
         simple_msgs.insert(0, ChatMessage::new(ChatRole::System, rubric));
     }
 
-    let (prompt_tokens, glimmer_images, radix_anchor, rollback_tokens, open_self_msg_token) =
-        if is_qwen4_backend {
-            if !raw_images.is_empty() {
-                return api.error(Problem::field(
-                    "messages",
-                    "unsupported_modality",
-                    "Qwen4-35B-A3B /v1/decide is text-only; omit image inputs.",
+    let (
+        prompt_tokens,
+        glimmer_images,
+        qwen4_media,
+        radix_anchor,
+        rollback_tokens,
+        open_self_msg_token,
+    ) = if is_qwen4_backend {
+        let base_prompt = loopy_gguf::format_qwen4_chat_with_options(
+            &simple_msgs,
+            loopy_gguf::ChatFormatOptions {
+                add_generation_prompt: true,
+                enable_thinking: false,
+                include_bos_token: false,
+            },
+        );
+        let sys_end_byte = base_prompt
+            .find("<|im_end|>\n")
+            .map(|pos| pos + "<|im_end|>\n".len());
+        let (prompt_tokens, glimmer_images, qwen4_media, shared_sys_tokens) =
+            match tokenize_prompt_with_media(&state, &base_prompt, raw_images, sys_end_byte) {
+                Ok(v) => v,
+                Err(problem) => return api.error(problem),
+            };
+        let think_tok = state
+            .tokenizer
+            .token_to_id("<think>")
+            .or_else(|| {
+                state
+                    .tokenizer
+                    .encode("<think>", false)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+            })
+            .unwrap_or(0);
+        let rb = state
+            .tokenizer
+            .encode("<think></think>", false)
+            .map(|v| v.len())
+            .unwrap_or(2)
+            .max(1);
+        (
+            prompt_tokens,
+            glimmer_images,
+            qwen4_media,
+            shared_sys_tokens,
+            rb,
+            think_tok,
+        )
+    } else {
+        let base_prompt = loopy_gguf::format_glimmer_chat_with(
+            &simple_msgs,
+            loopy_gguf::ChatFormatOptions::default(),
+            8,
+            Some(&crate::glimmer::utc_date_today()),
+        );
+        let sys_end_byte = base_prompt
+            .find("<|eot|>")
+            .map(|pos| pos + "<|eot|>".len());
+
+        let (mut prompt_tokens, glimmer_images, qwen4_media, shared_sys_tokens) =
+            match tokenize_prompt_with_media(&state, &base_prompt, raw_images, sys_end_byte) {
+                Ok(v) => v,
+                Err(problem) => return api.error(problem),
+            };
+
+        let open_self_toks = match state.tokenizer.encode(" to=self<|message|>", false) {
+            Ok(t) if !t.is_empty() => t,
+            _ => {
+                return api.error(Problem::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "tokenize_error",
+                    "Failed to encode Glimmer self-channel opener.",
                 ));
             }
-            let base_prompt = loopy_gguf::format_qwen4_chat_with_options(
-                &simple_msgs,
-                loopy_gguf::ChatFormatOptions {
-                    add_generation_prompt: true,
-                    enable_thinking: false,
-                    include_bos_token: false,
-                },
-            );
-            let sys_end_byte = base_prompt
-                .find("<|im_end|>\n")
-                .map(|pos| pos + "<|im_end|>\n".len());
-            let (prompt_tokens, glimmer_images, shared_sys_tokens) =
-                match tokenize_prompt_with_glimmer_images(
-                    &state,
-                    &base_prompt,
-                    Vec::new(),
-                    sys_end_byte,
-                ) {
-                    Ok(v) => v,
-                    Err(problem) => return api.error(problem),
-                };
-            let think_tok = state
-                .tokenizer
-                .token_to_id("<think>")
-                .or_else(|| state.tokenizer.encode("<think>", false).ok().and_then(|v| v.first().copied()))
-                .unwrap_or(0);
-            let rb = state
-                .tokenizer
-                .encode("<think></think>", false)
-                .map(|v| v.len())
-                .unwrap_or(2)
-                .max(1);
-            (prompt_tokens, glimmer_images, shared_sys_tokens, rb, think_tok)
-        } else {
-            let base_prompt = loopy_gguf::format_glimmer_chat_with(
-                &simple_msgs,
-                loopy_gguf::ChatFormatOptions::default(),
-                8,
-                Some(&crate::glimmer::utc_date_today()),
-            );
-            let sys_end_byte = base_prompt
-                .find("<|eot|>")
-                .map(|pos| pos + "<|eot|>".len());
-
-            let (mut prompt_tokens, glimmer_images, shared_sys_tokens) =
-                match tokenize_prompt_with_glimmer_images(
-                    &state,
-                    &base_prompt,
-                    raw_images,
-                    sys_end_byte,
-                ) {
-                    Ok(v) => v,
-                    Err(problem) => return api.error(problem),
-                };
-
-            let open_self_toks = match state.tokenizer.encode(" to=self<|message|>", false) {
-                Ok(t) if !t.is_empty() => t,
-                _ => {
-                    return api.error(Problem::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "tokenize_error",
-                        "Failed to encode Glimmer self-channel opener.",
-                    ));
-                }
-            };
-            let close_user_toks = match state
-                .tokenizer
-                .encode("<|eom|><|start|>assistant to=user<|message|>", false)
-            {
-                Ok(t) if !t.is_empty() => t,
-                _ => {
-                    return api.error(Problem::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "tokenize_error",
-                        "Failed to encode Glimmer decision fast-forward suffix.",
-                    ));
-                }
-            };
-            let open_self_msg_token = *open_self_toks.last().expect("checked non-empty");
-            let rollback_tokens = 1 + close_user_toks.len();
-            prompt_tokens.extend_from_slice(&open_self_toks);
-            prompt_tokens.extend_from_slice(&close_user_toks);
-            let radix_anchor = (shared_sys_tokens / 16) * 16;
-            (
-                prompt_tokens,
-                glimmer_images,
-                radix_anchor,
-                rollback_tokens,
-                open_self_msg_token,
-            )
         };
+        let close_user_toks = match state
+            .tokenizer
+            .encode("<|eom|><|start|>assistant to=user<|message|>", false)
+        {
+            Ok(t) if !t.is_empty() => t,
+            _ => {
+                return api.error(Problem::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "tokenize_error",
+                    "Failed to encode Glimmer decision fast-forward suffix.",
+                ));
+            }
+        };
+        let open_self_msg_token = *open_self_toks.last().expect("checked non-empty");
+        let rollback_tokens = 1 + close_user_toks.len();
+        prompt_tokens.extend_from_slice(&open_self_toks);
+        prompt_tokens.extend_from_slice(&close_user_toks);
+        let radix_anchor = (shared_sys_tokens / 16) * 16;
+        (
+            prompt_tokens,
+            glimmer_images,
+            qwen4_media,
+            radix_anchor,
+            rollback_tokens,
+            open_self_msg_token,
+        )
+    };
 
     let prompt_len = prompt_tokens.len();
     if prompt_len + 4 >= state.ctx_size {
@@ -2939,6 +3110,7 @@ pub async fn decide_endpoint(
     let job = InferenceJob {
         prompt_tokens,
         glimmer_images,
+        qwen4_media,
         max_tokens: cascade_max_tokens.max(1),
         sampling: SamplingParams::default(),
         stop_sequences: Vec::new(),

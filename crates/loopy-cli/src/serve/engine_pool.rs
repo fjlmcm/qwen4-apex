@@ -15,21 +15,22 @@ use loopy_cuda::qwen4_apex::{
     Q4aDecideResult, Q4aDecideSpec, Q4aSampleParam, Q4A_MAX_DECIDE_LABELS, Q4A_MAX_LABEL_VARS,
 };
 use loopy_engine::{
-    speculative::generate_until, BatchGemma4Engine, GlimmerRawImage, SamplingMode, SpecMode,
-    StopReason,
+    speculative::generate_until, BatchGemma4Engine, GlimmerRawImage, Qwen4RawMedia, SamplingMode,
+    SpecMode, StopReason,
 };
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaGlimmerEngine, CudaInkling2Engine,
-    CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkRunStats, GenerateConfig,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, CudaQwen4Vision, DSparkRunStats, GenerateConfig,
     GlimmerDecideSlotInput, GlimmerImageSpan, Q4DFlashRunStats, Qwen4DecideSlotInput,
+    Qwen4ImageSpan,
 };
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 
 #[cfg(not(target_os = "macos"))]
-use crate::common::{inkling2_generate, qwen4_generate, RuntimeOpts};
+use crate::common::{inkling2_generate, qwen4_generate_with_vision, RuntimeOpts};
 use crate::common::{prepare_prefix_cache_safe, LoadedRuntime};
 use crate::sys::peak_rss_bytes;
 
@@ -111,6 +112,8 @@ pub struct InferenceJob {
     pub prompt_tokens: Vec<u32>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub glimmer_images: Vec<GlimmerRawImage>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub qwen4_media: Vec<Qwen4RawMedia>,
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     pub stop_sequences: Vec<String>,
@@ -966,11 +969,45 @@ fn parse_qwen4_system2_cascade_output(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn encode_qwen4_media_batch(
+    vision: &mut Option<CudaQwen4Vision>,
+    groups: &[&[Qwen4RawMedia]],
+) -> Result<Vec<Vec<Qwen4ImageSpan>>, String> {
+    let total: usize = groups.iter().map(|g| g.len()).sum();
+    if total == 0 {
+        return Ok(vec![Vec::new(); groups.len()]);
+    }
+    let Some(vis) = vision.as_mut() else {
+        return Err("Multimodal image/video input requires --mmproj (mmproj-BF16.gguf).".into());
+    };
+    let mut flat: Vec<Qwen4RawMedia> = Vec::with_capacity(total);
+    for g in groups {
+        flat.extend_from_slice(g);
+    }
+    let encoded = vis
+        .encode_raw_media(&flat)
+        .map_err(|e| format!("Qwen4 vision encoding failed: {e}"))?;
+    let mut iter = encoded.into_iter();
+    let mut out = Vec::with_capacity(groups.len());
+    for g in groups {
+        let mut spans = Vec::with_capacity(g.len());
+        for _ in 0..g.len() {
+            spans.push(iter.next().ok_or_else(|| {
+                "Qwen4 vision batch count mismatch".to_string()
+            })?);
+        }
+        out.push(spans);
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_qwen4_hybrid_worker(
     mut single_engine: CudaQwen4Engine,
     mut dflash: Option<CudaQwen4DFlash2Drafter>,
     mut batch_engine: Option<BatchQwen4Engine>,
+    mut vision: Option<CudaQwen4Vision>,
     tokenizer: Arc<Tokenizer>,
     spec_mode: SpecMode,
     draft_len: usize,
@@ -1011,13 +1048,22 @@ pub fn spawn_qwen4_hybrid_worker(
                 batch_engine.is_some() && (pending.len() >= 2 || needs_batch_feature);
             if use_batch {
                 if let Some(ref mut b_eng) = batch_engine {
-                    run_qwen4_batch_drain(b_eng, &mut pending, &rx, &tokenizer, &eog_ids, &metrics);
+                    run_qwen4_batch_drain(
+                        b_eng,
+                        &mut vision,
+                        &mut pending,
+                        &rx,
+                        &tokenizer,
+                        &eog_ids,
+                        &metrics,
+                    );
                 }
             } else if let Some(job) = pending.pop_front() {
                 let guard = ActiveMetricGuard::acquire_from_queue(&metrics);
                 run_qwen4_single_job(
                     &mut single_engine,
                     &mut dflash,
+                    &mut vision,
                     &mut last_dflash,
                     &tokenizer,
                     &eog_ids,
@@ -1042,6 +1088,7 @@ pub fn spawn_qwen4_hybrid_worker(
 fn run_qwen4_single_job(
     engine: &mut CudaQwen4Engine,
     dflash: &mut Option<CudaQwen4DFlash2Drafter>,
+    vision: &mut Option<CudaQwen4Vision>,
     last_dflash: &mut Option<Q4DFlashRunStats>,
     tokenizer: &Tokenizer,
     eog_ids: &[u32],
@@ -1069,6 +1116,19 @@ fn run_qwen4_single_job(
         return;
     }
 
+    let vision_spans = if job.qwen4_media.is_empty() {
+        Vec::new()
+    } else {
+        match encode_qwen4_media_batch(vision, &[job.qwen4_media.as_slice()]) {
+            Ok(mut v) => v.pop().unwrap_or_default(),
+            Err(msg) => {
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = job.tx.send(StreamEvent::Error(msg));
+                return;
+            }
+        }
+    };
+
     // Unlock 100% mathematically lossless temp > 0 MTP & DFlash2 speculative decoding!
     let (eff_spec, eff_draft) = if job.sampling.is_greedy() || !job.sampling.has_penalties() {
         (spec_mode, draft_len)
@@ -1094,11 +1154,12 @@ fn run_qwen4_single_job(
     let mut stopped_early: Option<String> = None;
     let mut emitted_tokens = 0usize;
 
-    let res = qwen4_generate(
+    let res = qwen4_generate_with_vision(
         engine,
         dflash,
         last_dflash,
         &job.prompt_tokens,
+        &vision_spans,
         &cfg,
         |toks| {
             if job.tx.is_closed() || stopped_early.is_some() {
@@ -1173,6 +1234,7 @@ fn run_qwen4_single_job(
 #[cfg(not(target_os = "macos"))]
 fn run_qwen4_batch_drain(
     engine: &mut BatchQwen4Engine,
+    vision: &mut Option<CudaQwen4Vision>,
     pending: &mut VecDeque<InferenceJob>,
     rx: &mpsc::Receiver<InferenceJob>,
     tokenizer: &Tokenizer,
@@ -1211,8 +1273,25 @@ fn run_qwen4_batch_drain(
         }
 
         if !decide_admitted.is_empty() {
+            let media_groups: Vec<&[Qwen4RawMedia]> = decide_admitted
+                .iter()
+                .map(|(_, job, _, _)| job.qwen4_media.as_slice())
+                .collect();
+            let decide_spans = match encode_qwen4_media_batch(vision, &media_groups) {
+                Ok(v) => v,
+                Err(msg) => {
+                    for (slot_idx, job, _, _) in decide_admitted {
+                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        if let Some(spec) = job.decision {
+                            let _ = spec.reply_tx.send(Err(msg.clone()));
+                        }
+                        let _ = engine.reset_slot(slot_idx);
+                    }
+                    continue;
+                }
+            };
             let mut inputs: Vec<Qwen4DecideSlotInput<'_>> = Vec::with_capacity(decide_admitted.len());
-            for (slot_idx, job, _, _) in &decide_admitted {
+            for (idx, (slot_idx, job, _, _)) in decide_admitted.iter().enumerate() {
                 let dspec = job.decision.as_ref().unwrap();
                 let mut q_spec = Q4aDecideSpec {
                     n_labels: dspec.labels.len().min(Q4A_MAX_DECIDE_LABELS) as u32,
@@ -1237,6 +1316,7 @@ fn run_qwen4_batch_drain(
                 inputs.push(Qwen4DecideSlotInput {
                     slot: *slot_idx,
                     prompt: job.prompt_tokens.as_slice(),
+                    vision_spans: decide_spans[idx].as_slice(),
                     radix_anchor: dspec.radix_anchor,
                     spec: q_spec,
                     allow_cascade,
@@ -1368,8 +1448,15 @@ fn run_qwen4_batch_drain(
                 let _ = job.tx.send(StreamEvent::Error(err.to_string()));
                 continue;
             }
+            let first_vis_tok = job
+                .qwen4_media
+                .iter()
+                .map(|m| m.token_offset)
+                .min()
+                .unwrap_or(job.prompt_tokens.len())
+                .min(job.prompt_tokens.len());
             let matched = engine
-                .match_prefix_cache(slot_idx, &job.prompt_tokens)
+                .match_prefix_cache_up_to(slot_idx, &job.prompt_tokens, first_vis_tok)
                 .unwrap_or(0);
             chat_admitted.push((slot_idx, job, guard, t_req, sampler, first_mask, matched));
             if chat_admitted.len() >= 32 {
@@ -1377,9 +1464,13 @@ fn run_qwen4_batch_drain(
             }
         }
 
-        let packed_chat_on = std::env::var("LOOPY_QWEN4_PACKED_PREFILL")
-            .map(|v| v.trim() != "0")
-            .unwrap_or(true)
+        let any_chat_vis = chat_admitted
+            .iter()
+            .any(|(_, job, _, _, _, _, _)| !job.qwen4_media.is_empty());
+        let packed_chat_on = !any_chat_vis
+            && std::env::var("LOOPY_QWEN4_PACKED_PREFILL")
+                .map(|v| v.trim() != "0")
+                .unwrap_or(true)
             && !std::env::var("LOOPY_QWEN4_BATCH_EXACT").is_ok_and(|v| v.trim() == "1");
 
         if chat_admitted.len() >= 2 && packed_chat_on {
@@ -1493,8 +1584,24 @@ fn run_qwen4_batch_drain(
                     }
                 }
             }
-        } else {
-            for (slot_idx, mut job, guard, t_req, mut sampler, first_mask, matched) in chat_admitted
+        } else if !chat_admitted.is_empty() {
+            let media_groups: Vec<&[Qwen4RawMedia]> = chat_admitted
+                .iter()
+                .map(|(_, job, _, _, _, _, _)| job.qwen4_media.as_slice())
+                .collect();
+            let chat_spans = match encode_qwen4_media_batch(vision, &media_groups) {
+                Ok(v) => v,
+                Err(msg) => {
+                    for (slot_idx, job, _, _, _, _, _) in chat_admitted {
+                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = job.tx.send(StreamEvent::Error(msg.clone()));
+                        let _ = engine.reset_slot(slot_idx);
+                    }
+                    continue;
+                }
+            };
+            for ((slot_idx, mut job, guard, t_req, mut sampler, first_mask, matched), vis_spans) in
+                chat_admitted.into_iter().zip(chat_spans.into_iter())
             {
                 let suffix = &job.prompt_tokens[matched..];
                 let prefill_res = if !job.sampling.is_greedy() || first_mask.is_some() {
@@ -1506,17 +1613,39 @@ fn run_qwen4_batch_drain(
                             sampler.next_uniform_f32()
                         },
                     );
-                    engine.prefill_slot_sampled_at(
+                    if vis_spans.is_empty() {
+                        engine.prefill_slot_sampled_at(
+                            slot_idx,
+                            suffix,
+                            matched,
+                            1024,
+                            sp,
+                            first_mask.as_deref().map(Vec::as_slice),
+                            &[],
+                        )
+                    } else {
+                        engine.prefill_slot_vision_sampled_at(
+                            slot_idx,
+                            suffix,
+                            &vis_spans,
+                            matched,
+                            1024,
+                            sp,
+                            first_mask.as_deref().map(Vec::as_slice),
+                            &[],
+                        )
+                    }
+                } else if vis_spans.is_empty() {
+                    engine.prefill_slot_at(slot_idx, suffix, matched, 1024, SamplingMode::Greedy)
+                } else {
+                    engine.prefill_slot_vision_at(
                         slot_idx,
                         suffix,
+                        &vis_spans,
                         matched,
                         1024,
-                        sp,
-                        first_mask.as_deref().map(Vec::as_slice),
-                        &[],
+                        SamplingMode::Greedy,
                     )
-                } else {
-                    engine.prefill_slot_at(slot_idx, suffix, matched, 1024, SamplingMode::Greedy)
                 };
 
                 match prefill_res {

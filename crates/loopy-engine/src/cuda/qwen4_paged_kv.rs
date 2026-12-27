@@ -548,6 +548,14 @@ impl Qwen4PrefixCache {
 
     /// Finds the longest cached exact prefix strictly shorter than `prompt` (leaving >= 1 token).
     pub fn find_longest_match(&mut self, prompt: &[u32]) -> Option<usize> {
+        self.find_longest_match_up_to(prompt, prompt.len())
+    }
+
+    pub fn find_longest_match_up_to(
+        &mut self,
+        prompt: &[u32],
+        max_prefix_len: usize,
+    ) -> Option<usize> {
         if self.max_entries == 0 || prompt.len() < 32 {
             return None;
         }
@@ -555,7 +563,7 @@ impl Qwen4PrefixCache {
         let mut best_len = 0usize;
         for (i, entry) in self.entries.iter().enumerate() {
             let n = entry.tokens.len();
-            if n < prompt.len() && n > best_len && prompt[..n] == entry.tokens[..] {
+            if n <= max_prefix_len && n < prompt.len() && n > best_len && prompt[..n] == entry.tokens[..] {
                 best_len = n;
                 best_idx = Some(i);
             }

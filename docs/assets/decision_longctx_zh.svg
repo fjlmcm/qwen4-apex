@@ -20,8 +20,8 @@
     .val { font-size: 10.6px; font-weight: 700; fill: #f8fafc; }
   </style>
   <rect x="2" y="2" width="956" height="440" rx="14" fill="url(#bgD)" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="34" class="font title">Qwen4-Apex v0.1.0 · 百万上下文 (1M) 加速与原生 0-Decode 决策引擎</text>
-  <text x="32" y="53" class="font sub">FP16 Tensor-Core 索引器 + 2-Pass 粗排 Top-K（1M TTFT 提速 3.12x）· Packed Ragged POST /v1/decide（高达 67.5万/h）</text>
+  <text x="32" y="34" class="font title">Qwen4-Apex v0.2.0 · 百万上下文 (1M) 加速与多模态 0-Decode 决策引擎</text>
+  <text x="32" y="53" class="font sub">FP16 TC 索引器（1M 提速 3.12x）· 文本 /v1/decide 67.5万/h · 图片 10.3万/h &amp; MP4 视频 5.5万/h（复用 3,557 规则缓存）</text>
 
   <rect x="24" y="68" width="448" height="338" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <text x="40" y="90" class="font pt">1. 真 1M (100万) 上下文捞针解码与 TTFT（全员 PASS）</text>
@@ -79,5 +79,5 @@
   <rect x="504" y="358" width="45" height="15" rx="4" fill="url(#sG)"/>
   <text x="557" y="370" class="mono lbl-d">197,300/h (慢 3.42x!)</text>
 
-  <text x="480" y="427" text-anchor="middle" class="mono" font-size="9.6" fill="#94a3b8">全 5 档显卡 512K FP8 捞针 100% PASS: 5090 58.7s/155.6 · PRO 6000 63.5s/159.5 · 48G 84.6s/179.2 · H800 106.3s/121.9 · A800 139.4s/97.0</text>
+  <text x="480" y="427" text-anchor="middle" class="mono" font-size="9.6" fill="#94a3b8">多模态 /v1/decide (3,557 缓存): 5090 10.29万图/h &amp; 5.54万视频/h (40.4ms) · 4090 48G 8/8 6.57万图/h &amp; 6/6 4.08万视频/h (58.4ms)</text>
 </svg>

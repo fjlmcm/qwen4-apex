@@ -30,6 +30,7 @@ use loopy_gguf::{DFlash2Config, SafetensorsFile};
 use crate::cuda::gemma4::SamplingMode;
 use crate::cuda::qwen4::{CudaQwen4Engine, SpecDraftDist};
 use crate::error::{EngineError, Result};
+use crate::qwen4_mm::Qwen4ImageSpan;
 use crate::speculative::{GenerateConfig, GenerationOutput, SpecMode, SpecStats, StopReason};
 
 const DEFAULT_DFLASH_SHORTLIST: usize = 49_152;
@@ -1567,6 +1568,31 @@ pub fn generate_qwen4_dflash2<F>(
     prompt_tokens: &[u32],
     cfg: &GenerateConfig,
     run_stats: &mut Q4DFlashRunStats,
+    on_tokens: F,
+) -> Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
+    generate_qwen4_dflash2_with_vision(
+        engine,
+        drafter,
+        prompt_tokens,
+        &[],
+        cfg,
+        run_stats,
+        on_tokens,
+    )
+}
+
+/// Runs multimodal DFlash2 block drafting + hybrid SuffixDrafter with Qwen4 ViT embeddings
+/// and 3D Interleaved M-RoPE (`sections = [11, 11, 10]`).
+pub fn generate_qwen4_dflash2_with_vision<F>(
+    engine: &mut CudaQwen4Engine,
+    drafter: &mut CudaQwen4DFlash2Drafter,
+    prompt_tokens: &[u32],
+    vision_spans: &[Qwen4ImageSpan],
+    cfg: &GenerateConfig,
+    run_stats: &mut Q4DFlashRunStats,
     mut on_tokens: F,
 ) -> Result<GenerationOutput>
 where
@@ -1581,7 +1607,7 @@ where
     if (!greedy && cfg.sampling.has_penalties())
         || matches!(cfg.spec_mode, SpecMode::Off | SpecMode::Suffix)
     {
-        return engine.generate_with_callback(prompt_tokens, cfg, on_tokens);
+        return engine.generate_with_vision_callback(prompt_tokens, vision_spans, cfg, on_tokens);
     }
 
     let window_cap = drafter.config().effective_sliding_window();
@@ -1596,8 +1622,9 @@ where
     run_stats.hist = vec![0; 16];
 
     let pf_t0 = Instant::now();
-    let pf = engine.prefill_with_dflash_taps(
+    let pf = engine.prefill_with_vision_and_dflash_taps(
         prompt_tokens,
+        vision_spans,
         if greedy {
             SamplingMode::Greedy
         } else {

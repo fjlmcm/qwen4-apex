@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Qwen4-Apex v0.1.0 · Bare-Metal Linux NVIDIA GPU One-Command Launcher
+# Qwen4-Apex v0.2.0 · Bare-Metal Linux NVIDIA GPU One-Command Launcher
 # Supports:
-#   - 32 GB GPUs (RTX 5090 sm_120a) -> bartowski Q4_K_M + DFlash2 (1M NF4 context, 632 tok/s C=1, 675K decisions/h)
+#   - 32 GB GPUs (RTX 5090 sm_120a) -> bartowski Q4_K_M + DFlash2 + Vision/Video (mmproj-BF16.gguf, 1M NF4 context)
 #                                      OR QUALITY=ud-q6 -> Unsloth UD-Q6_K_XL (--no-mtp --kv-bits 4 + engram-Q8_0, 0 VRAM PLE!)
-#   - 48 GB GPUs (RTX 4090 48G / L40S / RTX 6000 Ada sm_89) -> Unsloth UD-Q6_K_XL + engram-Q8_0 (near-lossless > FP8 + 1M FP8!)
-#   - 80 GB GPUs (A100 / A800 sm_80, H100 / H800 sm_90)     -> Unsloth UD-Q6_K_XL + engram-Q8_0 + C=128 Mega-Pool + 1M FP8!
-#   - 96 GB GPUs (RTX PRO 6000 Blackwell sm_120a)           -> Unsloth UD-Q6_K_XL + engram-Q8_0 + 5.45M FP8 / 10.04M NF4 KV!
+#   - 48 GB GPUs (RTX 4090 48G / L40S / RTX 6000 Ada sm_89) -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video + 1M FP8!
+#   - 80 GB GPUs (A100 / A800 sm_80, H100 / H800 sm_90)     -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video + C=128 + 1M FP8!
+#   - 96 GB GPUs (RTX PRO 6000 Blackwell sm_120a)           -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video + 5.45M FP8 / 10.04M NF4 KV!
 #
 # Environment toggles:
 #   QUALITY=auto|ud-q6|q4     (default: auto -> ud-q6 on >=46GB, q4 on 32GB; set QUALITY=ud-q6 on 32GB for --no-mtp near-lossless)
+#   ENABLE_VISION=auto|1|0    (default: auto -> downloads & attaches 861 MiB mmproj-BF16.gguf on >=32GB except 32GB ud-q6)
 #   ENABLE_DFLASH=1|0         (default: 1 -> downloads & attaches RadixArk/Qwen4-35B-A3B-Dflash2 790MB drafter)
 #   DECISION_MODE=0|1         (default: 0 -> set 1 for dedicated 0-decode POST /v1/decide Mega-Pool)
 #   KV_BITS=4|8|16            (default: auto -> 4 for 32GB 1M or 32GB ud-q6, 8 FP8 everywhere else)
@@ -23,6 +24,7 @@ MODEL_DIR="${MODEL_DIR:-$ROOT/models}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 QUALITY="${QUALITY:-auto}"
+ENABLE_VISION="${ENABLE_VISION:-auto}"
 ENABLE_DFLASH="${ENABLE_DFLASH:-1}"
 DECISION_MODE="${DECISION_MODE:-0}"
 KV_BITS="${KV_BITS:-}"
@@ -107,13 +109,23 @@ if [[ -z "$MEGA_KV_POOL" ]]; then
   fi
 fi
 
+if [[ "$ENABLE_VISION" == "auto" ]]; then
+  if [[ "$QUALITY" == "ud-q6" ]] && (( VRAM_MIB < 40000 )); then
+    ENABLE_VISION=0
+  elif (( VRAM_MIB >= 30000 )); then
+    ENABLE_VISION=1
+  else
+    ENABLE_VISION=0
+  fi
+fi
+
 if [[ "$DECISION_MODE" == "1" ]]; then
   ENABLE_DFLASH=0
   MEGA_KV_POOL=1
   echo "[qwen4-apex] DECISION_MODE=1 enabled: Dedicated 0-decode POST /v1/decide Mega-Pool (--mega-pool --spec off)"
 fi
 
-echo "[qwen4-apex] GPU: $GPU_NAME (${VRAM_MIB} MiB, sm_${CC_RAW}) | QUALITY=$QUALITY | NO_MTP=$NO_MTP | DFLASH2=$ENABLE_DFLASH | CTX=$CTX_SIZE | PARALLEL=$PARALLEL | KV_BITS=$KV_BITS | MEGA_POOL=$MEGA_KV_POOL | GDN_BF16=$GDN_BF16"
+echo "[qwen4-apex] GPU: $GPU_NAME (${VRAM_MIB} MiB, sm_${CC_RAW}) | QUALITY=$QUALITY | NO_MTP=$NO_MTP | VISION=$ENABLE_VISION | DFLASH2=$ENABLE_DFLASH | CTX=$CTX_SIZE | PARALLEL=$PARALLEL | KV_BITS=$KV_BITS | MEGA_POOL=$MEGA_KV_POOL | GDN_BF16=$GDN_BF16"
 
 resolve_release_base() {
   if [[ -n "${LOOPY_RELEASE_URL:-}" ]]; then
@@ -193,8 +205,8 @@ PLE_GGUF=""
 if [[ "$QUALITY" == "ud-q6" ]]; then
   MAIN_GGUF="Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
   MAIN_URL="${HF_ENDPOINT}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
-  PLE_GGUF="engram-Q8_0.gguf_file"
-  PLE_URL="${HF_ENDPOINT}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/engram-Q8_0.gguf_file"
+  PLE_GGUF="Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+  PLE_URL="${HF_ENDPOINT}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
   MODEL_ALIAS="Qwen4-35B-A3B-UD-Q6_K_XL-Apex"
 else
   MAIN_GGUF="Qwen4-35B-A3B-Q4_K_M.gguf"
@@ -209,6 +221,11 @@ if [[ -n "$PLE_GGUF" ]]; then
   dl "$PLE_GGUF" "$PLE_URL" &
   PID_P=$!
 fi
+PID_V=""
+if [[ "$ENABLE_VISION" == "1" ]]; then
+  dl "mmproj-BF16.gguf" "${HF_ENDPOINT}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf" &
+  PID_V=$!
+fi
 PID_D1=""
 PID_D2=""
 if [[ "$ENABLE_DFLASH" == "1" ]]; then
@@ -220,12 +237,18 @@ fi
 
 wait "$PID_M"
 [[ -n "$PID_P" ]] && wait "$PID_P"
+[[ -n "$PID_V" ]] && wait "$PID_V"
 [[ -n "$PID_D1" ]] && wait "$PID_D1"
 [[ -n "$PID_D2" ]] && wait "$PID_D2"
 
 EXTRA_ARGS=()
 if [[ -n "$PLE_GGUF" ]]; then
   EXTRA_ARGS+=(--ple "$MODEL_DIR/$PLE_GGUF")
+fi
+if [[ "$ENABLE_VISION" == "1" ]]; then
+  EXTRA_ARGS+=(--mmproj "$MODEL_DIR/mmproj-BF16.gguf")
+else
+  export LOOPY_QWEN4_MMPROJ=off
 fi
 if [[ "$NO_MTP" == "1" ]]; then
   EXTRA_ARGS+=(--no-mtp)

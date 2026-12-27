@@ -89,7 +89,10 @@ int32_t loopy_cuda_q4a_qsa_kvwrite_paged(
     uint64_t batch_slots,     // [n_tok] u32 or 0
     uint64_t q_out,
     uint64_t gate_out,
-    uint32_t qkv_stride
+    uint32_t qkv_stride,
+    uint64_t mrope_pos_3d,      // [mrope_pos_len * 3] i32 (pt, ph, pw) or 0
+    uint32_t mrope_pos_len,
+    uint64_t slot_mrope_deltas  // [max_slots] i32 or 0
 );
 
 // 2. Compact 16-tok k_raw ring + Paged FP16 k_pool updater (race-free for prefill & decode!).
@@ -112,7 +115,10 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_paged(
     uint64_t state,
     int32_t indirect_pos,
     uint64_t batch_pos,
-    uint64_t batch_slots
+    uint64_t batch_slots,
+    uint64_t mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    uint64_t slot_mrope_deltas
 );
 
 // 3. Paged FP16 Lightning Indexer block scorer -> writes block_scores [n_tok, max_blocks] f32.
@@ -138,7 +144,10 @@ int32_t loopy_cuda_q4a_qsa_indexer_score_paged(
     uint64_t batch_pos,
     uint64_t batch_slots,
     uint32_t max_blocks,
-    uint64_t block_scores
+    uint64_t block_scores,
+    uint64_t mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    uint64_t slot_mrope_deltas
 );
 
 // 3b. Deterministic 8-bit radix top-K block selector (mirrors qwen4_ops.cu, exported standalone).
@@ -404,7 +413,8 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
     uint32_t kpool,
     uint32_t rope_dim,
     float rope_theta,
-    float eps
+    float eps,
+    uint64_t slot_mrope_deltas
 );
 
 #ifdef __cplusplus

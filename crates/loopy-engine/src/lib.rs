@@ -2,6 +2,7 @@ pub mod error;
 pub mod glimmer_mm;
 pub mod glimmer_spec;
 pub mod profiler;
+pub mod qwen4_mm;
 pub mod qwen4_spec_policy;
 pub mod speculative;
 
@@ -79,12 +80,12 @@ pub use weights::{
 #[cfg(not(target_os = "macos"))]
 pub use cuda::{
     dspark_policy_from_env, dspark_policy_from_env_with, generate_dspark, generate_dspark_with,
-    generate_qwen4_dflash2, glimmer_draft_tree, glimmer_lookup_continuation,
-    parse_glimmer_lora_spec, warmup_dspark,
-    warmup_qwen4_dflash2, AssistantWeights, BatchEngineConfig, BatchGemma4Engine,
+    generate_qwen4_dflash2, generate_qwen4_dflash2_with_vision, glimmer_draft_tree,
+    glimmer_lookup_continuation, parse_glimmer_lora_spec, warmup_dspark, warmup_qwen4_dflash2, AssistantWeights, BatchEngineConfig, BatchGemma4Engine,
     BatchInkling2Engine, BatchQwen4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput,
     BatchedKvCache, CudaDSparkDrafter, CudaGlimmerEngine, CudaGlimmerVision, CudaInkling2Engine,
-    CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, EngineConfig,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, CudaQwen4Vision, DSparkCudaOptions, DSparkRunStats,
+    EngineConfig,
     ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, GlimmerCudaOptions,
     GlimmerDecideSlotInput, GlimmerLoraSpec, GlimmerRunStats,
     Inkling2RepackMode, Inkling2Weights, KvCache, LoadOptions, ModelWeights, PrefillOutput,
@@ -105,6 +106,13 @@ pub use glimmer_mm::{
     GlimmerVideoOptions,
 };
 pub use profiler::{EngineProfile, StageProfile};
+pub use qwen4_mm::{
+    build_qwen4_mrope_positions, decode_qwen4_rgb, default_qwen4_max_image_tokens,
+    default_qwen4_max_video_frame_tokens, inspect_qwen4_image_tokens,
+    inspect_qwen4_video_frame_tokens, qwen4_smart_resize, Qwen4DecodedRgb, Qwen4ImageSpan,
+    Qwen4RawMedia, QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID,
+    QWEN4_VISION_START_ID,
+};
 pub use speculative::{
     generate_with_callback, GenerateConfig, GenerationOutput, SpecMode, SpecStats,
     SpeculativeSession, StepTokens, StopReason,

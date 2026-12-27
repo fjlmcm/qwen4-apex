@@ -2,6 +2,36 @@
 
 All notable changes to **`qwen4-apex`** are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Deep-Water Production Serving Engine, Blackwell Native `mxf4nvf4` FP4×FP4 TC, Single-24 GB Unlock, Zero-NCCL `TP=2/EP=2`, Native Audio Omni (`AuT-648M`) & Cross-Arch FP16 TC DFlash2
+
+- **Hardware Low-Precision Tensor Core GEMMs + Single-24 GB NVFP4 Unlock + Official `repack_nvfp4` (`crates/loopy-cuda/kernels/qwen4_mmq_nvfp4.cuh`, `qwen4_mmq_fp8.cuh`, `crates/loopy-gguf/examples/repack_nvfp4.rs`)**:
+  - Implemented Blackwell `sm_120a` native 3-stage `cp.async` block-scaled FP4×FP4 Tensor-Core grouped MoE (`mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3`, zero host sync, CUDA-Graph-safe, auto-gated at `n_tok >= 64` via `LOOPY_QWEN4_NVFP4_TC_MIN_TOK` so compute-bound prefill wins while bandwidth-bound `C=32` avoids regression).
+  - Implemented Ada/Hopper/Blackwell (`sm_89/90/120a`) blockwise-64 FP8×FP8 Tensor-Core BF16 dense GEMM (`qwen4_mmq_fp8.cuh`) and fused non-Blackwell NVFP4 dequant inside `qwen4_mmq.cuh`.
+  - Shipped official `repack_nvfp4` example converting `UD-Q6_K_XL` (28.36 GiB) → `NVFP4` (`20.25 GiB`, 123/123 routed MoE tensors, `cos=0.9955`) in `28.5 s`.
+  - **RTX 5090 32 GB (`sm_120a`, NVFP4)**: Pinned DFlash2 **`749.8 tok/s`** avg (**peak `845.2 tok/s`**); native `mxf4nvf4` TC boosts 2K Prefill **`9,861.8 → 10,943.0 tok/s` (`+11.0%`)**, 4K Prefill **`9,936.4 → 10,968.9 tok/s` (`+10.4%`)**, `C=16` **`1,025.1 → 1,108.4 tok/s` (`+8.1%`)**, `C=32` **`1,948.5 tok/s`** (zero regression); full NVFP4 + FP8 ViT (`0.85 GiB`) + DFlash2 + 32K FP8 KV fits in **`27.42 GiB`** with **`1.16 GiB` Host RSS** (`--engram-stream`).
+  - **Single RTX 4090 24 GB (`sm_89`, NVFP4 `--no-mtp`)**: Unlocks full 35B-A3B on a single 24 GB consumer GPU — **`526.7 tok/s`** (peak **`589.8`**) pinned or **`445.5 tok/s`** (peak `537.6`) in **`23.23 GiB` VRAM / `0.98 GiB` Host RSS** (`5/5` QA PASS).
+- **Zero-NCCL P2P Multi-GPU `TP=2 / EP=2` (`--tp 2`, `crates/loopy-engine/src/cuda/qwen4_tp.rs`)**:
+  - Splits `UD-Q6_K_XL` (`28.36 GiB`) + DFlash2 + FP8 ViT + full 32K FP8 KV across `2× RTX 4090 24 GB` (GPU0 `22.22 GiB`, GPU1 `13.23 GiB` w/ `--no-mtp`): `C=1` DFlash2 **`426.2 tok/s`** (peak **`531.6`**), 720p Vision OCR **`484.9 tok/s`**, `C=4` **`386.1`**, `C=8` **`621.0`**, `C=16` **`765.4 tok/s`**.
+- **Native CUDA Audio / Qwen4-Omni (`--audio-mmproj`, `qwen4_audio.cu`, `tools/pack_qwen4_audio_mmproj.py`)**:
+  - Implemented 32-layer AuT-648M CUDA audio encoder + Zero-LoRA bridge (`0.74 GiB` FP8 / `1.32 GiB` BF16 VRAM) + OpenAI `input_audio` & audio `POST /v1/decide`.
+  - **RTX 4090 48 GB (`UD-Q6_K_XL` + Vision + Audio + DFlash2 co-resident in `36.46 GiB`)**: EN ASR **`395.1 tok/s`**, ZH ASR `132.8 tok/s`, joint Image+Audio Omni **`381.0 tok/s`**, audio `/v1/decide` **`93,205 clips/hour`** (`25.89/s`, `36.9–52.2 ms`).
+- **True Interleaved Chunked Prefill + Adaptive Batch MTP + Batch DFlash2 (`C=2..4`)**:
+  - Added `--chunk-prefill <N>` (default `512`) interleaving `ActiveQwen4SlotState::Prefilling` chunks with active online decode: cuts worst **Max ITL `7.39×` (`780.8 → 105.7 ms`)** on RTX 4090 48G `UD-Q6_K_XL` under 2× 5,797-token prefill bursts.
+  - Added `AdaptiveBatchMtpController` (`auto` default) with lossless 2-step calibration preserving `slot_ready`: automatically probes 24 drafts on A800 `Q4_K_M` prose → triggers **`176` bypasses**, recovering `0.843×/0.868×` negative ROI to **`0.989×/0.995×`**, while RTX 4090 48G `UD-Q6_K_XL` retains **`+23.4%`** (`C=2`: `276.8 → 341.6`) and **`+15.3%`** (`C=4`: `432.0 → 498.0`, `4/4` bit-exact).
+  - Added `Batch DFlash2` (`C=2..4`, `+120 MiB` VRAM, works even with `--no-mtp`) reusing the 16 zero-replay GDN/PLE checkpoints (`n_ver = C*(k+1) <= 16`): RTX 5090 NVFP4 `C=2` **`486.9 → 609.3 tok/s` (`+25.1%`, `304.6/user`, `2/2` bit-exact)**, `C=4` **`705.8 tok/s` (`+1.9%`, `4/4` bit-exact, `82.2%` accept)**; A800 `Q4_K_M` `C=2` **`+10.6%`** (`80.56%` accept).
+- **Zero-Overhead Joint FSM Structured Output + DFlash2 + Deterministic Jump-Forward (`json_grammar.rs`, `qwen4.rs`, `qwen4_dflash.rs`)**:
+  - Keeps `C=1` `json_schema`/`json_object` on `CudaQwen4Engine + DFlash2` with CUDA-Graph-captured per-position masked verify (`forward_verify_masked_pq_with_replay`) and `JsonGrammarSession::forced_draft_tokens` proposing forced JSON structural literals at zero drafter cost.
+  - **RTX 5090 (NVFP4)**: **`4/4` strict schema valid**, **`227.9 → 345.0 tok/s` (`+51.4%`, peak `417.6 tok/s`, `32` jump tokens)**; **RTX 4090 48G (`UD-Q6_K_XL`)**: **`4/4` strict schema valid**, **`162.1 → 230.4 tok/s` (`+42.1%`, peak `283.3 tok/s`, `34` jump tokens)**.
+- **Single-Node 3-Tier Prefix Cache (`VRAM → Host DRAM → NVMe`) + Full Production Prometheus `/metrics`**:
+  - Implemented `VRAM → Host DRAM (--kv-host-cache-gb) → NVMe (--kv-cache-dir)` atomic `.q4kv` snapshots with model/kv_bits fingerprint + FNV-1a checksum & cold restart indexing: RTX 4090 48G (`3,654` tok) achieves **`4.64×` Host DRAM TTFT speedup (`655.35 → 141.28 ms`)** and **`1.82×` NVMe cold-restart TTFT speedup (`631.94 → 347.31 ms`, `100%` exact match)**.
+  - Added lock-free Prometheus TTFT & TPOT Histograms (`loopy_ttft_seconds_bucket`, `loopy_tpot_seconds_bucket`), 3-tier cache metrics, per-mode speculative acceptance rates, adaptive MTP bypasses, chunked prefill counts, and FSM jump-forward token counters.
+- **Cross-Architecture FP16 Tensor-Core DFlash2 + FP8 ViT + `--engram-stream` (`a7cc66f`)**:
+  - **H800 PCIe (`sm_90`, `UD-Q6_K_XL`)**: FP16 TC DFlash2 **`261.0 → 368.3 tok/s` (`+41.1%` vs scalar, peak `477.6`, `+15.0%` vs MTP, `4/4` bit-exact)**.
+  - **A800-SXM4 (`sm_80`, `Q4_K_M`)**: DFlash2 **`193.9 → 316.8 tok/s` (`+63.4%`, peak `386.4`, `+28.4%` vs MTP)**.
+  - Verified **`182/182` local host tests** and **`11/11` `qwen4_apex_tests`** (including `test_8`, `test_9`, `test_10`, `test_11`) across `sm_80`, `sm_89`, and `sm_120a`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Native Multimodal Vision & Video (`--mmproj mmproj-BF16.gguf`) + 3D Interleaved M-RoPE + Multimodal `POST /v1/decide`

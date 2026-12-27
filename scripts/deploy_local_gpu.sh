@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Qwen4-Apex v0.2.0 · Bare-Metal Linux NVIDIA GPU One-Command Launcher
+# Qwen4-Apex v0.3.0 · Bare-Metal Linux NVIDIA GPU One-Command Launcher
 # Supports:
-#   - 32 GB GPUs (RTX 5090 sm_120a) -> bartowski Q4_K_M + DFlash2 + Vision/Video (mmproj-BF16.gguf, 1M NF4 context)
-#                                      OR QUALITY=ud-q6 -> Unsloth UD-Q6_K_XL (--no-mtp --kv-bits 4 + engram-Q8_0, 0 VRAM PLE!)
-#   - 48 GB GPUs (RTX 4090 48G / L40S / RTX 6000 Ada sm_89) -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video + 1M FP8!
-#   - 80 GB GPUs (A100 / A800 sm_80, H100 / H800 sm_90)     -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video + C=128 + 1M FP8!
-#   - 96 GB GPUs (RTX PRO 6000 Blackwell sm_120a)           -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video + 5.45M FP8 / 10.04M NF4 KV!
+#   - 24 GB GPUs (RTX 4090 24G sm_89)                        -> NVFP4 (20.25 GiB) + --no-mtp + DFlash2 (527 tok/s, <1 GiB RSS w/ --engram-stream)
+#   - 2x 24 GB GPUs (2x RTX 4090 --tp 2 --no-mtp)            -> Unsloth UD-Q6_K_XL + DFlash2 + FP8 ViT + C=16 (765 tok/s)
+#   - 32 GB GPUs (RTX 5090 sm_120a)                          -> NVFP4 (750 tok/s, 10.97K mxf4nvf4 prefill) / Q4_K_M + DFlash2 + Vision/Video (1M NF4)
+#                                                               OR QUALITY=ud-q6 -> Unsloth UD-Q6_K_XL (--no-mtp --kv-bits 4 + engram-Q8_0, 0 VRAM PLE!)
+#   - 48 GB GPUs (RTX 4090 48G / L40S / RTX 6000 Ada sm_89)  -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video/Audio Omni + 1M FP8!
+#   - 80 GB GPUs (A100 / A800 sm_80, H100 / H800 sm_90)      -> Unsloth UD-Q6_K_XL / Q4_K_M + FP16 TC DFlash2 + C=128 + 1M FP8!
+#   - 96 GB GPUs (RTX PRO 6000 Blackwell sm_120a)            -> Unsloth UD-Q6_K_XL + engram-Q8_0 + Vision/Video + 5.45M FP8 / 10.04M NF4 KV!
 #
 # Environment toggles:
 #   QUALITY=auto|ud-q6|q4     (default: auto -> ud-q6 on >=46GB, q4 on 32GB; set QUALITY=ud-q6 on 32GB for --no-mtp near-lossless)

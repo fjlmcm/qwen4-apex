@@ -1,36 +1,37 @@
 # Qwen4-Apex
 
-**面向 `32 GB – 96 GB` NVIDIA GPU 的 Qwen4-35B-A3B 零 Python、深度重写 CUDA + Rust 多模态推理与原生决策引擎**
+**面向 `24 GB – 96 GB` NVIDIA GPU 的 Qwen4-35B-A3B 零 Python、深度重写 CUDA + Rust 全模态推理与原生决策引擎**
 
-[![Release](https://img.shields.io/badge/Release-v0.2.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 12.8](https://img.shields.io/badge/CUDA%2012.8-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Multimodal](https://img.shields.io/badge/Vision%20%26%20Video-Native%20ViT--27%20%2B%203D%20M--RoPE-06b6d4.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md#3-native-multimodal-vision-video--visual-v1decide-verification-v020)
-[![Context](https://img.shields.io/badge/Context-32G%201M%20%C2%B7%2048G%201M%20FP8%20%C2%B7%2096G%2011.23M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Container](https://img.shields.io/badge/GHCR-ghcr.io%2Ffjlmcm%2Fqwen4--apex-10b981.svg)](#快速上手)
+[![Omni](https://img.shields.io/badge/Omni-视觉%20%C2%B7%20视频%20%C2%B7%20音频%20(AuT--648M)-06b6d4.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Blackwell](https://img.shields.io/badge/Blackwell%20%26%20Ada-原生%20NVFP4%20mxf4%20%C2%B7%20FP8%20TC%20%C2%B7%20单24G解锁-10b981.svg)](crates/loopy-cuda/kernels/qwen4_mmq_nvfp4.cuh)
+[![Context](https://img.shields.io/badge/Context-32G%201M%20%C2%B7%20三级%20VRAM%2F主存%2FNVMe%20KV-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
 
 [English](README.md) | **简体中文** | [日本語](README_ja.md)
 
-**`qwen4-apex`** 是一套独立部署、零 Python 依赖、基于 **CUDA + Rust** 深度重写的多模态推理与原生决策引擎（在 [`loopy`](https://github.com/itsthecsguy/loopy) 基础上深度重构并大幅扩展），专门将 **Qwen4-35B-A3B**（Gated DeltaNet + 稀疏闪电索引 QSA + Engram PLE MoE + 27 层视觉/视频 ViT）压榨至硬件极限，全面覆盖 **32 GB RTX 5090**、**48 GB RTX 4090 / Ada**、**80 GB A800 / H800** 与 **96 GB RTX PRO 6000**。单份二进制文件同时提供 OpenAI（`/v1/chat/completions`，含 `image_url`、`video_url` MP4/GIF、`video_frames`）、Anthropic（`/v1/messages` 原生图像块）、GPU 原生 `JSON Schema` 严格约束以及支持文本/图像/视频的原生 `0-Decode` 决策引擎（`POST /v1/decide`）。
+**`qwen4-apex`** 是一套独立部署、零 Python 依赖、基于 **CUDA + Rust** 深度重写的全模态推理与生产级服务引擎（在 [`loopy`](https://github.com/itsthecsguy/loopy) 基础上深度重构并大幅扩展），专门将 **Qwen4-35B-A3B**（Gated DeltaNet + 稀疏闪电索引 QSA + Engram PLE MoE + 27 层视觉/视频 ViT + 32 层 AuT-648M 音频编码器）压榨至硬件极限，完整覆盖从 **单张 24 GB RTX 4090**、**双 24 GB 零 NCCL `TP=2`**、**32 GB RTX 5090**、**48 GB RTX 4090 / Ada**、**80 GB A800 / H800** 到 **96 GB RTX PRO 6000** 的全档位显卡。单份二进制同时提供 OpenAI（`/v1/chat/completions`，含 `image_url`、`video_url` MP4/GIF、`video_frames` 与 `input_audio`）、Anthropic（`/v1/messages` 原生图块）、**联合 FSM + DFlash2 + Jump-Forward** 结构化 `JSON Schema`、**真实交错分块预填充**、**VRAM→主存→NVMe 三级前缀缓存**、**Prometheus TTFT/TPOT 直方图** 以及全模态 `0-Decode` 决策引擎（`POST /v1/decide`）。
 
 ---
 
-## 核心能力速览（`v0.2.0` · 4 代 NVIDIA 架构、5 档真机全验证）
+## 核心能力速览（`v0.3.0` · 4 代 NVIDIA 架构、7 档真机全验证，`24 GB – 96 GB`）
 
 | 核心能力 | 真机实测成绩 | 关键内核 / 引擎创新 |
 | :--- | :--- | :--- |
-| **原生多模态图像 & 视频（`--mmproj`，仅占 `1.20 GiB` 显存）** | **RTX 5090（32 GB，`Q4_K_M` + DFlash2，`29.1 GiB`）**：多图 **`602.2 tok/s`** · 6s MP4 **`598.5 tok/s`** · GIF **`632.9 tok/s`** · `1280×720` **`595.8 tok/s`** · `C=16` **`16/16`（`604.3 agg tok/s`）** · 图文/视频 `/v1/decide` **`10.29万图/h`** / **`5.54万视频/h`**！<br>**RTX 4090（48 GB，`UD-Q6_K_XL` + DFlash2，`35.9 GiB`）**：多图 **`391.4 tok/s`** · MP4 **`359.1 tok/s`** · `C=16` **`16/16`（`384.4 agg tok/s`）** · 图片 **`8/8`**（`6.57万/h`）& MP4 **`6/6`**（`4.08万/h`）`/v1/decide` + `<think>` 级联 | 深度重写 27 层 BF16 Tensor-Core ViT（`qwen4_vision.cu`，与 PyTorch FP32 `cos = 0.9996`，批量 `max_diff = 0`）+ GPU 抗锯齿 Catmull-Rom 缩放 + 双帧 Conv3d 时空体素 + 精确 3D 交错 M-RoPE（`[11, 11, 10]`）+ 视觉 Radix 前缀缓存 `/v1/decide` |
-| **近无损满血级 `UD-Q6_K_XL`（`> 官方 FP8`）+ `0 显存` `Q8_0` Engram** | **`unsloth/UD-Q6_K_XL`**（`KLD = 0.0269`，保真度优于阿里官方 FP8 `~0.039`）+ `20.27 GiB` `Q8_0` Engram（**0 显存**）：<br>• **单张 32 GB RTX 5090（`--no-mtp`）**：**`587.9`**（峰 `647.2`）/ **`441.9`**（`t=0.7`）/ **`424.3 tok/s`**（`t=1.0`），仅占 `31.8 GiB`！<br>• **单张 48 GB RTX 4090**：**`349.2 tok/s`** + 完整 **`1M FP8`** 仅占 `43.0 GiB` + 多模态完整仅占 `35.9 GiB`！<br>• **RTX PRO 6000 (96 GB)**：**`522.2 tok/s`** + `C=128` **`3,380 E2E / 3,727 dec`** | 原生多分片 GGUF 自动发现 + 主机锁页内存 `--ple <engram.gguf_file>` 零拷贝 GPU Gather（`BF16`/`Q8_0`/`Q5_1`/`IQ4_NL`）+ 极小 `15 MiB` `ssm_beta_alpha` 精确升维 `F32` + `--no-mtp` 释放显存让 32 GB 单卡直跑近无损权重 |
-| **单卡百万上下文（1M TTFT 提速 `3.12×`，捞针全过）** | **RTX 5090（32 GB，`Q4_K_M` `NF4_64`）**：`1,000,089` tok 仅占 **`31.89 GiB`**，TTFT **`172.9 s`**（提速 `3.12×`），解码 **`128.3 tok/s`**（`2.10×`）— **PASS**！<br>**4090 48G / PRO 6000 / H800 / A800（`FP8_64`）**：**`1M FP8` 捞针全部 PASS**（`156.7` / `133.3` / `92.2` / `74.8 tok/s`）<br>**Mega-Pool KV 物理池**：48G `202万` · H800 `726万` · A800 `848万` · PRO 6000 **`1,004万–1,123万`** | 256-tok 分页 `FP8_64`/`NF4_64` QSA KV（`5.94 KiB/tok` vs FP16 `26.25 KiB/tok`）+ 32-tok `k_raw` 环 + 深度重写 PTX `mma.sync.aligned.m16n8k16` **FP16 Tensor-Core 闪电索引器** + 2-Pass `float4` 粗排 Top-K + 64-tok L2 子分块 |
-| **`100%` 数学无损 `temp > 0` 投机解码（`2.04×`）** | **RTX 5090（`Q4_K_M` DFlash2）**：`t=0` **`632.2`** · `t=0.7` **`441.5`**（峰 `506.8`）· 官方 `t=1.0` **`438.4 tok/s`**（相比基线 `214.8` 提速 **`2.04×`**！）<br>**RTX 5090（`UD-Q6 --no-mtp` DFlash2）**：`t=0` **`587.9`** · `t=0.7` **`441.9`** · `t=1.0` **`424.3 tok/s`** | GPU L2 精确 Leviathan/Chen 拒绝采样核 + `2048`-bit SMEM 布隆过滤器 + 温度锐化 Top-K $p/q$ 提议分布（经 8,000 次蒙特卡洛单测证明零分布偏移）+ CUDA Graph 捕获选择器 |
-| **`3,380–3,954 tok/s` 高并发连续批处理（`C = 128`）** | **PRO 6000 (96 GB)**：`UD-Q6 C=128` **`3,380.3 E2E / 3,727.2 dec`**（`t=0.7` `2,818.9 E2E`）；`Q4 bench batch128` **`3,953.5 tok/s`**<br>**RTX 5090 (32 GB)**：`Q4 C=64` **`3,256.1 E2E / 3,565.4 dec`**（`t=0.7` `2,690.6 E2E`，`TTFT 116 ms`）<br>**H800 (80 GB)**：`UD-Q6 C=128` **`2,645.6 E2E / 2,965.5 dec`** · **A800 (80 GB)**：`Q4 C=128` **`2,304.6 E2E / 2,587.7 dec`** | 4 个深度重写 **Packed Ragged 打包预填充核**将 `B` 路并发请求压进单次 Tensor-Core 前向 + `128` 槽 CUDA Graph + 可选 BF16 GDN 循环态 + GPU L2 多项式/JSON 位掩码采样器 |
-| **原生 `0-Decode` 文本 & 视觉/视频决策引擎（`POST /v1/decide`）** | **纯文本（5090 / PRO 6000 / H800 / 48G / A800）**：**`67.5万/h`** · **`59.1万/h`** · **`43.2万/h`** · **`40.3万/h`** · **`36.2万/h`**<br>**视觉与视频审核（复用 `3,557` tok 规则缓存）**：**RTX 5090** **`10.29万图/h` · `5.54万视频/h`**（`40.4 ms`）· **RTX 4090 48G** **`8/8`** `6.57万图/h` · **`6/6`** `4.08万视频/h`（`58.4 ms`） | Packed Ragged `0-Decode` 预填充 + 跨图文/视频共享 Radix 规则缓存 + L2 精确概率校准 + `< 0.05 ms` 原位回退 System-2 `<think>` 深度复核 |
+| **Blackwell `sm_120a` 原生 NVFP4 (`mxf4nvf4` TC) + 单 `24 GB` 显卡解锁（官方 `repack_nvfp4`）** | **RTX 5090 (32 GB, NVFP4 `20.25 GiB`)**：锁页 DFlash2 均速 **`749.8 tok/s`**（**峰值 `845.2`**）；原生 `mxf4nvf4` TC Prefill **`10,943`（2K，`+11.0%`）/ `10,969 tok/s`（4K，`+10.4%`）**，`C=16` **`1,108.4`（`+8.1%`）**，`C=32` **`1,948.5`**（零回退）；NVFP4 + FP8 视觉 + DFlash2 + 32K KV 同驻仅占 **`27.4 GiB`**（`--engram-stream` 主存仅 `1.16 GiB`！）。<br>**单张 RTX 4090 (24 GB, NVFP4 `--no-mtp`)**：锁页 **`526.7 tok/s`**（峰 **`589.8`**），流式 **`445.5 tok/s`**（峰 `537.6`），仅占 **`23.23 GiB` 显存 / `0.98 GiB` 主存**，`5/5` QA 全过！ | 深度重写 `sm_120a` 3 级 `cp.async` `mxf4nvf4` FP4×FP4 TC 分组 MoE（`qwen4_mmq_nvfp4.cuh`，`n_tok >= 64` 分流）+ `sm_89/90/120a` 块级 64 FP8×FP8 TC 稠密 GEMM（`qwen4_mmq_fp8.cuh`）+ 非 Blackwell 融合 NVFP4 MMQ + 官方 `repack_nvfp4`（28.5s，`cos=0.9955`） |
+| **零 NCCL P2P 双卡 `TP=2 / EP=2`（`--tp 2`，双 24G 跑满血 `UD-Q6_K_XL`）** | **双 RTX 4090 24 GB（`--tp 2 --no-mtp`，`UD-Q6_K_XL + DFlash2 + FP8 ViT + 32K FP8 KV`，GPU0 `22.2 GiB` / GPU1 `13.2 GiB`）**：`C=1` DFlash2 **`426.2 tok/s`**（峰 **`531.6`**）· 720p OCR **`484.9 tok/s`** · `C=4` **`386.1`** · `C=8` **`621.0`** · `C=16` **`765.4 tok/s`**！ | 零 NCCL CUDA P2P / 锁页环 AllReduce + 专家并行 EP=2（GPU0 承载专家 `0..128`，GPU1 承载 `128..256`），双 24G 卡即可跑近无损满血权重 + 多模态高并发 |
+| **真实交错分块预填充 + 自适应 Batch MTP + Batch DFlash2 (`C=2..4`)** | **交错分块预填充（`--chunk-prefill 512`，4090 48G `UD-Q6`）**：遭遇 2 路 5,797-tok 长 Prompt 突刺时，在线用户最坏停顿 **Max ITL 降低 `7.39×`（`780.8 → 105.7 ms`）**。<br>**自适应 Batch MTP（`auto`，A800 `Q4_K_M`）**：试探 24 个 draft 后自动触发 **`176` 次旁路**，将 `0.843×/0.868×` 负 ROI 拉回 **`0.989×/0.995×`**（4090 48G `UD-Q6` 保持 `C=2` **`+23.4%`** / `C=4` **`+15.3%`**）。<br>**Batch DFlash2（`C=2..4`，`--no-mtp` 可用，仅 `+120 MiB` 显存）**：5090 NVFP4 `C=2` **`609.3 tok/s`（`+25.1%`，单人 `304.6`，`2/2` bit-exact）**，`C=4` **`705.8`（`4/4` bit-exact，`82.2%` 接受率）**；A800 `C=2` **`+10.6%`**！ | `ActiveQwen4SlotState::Prefilling` 真实交错调度 + 在线闭环 `tok/s` 自适应 MTP 控制器 + 16 槽零重放 GDN/PLE 核内检查点（`n_ver = C*(k+1) <= 16`） |
+| **零开销结构化输出（Joint FSM `json_schema` + DFlash2 + Jump-Forward）** | **RTX 5090 (NVFP4)**：严格 Schema **`4/4`**，**`227.9 → 345.0 tok/s`（`+51.4%`，峰 `417.6 tok/s`）**，触发 `32` 个零草拟成本 Jump-Forward token。<br>**RTX 4090 48G (`UD-Q6_K_XL`)**：严格 Schema **`4/4`**，**`162.1 → 230.4 tok/s`（`+42.1%`，峰 `283.3 tok/s`）**，触发 `34` 个 Jump-Forward token！ | 单流语法约束全程留在 `CudaQwen4Engine + DFlash2` + CUDA-Graph 捕获逐位掩码校验 + `JsonGrammarSession::forced_draft_tokens` 零成本跳过确定性 JSON 键名与标点 |
+| **单机三级前缀缓存（`VRAM → 主存 DRAM → NVMe`）+ 生产级 Prometheus 直方图** | **RTX 4090 48G（`UD-Q6_K_XL`，`3,654` tok 文档）**：<br>• **Tier-2 主存 DRAM 晋升**：`655.35 → 141.28 ms`（**`4.64×` TTFT 提速**，`saved_tokens=3,654`）。<br>• **Tier-3 NVMe 跨服务重启热加载**（`109.4 MB` `.q4kv`）：`631.94 → 347.31 ms`（**`1.82×` 提速**，`100%` exact match！）。<br>• **Prometheus `/metrics`**：无锁 `loopy_ttft_seconds_bucket` / `loopy_tpot_seconds_bucket` 直方图、三级命中/晋升、投机接受率、自适应 MTP 旁路与 FSM Jump 计数全量就绪！ | VRAM 自动 LRU 驱逐至锁页主存（`--kv-host-cache-gb`）再溢写至原子 `.q4kv` NVMe 文件（`--kv-cache-dir`），内置模型/KV 位数指纹 + FNV-1a 校验与重启自动索引 |
+| **原生全模态 Omni：视觉、视频与音频（`AuT-648M` + `FP8 ViT`）** | **视觉与视频（FP8 ViT `0.85 GiB` / BF16 `1.20 GiB`）**：5090 `632.9` GIF · `602.2` 多图 · `598.5` MP4 · `C=16` `604.3` · **`10.29万图/h` & `5.54万视频/h`** `/v1/decide`；4090 48G **`8/8` 图（`6.57万/h`）& `6/6` MP4（`4.08万/h`）**。<br>**原生音频（`--audio-mmproj`，4090 48G `UD-Q6` 仅 `0.74 GiB` FP8 AuT，视+音+DFlash2 同驻 `36.5 GiB`）**：英文 ASR **`395.1 tok/s`** · 中文 ASR `132.8 tok/s` · 图+音联合问答 **`381.0 tok/s`** · 音频 `/v1/decide` **`9.32万条/h`**！ | 深度重写 27 层 ViT（`qwen4_vision.cu`，FP8/BF16，`cos=0.9996`）+ 32 层 AuT-648M 音频编码器与 Zero-LoRA 桥接（`qwen4_audio.cu`）+ 3D 交错 M-RoPE + 多模态 Radix 缓存 |
+| **全架构 FP16 TC DFlash2（`sm_80 / 89 / 90 / 120a`）+ `1M` 百万上下文 + `C=128` 批处理** | **H800 PCIe（`sm_90`, `UD-Q6`）**：FP16 TC DFlash2 **`261.0 → 368.3 tok/s`（`+41.1%`，峰 `477.6`，反超内置 MTP `+15.0%`，`4/4` bit-exact）**！<br>**A800-SXM4（`sm_80`, `Q4_K_M`）**：DFlash2 **`193.9 → 316.8 tok/s`（`+63.4%`，峰 `386.4`，领先 MTP `+28.4%`）**！<br>**真 `1M` 捞针**：5 档主力卡全部 PASS（32G 5090 仅 `31.9 GiB`，TTFT `172.9s` `3.12×`，解码 `128–157 tok/s`；96G Mega-Pool 达 **`1,123 万` KV**）。<br>**高并发 & 文本 `/v1/decide`**：PRO 6000 `C=128` **`3,380 E2E / 3,727 dec`**（Q4 压测 `3,954`），5090 `C=64` **`3,256 E2E`**，文本决策高达 **`67.5万/h`**！ | 原生 `mma.sync.aligned.m16n8k16` FP16 Tensor-Core DFlash2 + FP16 TC 闪电索引器 + Packed Ragged 打包预填充 + `100%` 数学无损 `temp > 0` $p/q$ 投机拒绝采样（`2.04×`） |
 
 ---
 
 ## 快速上手
 
-### 方式 A — 一键自动部署脚本（自动识别 `32G / 48G / 80G / 96G` 显卡）
+### 方式 A — 一键自动部署脚本（自动识别 `24G / 32G / 48G / 80G / 96G` 显卡）
 
 ```bash
 git clone https://github.com/fjlmcm/qwen4-apex.git && cd qwen4-apex
@@ -38,7 +39,7 @@ git clone https://github.com/fjlmcm/qwen4-apex.git && cd qwen4-apex
 # 1. 自动推荐模式（48G–96G 自动拉取近无损 UD-Q6_K_XL + Q8_0 Engram；32G 自动拉取 Q4_K_M + DFlash2）：
 ./scripts/deploy_local_gpu.sh
 
-# 2. 开启原生多模态图像 & 视频能力（自动拉取 mmproj-BF16.gguf，仅增 1.20 GiB 显存）：
+# 2. 开启原生多模态视觉 & 视频能力（mmproj-BF16.gguf，FP8 模式仅增 0.85 GiB 显存）：
 ENABLE_VISION=1 ./scripts/deploy_local_gpu.sh
 
 # 3. 单张 32 GB RTX 5090 跑近无损满血级 UD-Q6_K_XL（纯文本，自动开启 --no-mtp + DFlash2）：
@@ -46,9 +47,6 @@ QUALITY=ud-q6 ./scripts/deploy_local_gpu.sh
 
 # 4. 专用 0-Decode 图文/视频内容审核决策模式（POST /v1/decide Mega-Pool）：
 DECISION_MODE=1 ENABLE_VISION=1 ./scripts/deploy_local_gpu.sh
-
-# 5. 单张 32 GB RTX 5090 满血 1M 百万上下文模式（Q4_K_M + NF4_64 KV）：
-QUALITY=q4 KV_BITS=4 CTX_SIZE=1048576 QWEN4_PARALLEL=1 ./scripts/deploy_local_gpu.sh
 ```
 
 *（国内网络可在命令前加 `HF_ENDPOINT=https://hf-mirror.com` 加速模型下载。）*
@@ -61,21 +59,30 @@ curl -fsSLO https://github.com/fjlmcm/qwen4-apex/releases/latest/download/SHA256
 grep "loopy-linux-x64.gz$" SHA256SUMS.txt | sha256sum -c -
 gunzip -f loopy-linux-x64.gz && chmod +x loopy-linux-x64
 
-# 48 GB–96 GB 显卡（近无损 UD-Q6_K_XL + 0显存 Q8_0 Engram + 原生图像/视频多模态）：
+# 1. 48 GB–96 GB 生产级部署（近无损 UD-Q6_K_XL + 交错分块预填充 + 三级 VRAM/主存/NVMe KV + 视觉）：
 ./loopy-linux-x64 pull qwen4-35b-ud-q6_k_xl && ./loopy-linux-x64 pull qwen4-35b-engram-q8_0 && ./loopy-linux-x64 pull qwen4-35b-mmproj
 LOOPY_QWEN4_GDN_BF16=1 ./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file \
   --mmproj ~/.cache/loopy/models/mmproj-BF16.gguf \
-  --kv-bits 8 --mega-pool --parallel 64 --ctx-size 1048576 --host 0.0.0.0 --port 8000
+  --kv-bits 8 --mega-pool --parallel 64 --ctx-size 1048576 \
+  --chunk-prefill 512 --kv-host-cache-gb 16 --kv-cache-dir /var/cache/qwen4-kv \
+  --host 0.0.0.0 --port 8000
 
-# 32 GB RTX 5090（单文件 Q4_K_M + 原生图像/视频多模态，仅占 29.1 GiB）：
-./loopy-linux-x64 pull qwen4-35b && ./loopy-linux-x64 pull qwen4-35b-mmproj
-LOOPY_QWEN4_GDN_BF16=1 ./loopy-linux-x64 serve qwen4-35b \
+# 2. 单张 24 GB RTX 4090 或 32 GB RTX 5090 跑原生 NVFP4（28s 一键重打包 UD-Q6_K_XL -> 20.25 GiB）：
+cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
+  Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf engram-Q8_0.gguf_file Qwen4-35B-A3B-NVFP4.gguf
+./loopy-linux-x64 serve Qwen4-35B-A3B-NVFP4.gguf \
+  --ple engram-Q8_0.gguf_file --engram-stream --no-mtp --assistant ./dflash2 \
+  --kv-bits 8 --parallel 1 --ctx-size 16384 --host 0.0.0.0 --port 8000
+
+# 3. 双张 24 GB RTX 4090 零 NCCL TP=2 / EP=2（近无损 UD-Q6_K_XL + 视觉 + DFlash2 + 16 并发）：
+./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
+  --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file \
   --mmproj ~/.cache/loopy/models/mmproj-BF16.gguf \
-  --kv-bits 8 --parallel 16 --ctx-size 32768 --host 0.0.0.0 --port 8000
+  --tp 2 --no-mtp --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 ```
 
-### 方式 C — Docker / GitHub Container Registry（内置 `ffmpeg` 开箱解析 MP4/WebM）
+### 方式 C — Docker / GitHub Container Registry（内置 `ffmpeg` 开箱解析 MP4/WebM 与音频）
 
 ```bash
 docker run --gpus all -p 8000:8000 -v ./models:/models \
@@ -84,72 +91,57 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
   -e LOOPY_MMPROJ="/models/mmproj-BF16.gguf" \
   -e LOOPY_QWEN4_GDN_BF16="1" \
   ghcr.io/fjlmcm/qwen4-apex:latest \
-  serve qwen4-35b-ud-q6_k_xl --kv-bits 8 --mega-pool --parallel 64 --ctx-size 1048576 --host 0.0.0.0 --port 8000
+  serve qwen4-35b-ud-q6_k_xl --kv-bits 8 --mega-pool --parallel 64 --ctx-size 1048576 --chunk-prefill 512 --host 0.0.0.0 --port 8000
 ```
 
 ---
 
 ## 我该选哪张显卡和哪种模式？（小白也能看懂的场景指南）
 
-*（主机内存建议：跑 `Q4_K_M` 需至少 `32 GB` 系统内存，跑 `UD-Q6_K_XL` 建议 `64 GB` 系统内存，用于把 Engram 知识表常驻在内存里，做到零显存开销。）*
+*（主机内存提示：内存紧张的机器加 `--engram-stream` 即可把主机内存压到 **`< 1.2 GiB`**；若系统内存 `>= 64 GB`，默认锁页主机 Engram 可释放极致吐字速度。）*
 
-| 你的日常使用场景 | 最匹配的显卡 | 推荐权重与理由（大白话） | 一键运行命令 |
+| 你的日常使用场景 | 最匹配的显卡 | 推荐权重与理由（大白话） | 推荐配置 |
 | :--- | :--- | :--- | :--- |
-| **个人写代码、深度思考，追求不打折的“满血”智商**<br>*单人主力机，想要超越官方 FP8 的高精度与瞬间吐字* | **`RTX 5090 (32 GB)`** | **`UD-Q6_K_XL` + `DFlash2`（`--no-mtp`）** — 吐字高达 **424–647 字/秒**（远超人眼阅读速度），同时在单张 32 GB 显卡上保住近乎无损的满血精度（占 `31.8 GiB`，支持至 `128K` 长文）。 | `QUALITY=ud-q6 ./scripts/deploy_local_gpu.sh` |
-| **极速看图、看视频、截图识别，或单卡海量图文/短视频风控初筛** | **`RTX 5090 (32 GB)`** | **`Q4_K_M` + `DFlash2` + `mmproj-BF16`** — 全家桶仅占 `29.1 GiB`，看图/MP4/GIF 吐字高达 **596–633 字/秒**，支持 **16 路并发看图（`604 tok/s`）**，或每小时极速筛查 **10.29 万张图 / 5.54 万条视频**。 | `ENABLE_VISION=1 ./scripts/deploy_local_gpu.sh` |
-| **小团队（5–40 人）共用、一次读完百万字代码库，或单卡海量文本审核** | **`RTX 5090 (32 GB)`** | **`Q4_K_M` + `DFlash2`** — 单张 32 GB 卡即可装下完整 **100 万字上下文**（`128 tok/s` 解码），支持 **64 人同时对话**（`3,256 E2E tok/s`），或者每小时审核 **67.5 万条文本**。 | `./scripts/deploy_local_gpu.sh` |
-| **全能生产主力：近无损满血画质 + 高精度图文/视频审核 + 百万字 FP8 记忆** | **`RTX 4090 48 GB`** *（或 `L40S` / `6000 Ada`）* | **`UD-Q6_K_XL` + `Q8_0` Engram + `mmproj-BF16`** — 兼得满血高精度、**`8/8` 图片 & `6/6` 视频精准审核（`6.57万图/h`、`4.08万视频/h`）**、**完整 100 万字 FP8 记忆（`43 GiB`、`157 tok/s`）**与 **64 路并发（`1,985 E2E`）**。 | `ENABLE_VISION=1 ./scripts/deploy_local_gpu.sh` |
-| **企业级高并发 API 与千万级共享对话记忆池** | **`RTX PRO 6000 (96 GB)`**<br>或 **`H800 / H100 (80 GB)`** | **`UD-Q6_K_XL` + `Q8_0` Engram**（可选 `mmproj-BF16`）— 单卡扛起 **128 路高并发**（PRO 6000 `3,380 E2E` / H800 `2,646 E2E`），提供 **545万–1,004万** 活跃 KV 池和 **43万–59万次/小时**决策。*（提示：H800 PCIe 单流用内置 MTP 比 DFlash2 更快，可加 `ENABLE_DFLASH=0`。）* | PRO 6000: `./scripts/deploy_local_gpu.sh`<br>H800: `ENABLE_DFLASH=0 ./scripts/deploy_local_gpu.sh` |
-| **盘活存量 Ampere 数据中心集群（`A100 / A800 80 GB`）** | **`A800 / A100 (80 GB)`** | **`Q4_K_M`（内置 MTP）** — 直接在 `sm_80` 老卡上跑出 **128 并发（`2,305 E2E tok/s`）**、**848 万 NF4 记忆池**、完整 **1M FP8** 与 **36.2 万次/小时**决策。 | `QUALITY=q4 ENABLE_DFLASH=0 ./scripts/deploy_local_gpu.sh` |
+| **家里只有单张 `24 GB` 显卡，也想流畅跑满血级 35B-A3B！** | **`单张 RTX 4090 (24 GB)`** | **`NVFP4`（`20.25 GiB`）+ `--no-mtp` + `DFlash2`** — 仅占 `23.2 GiB` 显存（流式模式仅 **`0.98 GiB` 主存**），写代码飙到 **`445.5–526.7 字/秒`**（峰值 **`589.8`**），5/5 问答全对！ | 重打包 `NVFP4` + `--no-mtp --engram-stream` |
+| **两张 `24 GB` 显卡工作站，想跑满血 `UD-Q6_K_XL` + 看图 + 多人并发** | **`双 RTX 4090 (24 GB)`** | **`UD-Q6_K_XL` + `--tp 2 --no-mtp` + `DFlash2` + `FP8 ViT`** — 零 NCCL 跨卡分片（`22.2G + 13.2G`），单人 **`426–532 字/秒`**，720p 看图 **`485 字/秒`**，**16 人并发 `765 tok/s`**！ | `--tp 2 --no-mtp --mmproj ... --parallel 16` |
+| **单卡极限个人主机：超快写代码、严格 JSON 输出与 Blackwell 原生 FP4** | **`RTX 5090 (32 GB)`** | **`NVFP4` + `DFlash2`**（**均速 `749.8`、峰 `845.2 tok/s`**、`10.97K` 原生 FP4 预填、严格 JSON **`345–418 tok/s`**、双人批投机 **`609 tok/s`**）— 或 **`UD-Q6 --no-mtp`**（`588 tok/s` 超 FP8 精度）— 或 **`Q4_K_M`** 跑完整 **`1M` 百万字 / `C=64`（`3,256 E2E`）**！ | `NVFP4` 或 `QUALITY=ud-q6` / `ENABLE_VISION=1` |
+| **全能生产主力：近无损全模态（图+视+音）+ 百万字 FP8 + 三级缓存** | **`RTX 4090 48 GB`** *（或 `L40S` / `6000 Ada`）* | **`UD-Q6_K_XL` + 视觉/视频 + 音频（`AuT-648M`）** — 全家桶仅 `36.5 GiB`（音频审核 **`9.32万/h`**、图 `6.57万/h`、视频 `4.08万/h`），交错预填降卡顿 **`7.39×`**，主存/NVMe 三级缓存提速 **`4.64×`/`1.82×`**，1M FP8 仅 `43 GiB`！ | `ENABLE_VISION=1 ./scripts/deploy_local_gpu.sh` |
+| **企业级高并发 API 与千万级共享对话记忆池** | **`RTX PRO 6000 (96 GB)`**<br>或 **`H800 / H100 (80 GB)`** | **`UD-Q6_K_XL` + `Q8_0` Engram + `DFlash2`** — 单卡扛起 **128 路高并发**（PRO 6000 `3,380 E2E` / H800 `2,646 E2E`），提供 **545万–1,004万** KV 池。`v0.3.0` H800 FP16 TC DFlash2 暴涨 **`+41.1%`** 至 **`368.3 tok/s`（峰 `477.6`）**，已直接反超内置 MTP！ | `./scripts/deploy_local_gpu.sh` |
+| **盘活存量 Ampere 数据中心集群（`A100 / A800 80 GB`）** | **`A800 / A100 (80 GB)`** | **`Q4_K_M` + `DFlash2` + 自适应 Batch MTP** — `v0.3.0` 让 A800 DFlash2 提速 **`+63.4%`** 至 **`316.8 tok/s`（峰 `386.4`）**，`C=128` 达 **`2,305 E2E`**，且散文场景自动旁路负 ROI MTP（`0.995×`）！ | `QUALITY=q4 ./scripts/deploy_local_gpu.sh` |
 
 ---
 
-## 全景性能与架构亮点
+## 全景性能与架构实测
 
-![Qwen4-Apex 多架构真机全景性能](docs/assets/hero_benchmarks_zh.svg)
+![Qwen4-Apex v0.3.0 多架构真机全景性能](docs/assets/hero_benchmarks_zh.svg)
 
-### 原生多模态图像、视频与视觉 `/v1/decide` 真机实测（`v0.2.0`）
+### 跨架构 7 档真机实测矩阵（`v0.3.0` · `24 GB – 96 GB` · `sm_80 / 89 / 90 / 120a`）
 
-以下均由**同一份 `v0.2.0` 官方预编译 CUDA 12.8 胖二进制** + `mmproj-BF16.gguf`（`1.20 GiB` 显存）+ `DFlash2`（`--parallel 16 --ctx-size 32768 --kv-bits 8`）实测得出：
+以下全部成绩均在真实物理 NVIDIA 显卡上实测验证，本地 **`182/182` 单元测试**与真机 **`11/11` `qwen4_apex_tests`**（覆盖 `sm_80` / `sm_89` / `sm_120a`）全部通过：
 
-| 多模态实测项 | RTX 4090 48 GB (`sm_89`, `UD-Q6_K_XL`) | RTX 5090 32 GB (`sm_120a`, `Q4_K_M`) |
-| :--- | :--- | :--- |
-| **就绪总显存（含 `mmproj + DFlash2 + 32K FP8 KV`）** | `35.86 GiB`（启动 `18.05 s`） | **`29.13 GiB`**（启动 `10.52 s`） |
-| **静态图文 OCR（`640×360` / `1280×720` / `1920×1080`）** | **PASS** · `253.4` / `308.4` / `225.4 tok/s` | **PASS** · `393.4` / **`595.8`** / **`344.9 tok/s`** |
-| **多图对比问答 / Anthropic `/v1/messages` 原生图块** | **PASS** · **`391.4 tok/s`**（`90.5 ms`）/ `107.8 ms` | **PASS** · **`602.2 tok/s`**（`58.2 ms`）/ `74.4 ms` |
-| **原生视频理解（6s MP4 / 动图 GIF / `video_frames`）** | **PASS** · **`359.1`** / `337.0` / `295.9 tok/s` | **PASS** · **`598.5`** / **`632.9`** / **`533.3 tok/s`** |
-| **`C=16` 高并发多模态连续批处理** | **`16/16`** 零串槽（`384.4 agg tok/s`） | **`16/16`** 零串槽（**`604.3 agg tok/s`**） |
-| **图片 `POST /v1/decide`（复用 `3,557` tok 审核规则）** | **`8/8`**（`58.4 ms` · **`65,736 图/h`** @ `C=16`） | **`7/8`**\*（`40.4 ms` · **`102,924 图/h`** @ `C=16`） |
-| **MP4 闪帧视频 `POST /v1/decide`（复用 `3,556` tok）** | **`6/6`**（**`40,752 视频/h`** @ `C=8`） | **`6/6`**（**`55,368 视频/h`** @ `C=8`） |
-| **视觉 System-2 `<think>` 级联 / 纯文本零回归验证** | **PASS**（`s1 = 77.4 ms`）/ `396.1 tok/s` | **PASS**（`s1 = 67.5 ms`）/ `614.9 tok/s` |
+![Qwen4-Apex v0.3.0 7 档真机跨架构矩阵](docs/assets/multi_gpu_matrix_zh.svg)
 
-*\*ViT 数值精度已与 PyTorch FP32 真值逐层核对（`cos = 0.9996`，批量 vs 单图 `max_diff = 0.0`）并与官方 `ggml-org/llama.cpp b13723` 交叉验证。在 8 题图片审核集上，`UD-Q6_K_XL` 达到 `8/8`（`100%`），`Q4_K_M` 在纯 System-1 `0-Decode` 阶段为 `7/8`（开启 `cascade_threshold` 时边缘样本可 `< 0.05 ms` 回退至 `<think>` 深度复核）。*
+| 物理显卡（显存，架构） | 权重与模式 | `C=1` 最快（`DFlash2` / `MTP`） | 高并发与深水区实测亮点 | `POST /v1/decide` | `1M` 捞针与显存/缓存水位 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **RTX PRO 6000 (96 GB, `sm_120a`)** | `UD-Q6_K_XL` + `engram-Q8_0` | **`522.2`**（峰 `591.3`）· `t1.0`: `325.5` | `C=128`: **`3,380 E2E`**（`3,727 dec`）*(Q4 压测 `3,954`)* | **`59.1万/h`** 文本（2.9K `52.4万/h`） | **PASS** `1M FP8`（`43.2G` · `133 tok/s`）· **`1,004万` NF4** |
+| **RTX 5090 (32 GB, `sm_120a`)** | `NVFP4`（`20.25 GiB`）`--no-mtp` | **`749.8`**（峰 **`845.2`**）· 流式 `524.2` | **`10.97K`** `mxf4` 预填（`+11%`）· `C=32` **`1,949`** · Batch DF2 `C=2` **`609.3`（`+25%`, `2/2`）** · JSON+DF2 **`345.0`（`+51%`, 峰 `418`）** | — | **`27.4 GiB`** 装下 NVFP4 + FP8 视觉 + DF2 + 32K（主存 `1.16G`） |
+| **RTX 5090 (32 GB, `sm_120a`)** | `Q4_K_M` / `UD-Q6 --no-mtp` | `Q4`: **`632.2`**（`t1.0`: **`438.4`**, `2.04×`）<br>`UD-Q6`: **`587.9`**（峰 `647.2`, `31.8G`） | `Q4 C=64`: **`3,256 E2E`**（`3,565 dec`）· 视觉/视频 **`632.9` GIF / `602.2` 多图 / `598.5` MP4** · `C=16` 多模态 `604.3` | **`67.5万/h`** 文本 · **`10.29万`** 图/h · **`5.54万`** 视频/h | **PASS** `1M NF4`（`31.9G` · `172.9s` `3.12×` · `128 tok/s`） |
+| **H800 PCIe (80 GB, `sm_90`)** | `UD-Q6_K_XL` + `engram-Q8_0` | **`368.3`**（峰 **`477.6`**，FP16 TC DF2 **`+41.1%`**，`4/4` 一致） | `C=128`: **`2,646 E2E`**（`2,966 dec`，`t0.7`: `2,124`） | **`43.2万/h`** 文本（2.9K `35.8万/h`） | **PASS** `1M FP8`（`43.2G` · `92 tok/s`）· **`726万` NF4** |
+| **RTX 4090 (48 GB, `sm_89`)** | `UD-Q6_K_XL` + 全模态 Omni | **`349.2`** MTP · **`391.4`** 多图 · **`381.0`** 全模态 · **`395.1`** 英文语音 | `C=64`: **`1,985 E2E`** · 交错预填 **`7.39×` Max ITL** · Batch MTP `+23.4%` (`C=2`) · JSON+DF2 **`230.4`（`+42%`）** | **`40.3万/h`** 文本 · **`9.32万`** 音频/h · **`6.57万`** 图（`8/8`）· **`4.08万`** 视频（`6/6`） | **PASS** `1M FP8`（`43.0G` · `157 tok/s`）· **三级 KV：主存 `4.64×` / NVMe `1.82×`** |
+| **A800-SXM4 (80 GB, `sm_80`)** | `Q4_K_M` | **`316.8`**（峰 **`386.4`**，DF2 **`+63.4%`**，超 MTP `+28.4%`） | `C=128`: **`2,305 E2E`**（`2,588 dec`）· **自适应 MTP `0.995×`**（`176` 次旁路）· Batch DF2 `C=2` **`+10.6%`** | **`36.2万/h`** 文本（2.9K `28.0万/h`） | **PASS** `1M FP8`（`36.3G` · `75 tok/s`）· **`848万` NF4** |
+| **双 RTX 4090 (`24 GB`, `sm_89`)** | `UD-Q6_K_XL` `--tp 2 --no-mtp` | **`426.2`**（峰 **`531.6`**）· 720p OCR **`484.9`** | 零 NCCL EP=2：`C=4` **`386.1`** · `C=8` **`621.0`** · `C=16` **`765.4 tok/s`** | — | `22.2 GiB + 13.2 GiB`（含 `DFlash2 + FP8 ViT + 32K FP8 KV`） |
+| **单 RTX 4090 (`24 GB`, `sm_89`)** | `NVFP4`（`20.25 GiB`）`--no-mtp` | **`526.7`**（峰 **`589.8`**）锁页 · **`445.5`**（`--engram-stream`） | 单 24 GB 卡解锁 35B-A3B（`5/5` QA 全过；24G 显存不支持 `C=16` 并发） | — | **`23.23 GiB` 显存 / `0.98 GiB` 主存**（`--engram-stream`） |
 
-### 五档真机跨架构实测矩阵（`sm_80 / 89 / 90 / 120a`）
+### 百万上下文（1M）、全模态 `0-Decode` 决策与 4 大深水区实测
 
-以下全部成绩均使用**同一份官方预编译 CUDA 12.8 胖二进制（`loopy-linux-x64`）**在真实物理 GPU 上测得，全程 `0` 报错、`5×` 冷启动位级一致、`31/31` CUDA 单元测试全过：
+![Qwen4-Apex v0.3.0 百万上下文、全模态决策与生产系统](docs/assets/decision_longctx_zh.svg)
 
-![Qwen4-Apex 跨架构真机实测矩阵](docs/assets/multi_gpu_matrix_zh.svg)
+*透明工程边界说明：*
+- *`mxf4nvf4` FP4×FP4 TC（`qwen4_mmq_nvfp4.cuh`）默认在 `n_tok >= 64` 算力受限区自动触发（可用 `LOOPY_QWEN4_NVFP4_TC_MIN_TOK` 覆盖）：Prefill 稳定加速 **`+10.4%~+11.0%`**，而带宽受限的 `C=32`（每专家约 1 token）保留在 `qwen4_mmq` 避免量化开销，零回退（`1,948.5 tok/s`）。*
+- *Batch DFlash2（`C=2..4`，`n_ver = C*(k+1) <= 16`）在 `C=2` 收益最显著（5090 `+25.1%` / A800 `+10.6%`，100% bit-exact）；到 `C=4`（`k<=3`）时串行草拟开销摊薄收益（5090 `+1.9%`，A800 高带宽下 `0.906×`）。*
+- *交错分块预填充（`--chunk-prefill 512`）将最坏冻结 Max ITL 压低 **`7.39×`**（`780.8 → 105.7 ms`），代价是突刺期间每次 512-tok chunk 约 `90.6 ms` P99 ITL 及长 Prompt TTFT `770 → 1,051 ms`，可按业务 SLA 自由调节 `--chunk-prefill 256/512/1024`。*
 
-| 物理显卡（架构） | 权重与模式 | `C=1` 最快（`t=0 / 0.7 / 1.0`） | 高并发峰值（`t=0` / `t=0.7`） | `POST /v1/decide`（短文 / 2.9K 规则） | `1M` 捞针（`50%` 深度） | 最大 Mega-Pool 池 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **RTX PRO 6000 (96 GB, `sm_120a`)** | `UD-Q6_K_XL` + `engram-Q8_0` | **`522.2` / `342.6` / `325.5`** *(DFlash2)* | `C=128`: **`3,380 E2E`** (`3,727 dec`) / **`2,819 E2E`** | **`590,814/h`** / **`524,080/h`** | **PASS** `FP8` (`43.2G` · `133.3 tok/s`) | **`545万`** FP8 / **`1,004万`** NF4 *(Q4: `1,123万`)* |
-| **RTX 5090 (32 GB, `sm_120a`)** | `Q4_K_M` + `DFlash2` | **`632.2` / `441.5` / `438.4`** *(DFlash2)* | `C=64`: **`3,256 E2E`** (`3,565 dec`) / **`2,691 E2E`** | **`674,902/h`** / **`538,293/h`** | **PASS** `NF4` (`31.9G` · `128.3 tok/s`) | `1M` NF4 (`31.9 GiB`) |
-| **RTX 5090 (32 GB, `sm_120a`)** | `UD-Q6_K_XL` `--no-mtp` + `DFlash2` | **`587.9` / `441.9` / `424.3`** *(峰 `647.2`)* | 单流模式（`29.7–31.8 GiB`） | — | `128K NF4` (`31.4G` · `207.9 tok/s`)* | `128K` NF4 (`31.4 GiB`) |
-| **H800 PCIe (80 GB, `sm_90`)** | `UD-Q6_K_XL` + `engram-Q8_0` | **`318.2` / `221.3` / `212.9`** *(MTP)* | `C=128`: **`2,646 E2E`** (`2,966 dec`) / **`2,124 E2E`** | **`432,057/h`** / **`358,481/h`** | **PASS** `FP8` (`43.2G` · `92.2 tok/s`) | **`394万`** FP8 / **`726万`** NF4 |
-| **RTX 4090 (48 GB, `sm_89`)** | `UD-Q6_K_XL` + `engram-Q8_0` | **`349.2`** *(MTP)* / **`235.8` / `240.2`** *(DFlash2)* | `C=64`: **`1,985 E2E`** (`2,158 dec`) / **`1,507 E2E`** | **`403,035/h`** / **`362,591/h`** | **PASS** `FP8` (`43.0G` · `156.7 tok/s`) | **`110万`** FP8 / **`202万`** NF4 |
-| **A800-SXM4 (80 GB, `sm_80`)** | `Q4_K_M` | **`241.1` / `187.2` / `176.2`** *(MTP)* | `C=128`: **`2,305 E2E`** (`2,588 dec`) / **`1,811 E2E`** | **`361,663/h`** / **`279,626/h`** | **PASS** `FP8` (`36.3G` · `74.8 tok/s`) | **`460万`** FP8 / **`848万`** NF4 |
-
-*\*透明边界说明：*
-- *在 32 GB RTX 5090 上，`UD-Q6_K_XL`（仅主干即 `28.36 GiB`）配合 `--parallel 1 --no-mtp --kv-bits 4` 可稳定运行纯文本单流（基础 `30.4 GiB`，挂载 DFlash2 后 `31.8 GiB`，`128K` 上下文 `31.4 GiB`）；若需在 32 GB 单卡上开多模态（`--mmproj`）、`C=16..64` 多并发或跑完整 `1M` 上下文，请选用 `Q4_K_M`。*
-- *在重复合成填充文本中嵌入 `"IMPORTANT RECORD: The secret verification passkey..."` 时，更高精度的 `UD-Q6_K_XL` 在部分点位（5090 `64K/128K`、PRO 6000 `256K`、48G `1M NF4`）识别出了该“隐藏口令”并将其当作提示词注入而拒答；而在 PRO 6000 / 4090 48G / H800 的 `512K FP8` 与 `1M FP8` 上均准确原样召回。*
-- *在全部 5 档显卡及 `Q4_K_M` / `UD-Q6_K_XL` 上，12 题无 `<think>` 精度门控均稳定为 `11/12`（`determinism_5x = True`），仅固定失手于无草稿心算题 `2^12 - 96`，证实属于 3B 激活架构特性而非量化退化。*
-
-### 百万上下文（1M）加速与原生 `0-Decode` 决策引擎
-
-![Qwen4-Apex 百万上下文与 0-Decode 决策引擎](docs/assets/decision_longctx_zh.svg)
-
-完整的内核架构设计、多模态与 Wave 1–4 消融对比以及逐题实测详表请参阅 [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) 与 [`docs/api.md`](docs/api.md)。
+完整的内核架构设计、消融实验与 API 详表请参阅 [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) 与 [`docs/api.md`](docs/api.md)。
 
 ---
 

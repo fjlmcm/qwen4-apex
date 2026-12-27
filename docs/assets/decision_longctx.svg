@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 444" width="960" height="444" role="img" aria-label="Qwen4-Apex 1M Long-Context Acceleration and 0-Decode Decision Engine">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex v0.3.0 1M Context, Omni Decision Engine and Deep-4 Systems">
   <defs>
     <linearGradient id="bgD" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
     <linearGradient id="eG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
@@ -6,78 +6,77 @@
     <linearGradient id="pG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#c084fc"/></linearGradient>
     <linearGradient id="kG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
     <linearGradient id="tG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient>
-    <linearGradient id="sG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+    <linearGradient id="aG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
   </defs>
   <style>
     .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", Roboto, Helvetica, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
-    .title { font-size: 18px; font-weight: 700; fill: #f8fafc; }
-    .sub { font-size: 11px; fill: #94a3b8; }
-    .pt { font-size: 13px; font-weight: 700; fill: #e2e8f0; }
-    .ps { font-size: 10.2px; fill: #94a3b8; }
-    .lbl { font-size: 11px; font-weight: 600; fill: #cbd5e1; }
-    .lbl-d { font-size: 10.8px; fill: #94a3b8; }
-    .val { font-size: 10.6px; font-weight: 700; fill: #f8fafc; }
+    .title { font-size: 17.8px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 10.6px; fill: #94a3b8; }
+    .pt { font-size: 12.8px; font-weight: 700; fill: #e2e8f0; }
+    .ps { font-size: 10px; fill: #94a3b8; }
+    .lbl { font-size: 10.8px; font-weight: 600; fill: #cbd5e1; }
+    .val { font-size: 10.4px; font-weight: 700; fill: #f8fafc; }
   </style>
-  <rect x="2" y="2" width="956" height="440" rx="14" fill="url(#bgD)" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="34" class="font title">Qwen4-Apex v0.2.0 · 1M Long-Context &amp; Multimodal 0-Decode Decision Engine</text>
-  <text x="32" y="53" class="font sub">FP16 TC Indexer (3.12x 1M TTFT) · Text /v1/decide 675K/h · Image 103K/h &amp; MP4 Video 55K/h (3,557 Cached Rubric)</text>
+  <rect x="2" y="2" width="956" height="444" rx="14" fill="url(#bgD)" stroke="#263244" stroke-width="1.5"/>
+  <text x="32" y="34" class="font title">Qwen4-Apex v0.3.0 · 1M Context, Omni /v1/decide &amp; Deep-4 Production Serving</text>
+  <text x="32" y="53" class="font sub">FP16 TC Indexer (3.12x 1M TTFT) · Text 675K/h · Image 103K/h · Audio 93K/h · Video 55K/h · 3-Tier KV &amp; Chunked Prefill</text>
 
-  <rect x="24" y="68" width="448" height="338" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
-  <text x="40" y="90" class="font pt">1. True 1M-Token Needle Decode &amp; TTFT (All PASS)</text>
-  <text x="40" y="106" class="font ps">1,000,089 tokens · 50% Depth Passkey Recall · FP8/NF4 Paged KV</text>
+  <rect x="24" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="40" y="90" class="font pt">1. True 1M-Token Needle &amp; Deep-4 Latency / KV</text>
+  <text x="40" y="106" class="font ps">1M Needle All PASS + Interleaved Prefill &amp; 3-Tier Prefix Cache</text>
 
-  <text x="40" y="132" class="font lbl">RTX 4090 48G · UD-Q6_K_XL 1M FP8 (43.0 GiB)</text>
-  <rect x="40" y="138" width="194" height="15" rx="4" fill="url(#kG)"/>
-  <text x="242" y="150" class="mono val" fill="#fbcfe8">156.7 tok/s · TTFT 238.5s</text>
+  <text x="40" y="132" class="font lbl">RTX 4090 48G · UD-Q6 1M FP8 (43.0 GiB)</text>
+  <rect x="40" y="138" width="166" height="15" rx="4" fill="url(#kG)"/>
+  <text x="214" y="150" class="mono val" fill="#fbcfe8">156.7 tok/s · TTFT 238.5s</text>
 
-  <text x="40" y="176" class="font lbl">PRO 6000 96G · UD-Q6_K_XL 1M FP8 (43.2 GiB)</text>
-  <rect x="40" y="182" width="166" height="15" rx="4" fill="url(#eG)"/>
-  <text x="214" y="194" class="mono val" fill="#34d399">133.3 tok/s · TTFT 191.8s</text>
+  <text x="40" y="176" class="font lbl">PRO 6000 96G · UD-Q6 1M FP8 (43.2 GiB)</text>
+  <rect x="40" y="182" width="142" height="15" rx="4" fill="url(#eG)"/>
+  <text x="190" y="194" class="mono val" fill="#34d399">133.3 tok/s · TTFT 191.8s</text>
 
-  <text x="40" y="220" class="font lbl">RTX 5090 32G · Q4_K_M 1M NF4 (Wave 4 · 31.9 GiB)</text>
-  <rect x="40" y="226" width="160" height="15" rx="4" fill="url(#cG)"/>
-  <text x="208" y="238" class="mono val" fill="#38bdf8">128.3 tok/s · TTFT 172.9s (3.12x!)</text>
+  <text x="40" y="220" class="font lbl">RTX 5090 32G · Q4 1M NF4 (31.9 GiB)</text>
+  <rect x="40" y="226" width="136" height="15" rx="4" fill="url(#cG)"/>
+  <text x="184" y="238" class="mono val" fill="#38bdf8">128.3 tok/s · TTFT 172.9s (3.12x!)</text>
 
-  <text x="40" y="264" class="font lbl">H800 PCIe 80G · UD-Q6_K_XL 1M FP8 (43.2 GiB)</text>
-  <rect x="40" y="270" width="115" height="15" rx="4" fill="url(#pG)"/>
-  <text x="163" y="282" class="mono val" fill="#e9d5ff">92.2 tok/s · TTFT 330.7s</text>
+  <text x="40" y="264" class="font lbl">Interleaved Chunked Prefill (4090 48G · 5.8K bursts)</text>
+  <rect x="40" y="270" width="176" height="15" rx="4" fill="url(#aG)"/>
+  <text x="224" y="282" class="mono val" fill="#fde68a">Max ITL 780.8 → 105.7ms (7.39x!)</text>
 
-  <text x="40" y="308" class="font lbl">A800-SXM4 80G · Q4_K_M 1M FP8 (36.3 GiB)</text>
-  <rect x="40" y="314" width="93" height="15" rx="4" fill="url(#tG)"/>
-  <text x="141" y="326" class="mono val" fill="#99f6e4">74.8 tok/s · TTFT 415.9s</text>
+  <text x="40" y="308" class="font lbl">3-Tier KV Cache (3,654 tok · Host &amp; NVMe Restart)</text>
+  <rect x="40" y="314" width="148" height="15" rx="4" fill="url(#pG)"/>
+  <text x="196" y="326" class="mono val" fill="#e9d5ff">Host 4.64x (141ms) · NVMe 1.82x (exact)</text>
 
-  <text x="40" y="352" class="font lbl-d">RTX 5090 32G · Q4_K_M 1M NF4 (Pre-TC Wave 3)</text>
-  <rect x="40" y="358" width="76" height="15" rx="4" fill="url(#sG)"/>
-  <text x="124" y="370" class="mono lbl-d">61.1 tok/s · TTFT 540.3s</text>
+  <text x="40" y="352" class="font lbl">Joint FSM JSON + DFlash2 + Jump-Forward (5090 / 48G)</text>
+  <rect x="40" y="358" width="154" height="15" rx="4" fill="url(#tG)"/>
+  <text x="202" y="370" class="mono val" fill="#99f6e4">345.0 (+51.4%, pk 418) / 230.4 (+42.1%)</text>
 
-  <rect x="488" y="68" width="448" height="338" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
-  <text x="504" y="90" class="font pt">2. Native 0-Decode POST /v1/decide (decisions/hour)</text>
-  <text x="504" y="106" class="font ps">Packed Ragged Prefill + 98.9% Radix Cache + &lt;0.05ms System-2 Cascade</text>
+  <rect x="488" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="90" class="font pt">2. Native 0-Decode Omni POST /v1/decide (per hour)</text>
+  <text x="504" y="106" class="font ps">Text, Image, Audio (AuT-648M) &amp; MP4 Video + System-2 Cascade</text>
 
-  <text x="504" y="132" class="font lbl">RTX 5090 32G · Q4_K_M (Short / 2.9K Rubric)</text>
+  <text x="504" y="132" class="font lbl">RTX 5090 32G · Text (Short / 2.9K Rubric)</text>
   <rect x="504" y="138" width="154" height="15" rx="4" fill="url(#cG)"/>
   <text x="666" y="150" class="mono val" fill="#38bdf8">674,902/h (187.5/s) · 538K/h 2.9K</text>
 
-  <text x="504" y="176" class="font lbl">PRO 6000 96G · UD-Q6_K_XL (Short / 2.9K)</text>
+  <text x="504" y="176" class="font lbl">PRO 6000 96G · Text UD-Q6 (Short / 2.9K)</text>
   <rect x="504" y="182" width="135" height="15" rx="4" fill="url(#eG)"/>
   <text x="647" y="194" class="mono val" fill="#34d399">590,814/h (164.1/s) · 524K/h 2.9K</text>
 
-  <text x="504" y="220" class="font lbl">H800 PCIe 80G · UD-Q6_K_XL (Short / 2.9K)</text>
-  <rect x="504" y="226" width="99" height="15" rx="4" fill="url(#pG)"/>
-  <text x="611" y="238" class="mono val" fill="#e9d5ff">432,057/h (120.0/s) · 358K/h 2.9K</text>
+  <text x="504" y="220" class="font lbl">H800 / 4090 48G / A800 · Text Decisions</text>
+  <rect x="504" y="226" width="102" height="15" rx="4" fill="url(#pG)"/>
+  <text x="614" y="238" class="mono val" fill="#e9d5ff">432K/h · 403K/h · 362K/h</text>
 
-  <text x="504" y="264" class="font lbl">RTX 4090 48G · UD-Q6_K_XL (Short / 2.9K)</text>
-  <rect x="504" y="270" width="92" height="15" rx="4" fill="url(#kG)"/>
-  <text x="604" y="282" class="mono val" fill="#fbcfe8">403,035/h (112.0/s) · 363K/h 2.9K</text>
+  <text x="504" y="264" class="font lbl">RTX 5090 / 4090 48G · Image Moderation (3.5K cached)</text>
+  <rect x="504" y="270" width="96" height="15" rx="4" fill="url(#kG)"/>
+  <text x="608" y="282" class="mono val" fill="#fbcfe8">102.9K img/h (40ms) · 65.7K img/h (8/8)</text>
 
-  <text x="504" y="308" class="font lbl">A800-SXM4 80G · Q4_K_M (Short / 2.9K)</text>
-  <rect x="504" y="314" width="83" height="15" rx="4" fill="url(#tG)"/>
-  <text x="595" y="326" class="mono val" fill="#99f6e4">361,663/h (100.5/s) · 280K/h 2.9K</text>
+  <text x="504" y="308" class="font lbl">RTX 4090 48G · Native Audio AuT-648M (0.74G FP8)</text>
+  <rect x="504" y="314" width="88" height="15" rx="4" fill="url(#aG)"/>
+  <text x="600" y="326" class="mono val" fill="#fde68a">93,205 clips/h (25.9/s · 37–52ms)</text>
 
-  <text x="504" y="352" class="font lbl-d">Pre-Packed Serial Prefill (5090 Wave 3)</text>
-  <rect x="504" y="358" width="45" height="15" rx="4" fill="url(#sG)"/>
-  <text x="557" y="370" class="mono lbl-d">197,300/h (3.42x slower!)</text>
+  <text x="504" y="352" class="font lbl">RTX 5090 / 4090 48G · MP4 Video Moderation (6/6)</text>
+  <rect x="504" y="358" width="66" height="15" rx="4" fill="url(#tG)"/>
+  <text x="578" y="370" class="mono val" fill="#99f6e4">55.4K vid/h (5090) · 40.8K vid/h (48G)</text>
 
-  <text x="480" y="427" text-anchor="middle" class="mono" font-size="9.6" fill="#94a3b8">Multimodal /v1/decide (3,557 cached): 5090 102.9K img/h &amp; 55.4K vid/h (40.4ms) · 4090 48G 8/8 65.7K img/h &amp; 6/6 40.8K vid/h (58.4ms)</text>
+  <text x="480" y="431" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">Prometheus /metrics: TTFT/TPOT histograms, 3-tier cache hits, spec accept rates, adaptive MTP bypasses &amp; FSM jump tokens!</text>
 </svg>

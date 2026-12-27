@@ -1,12 +1,13 @@
-# Qwen4-Apex v0.2.0 — Architecture & Empirical Multi-GPU Benchmarks
+# Qwen4-Apex v0.3.0 — Architecture & Empirical Multi-GPU Benchmarks
 
-**Engine**: `qwen4-apex v0.2.0` (`loopy 0.2.0`, CUDA 12.8 multi-arch fat binary `sm_80,86,89,90,120a`, Ubuntu GLIBC 2.31+)  
-**Model Family**: `Qwen4-35B-A3B` (`40` trunk layers: `30` Gated DeltaNet + `10` Sparse Lightning-Indexer QSA + `256` routed MoE experts top-`8` + shared expert + Engram PLE table + optional built-in `blk.40` MTP layer + native `27`-layer BF16 Vision/Video ViT projector)  
+**Engine**: `qwen4-apex v0.3.0` (`loopy 0.3.0`, CUDA 12.8 multi-arch fat binary `sm_80,86,89,90,120a`, Ubuntu GLIBC 2.31+)  
+**Model Family**: `Qwen4-35B-A3B` (`40` trunk layers: `30` Gated DeltaNet + `10` Sparse Lightning-Indexer QSA + `256` routed MoE experts top-`8` + shared expert + Engram PLE table + optional built-in `blk.40` MTP layer + native `27`-layer FP8/BF16 Vision/Video ViT projector + native `32`-layer AuT-648M Audio encoder)  
 **Verified Weights**:
-- **Near-Lossless Full-Quality**: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q6_K_XL` (`28.36 GiB` trunk + `Q8_0` MTP, `KLD = 0.0269` vs BF16 — higher fidelity than Alibaba official `FP8` `~0.039–0.043`) + standalone `--ple engram-Q8_0.gguf_file` (`20.27 GiB` pinned host-RAM zero-copy GPU gather, **0 VRAM**)
+- **Near-Lossless Full-Quality**: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q6_K_XL` (`28.36 GiB` trunk + `Q8_0` MTP, `KLD = 0.0269` vs BF16 — higher fidelity than Alibaba official `FP8` `~0.039–0.043`) + standalone `--ple engram-Q8_0.gguf_file` (`20.27 GiB` pinned host-RAM zero-copy GPU gather, **0 VRAM**, or `< 1.2 GiB` Host RSS with `--engram-stream`)
+- **Blackwell & Single-24 GB Native NVFP4**: Repacked from `UD-Q6_K_XL` via official `repack_nvfp4` (`20.25 GiB`, 123/123 routed MoE tensors in `GGML_TYPE_NVFP4`, `cos = 0.9955`) — runs on a single 24 GB RTX 4090 (`23.2 GiB` VRAM w/ DFlash2) and hits **`749.8 tok/s` (peak `845.2`)** + **`10,969 tok/s`** `mxf4nvf4` prefill on RTX 5090 32 GB
 - **Compact High-Throughput Single-File**: `bartowski/Qwen4-35B-A3B-GGUF` `Qwen4-35B-A3B-Q4_K_M.gguf` (`37.31 GB`: `21.17 GiB` trunk + `0.45 GiB` MTP + `13.11 GiB` host-mmap PLE table)
-- **Native Vision & Video Projector**: `unsloth/Qwen4-35B-A3B-GGUF` `mmproj-BF16.gguf` (`901 MB`, `1.20 GiB` VRAM, 27-layer ViT + 2×2 merger + Conv3d temporal tubelets)
-- **Optional Speculative Drafter**: `RadixArk/Qwen4-35B-A3B-Dflash2` (`790 MB`, 5-layer BF16 block-diffusion drafter)
+- **Native Omni Projectors**: `mmproj-BF16.gguf` (`0.85 GiB` FP8 / `1.20 GiB` BF16 VRAM, 27-layer ViT) + `qwen4-audio-aut-bf16.gguf` (`0.74 GiB` FP8 / `1.32 GiB` BF16 VRAM, 32-layer AuT-648M + Zero-LoRA bridge)
+- **Optional Speculative Drafter**: `RadixArk/Qwen4-35B-A3B-Dflash2` (`790 MB`, 5-layer BF16 block-diffusion drafter with FP16 TC MMA across `sm_80/89/90/120a`)
 
 ---
 
@@ -77,7 +78,34 @@ Measured with the **exact same canonical `v0.2.0` 5-arch CUDA 12.8 Fat Binary (`
 
 ---
 
-## 4. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)
+## 4. `v0.3.0` Deep-Water Engine, Multi-Card & Omni Verification Results
+
+### 4.1 Frontier 1 — Blackwell `sm_120a` Native `mxf4nvf4` FP4×FP4 TC & Single-24 GB NVFP4 Unlock
+
+| Platform & Config | Metric | Baseline (`TC=0` / Plain) | `v0.3.0` Upgraded | Notes |
+|---|---|---:|---:|---|
+| **RTX 5090 32 GB (`sm_120a`, NVFP4 `20.25 GiB`)** | Prefill 2K (`2,083` tok) | `9,861.8 tok/s` (`211.2 ms`) | **`10,943.0 tok/s` (`190.4 ms`)** | **`+11.0%`** via `mxf4nvf4` TC |
+| **RTX 5090 32 GB (`sm_120a`, NVFP4 `20.25 GiB`)** | Prefill 4K (`4,123` tok) | `9,936.4 tok/s` (`414.9 ms`) | **`10,968.9 tok/s` (`375.9 ms`)** | **`+10.4%`** via `mxf4nvf4` TC |
+| **RTX 5090 32 GB (`sm_120a`, NVFP4 `20.25 GiB`)** | Batch `C=16` / `C=32` | `1,025.1` / `1,991.4 tok/s` | **`1,108.4` (`+8.1%`) / `1,948.5`** | Auto-gated `n_tok >= 64` (zero `C=32` regression) |
+| **RTX 5090 32 GB (`sm_120a`, NVFP4 `20.25 GiB`)** | `C=1` Pinned DFlash2 | `300.4 tok/s` plain | **`749.8 tok/s` (peak `845.2`)** | Full NVFP4+FP8 ViT+DF2+32K in `27.4 GiB` (`1.16G` RSS) |
+| **Single RTX 4090 24 GB (`sm_89`, NVFP4 `--no-mtp`)** | `C=1` DFlash2 (Pinned / Stream) | `178.5 tok/s` plain (`21.8 GiB`) | **`526.7` (pk `589.8`) / `445.5` (pk `537.6`)** | **`23.23 GiB` VRAM / `0.98 GiB` RSS**, `5/5` QA PASS |
+| **`2× RTX 4090 24 GB` (`--tp 2 --no-mtp`, `UD-Q6_K_XL`)** | `C=1` / `C=4` / `C=8` / `C=16` | `318.8` plain (`C=1`) | **`426.2` (pk `531.6`) / `386.1` / `621.0` / `765.4`** | GPU0 `22.2G` + GPU1 `13.2G`, 720p OCR `484.9 tok/s` |
+
+### 4.2 Frontiers 2, 3 & 4 — Scheduling, Speculation, Structured Output, 3-Tier KV & Omni Audio
+
+| Frontier & GPU | Baseline | `v0.3.0` Result | Verified Parity / Telemetry |
+|---|---|---|---|
+| **2A. Interleaved Chunked Prefill** (RTX 4090 48G `UD-Q6`) | `--chunk-prefill 0`: Max ITL **`780.8 ms`** | `--chunk-prefill 512`: Max ITL **`105.7 ms`** (**`7.39×`**) | `23` interleaved chunks under 2× 5,797-tok bursts |
+| **2B. Adaptive Batch MTP (`auto`)** (A800 80G `Q4_K_M`) | Force ON: `0.843×` (`C=2`) / `0.868×` (`C=4`) | `auto`: **`0.989×`** (`237.4`) / **`0.995×`** (`346.7`) | `24` probe drafts → **`176` bypasses** (`48G` keeps `+23.4%` `C=2`) |
+| **2C. Batch DFlash2 (`C=2..4`, `--no-mtp`)** (RTX 5090 NVFP4) | Plain: `486.9` (`C=2`) / `692.5` (`C=4`) | BDF2: **`609.3` (`+25.1%`) / `705.8` (`+1.9%`)** | **`2/2`** (`C=2`) & **`4/4`** (`C=4`) bit-exact · **`82.2%`** accept (`+120 MiB`) |
+| **3. Joint FSM `json_schema` + DFlash2 + Jump-Forward** | 5090 `227.9` / 48G `162.1 tok/s` | 5090 **`345.0` (`+51.4%`, pk `417.6`)** / 48G **`230.4` (`+42.1%`, pk `283.3`)** | **`4/4`** strict schema valid · `32` / `34` zero-cost jump tokens |
+| **4. Single-Node 3-Tier Prefix Cache + Prometheus** (4090 48G) | Cold TTFT `655.4 ms` / Restart `631.9 ms` | Host **`141.3 ms` (`4.64×`)** / NVMe **`347.3 ms` (`1.82×`)** | `109.4 MB` `.q4kv` restart reload **`exact_match = true`** · TTFT/TPOT histograms |
+| **FP16 TC DFlash2** (H800 `sm_90` / A800 `sm_80`) | Scalar DF2: `261.0` (H800) / `193.9` (A800) | **`368.3` (`+41.1%`, pk `477.6`)** / **`316.8` (`+63.4%`, pk `386.4`)** | `4/4` bit-exact; beats MTP on both H800 (`+15%`) & A800 (`+28%`) |
+| **Native Audio Omni (`AuT-648M`)** (RTX 4090 48G `UD-Q6`) | — | EN ASR **`395.1`** · Image+Audio **`381.0`** · `/v1/decide` **`93,205 clips/h`** | Full Vision + Audio (`0.74G` FP8) + DFlash2 in **`36.46 GiB`** |
+
+---
+
+## 5. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)
 
 | Workload | Baseline `loopy v0.6.0` | `qwen4-apex v0.2.0` | Speedup |
 |---|---:|---:|---:|

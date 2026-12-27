@@ -10,6 +10,7 @@
 
 #include "qwen4_vision_api.h"
 
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stddef.h>
@@ -77,6 +78,51 @@ __device__ __forceinline__ void q4v_mma_bf16(
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
+}
+
+__device__ __forceinline__ void q4v_mma_fp8_e4m3(
+    float c[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1
+) {
+#if __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ float q4v_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ uint8_t q4v_f32_to_e4m3(float x) {
+#if __CUDA_ARCH__ >= 890
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+#else
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ float q4v_warp_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float q4v_block_max256(float v, float* red) {
+    v = q4v_warp_max(v);
+    if ((threadIdx.x & 31u) == 0u) {
+        red[threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    float m = red[0];
+    for (uint32_t w = 1u; w < 8u; ++w) {
+        m = fmaxf(m, red[w]);
+    }
+    __syncthreads();
+    return m;
 }
 
 struct Q4vArena {
@@ -250,6 +296,213 @@ static void launch_q4v_gemm(
     Q4vGemmArgs a{A, B, bias, res, out_f32, out_bf16, M, N, K, epilogue};
     dim3 grid(N / 64u, (M + 63u) / 64u);
     q4v_gemm_bf16_kernel<<<grid, 256, 0, stream>>>(a);
+}
+
+// ---------------------------------------------------------------------------
+// 1b. FP8 E4M3 Tensor-Core GEMM (sm_89 / sm_90 / sm_120a, m16n8k32 = 2x BF16 MMA!)
+//     Requires N % 64 == 0 and K % 64 == 0; per-row weight & per-token activation scales.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) q4v_quant_bf16_to_fp8_rows_kernel(
+    const uint16_t* __restrict__ src_bf16,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scale,
+    uint32_t n_rows,
+    uint32_t k
+) {
+    __shared__ float red[8];
+    const uint32_t row = blockIdx.x;
+    if (row >= n_rows) return;
+    const uint16_t* src = src_bf16 + static_cast<uint64_t>(row) * k;
+    uint8_t* dst = dst_fp8 + static_cast<uint64_t>(row) * k;
+    float amax = 0.0f;
+    for (uint32_t i = threadIdx.x; i < k; i += blockDim.x) {
+        amax = fmaxf(amax, fabsf(q4v_bf16_to_f32(src[i])));
+    }
+    amax = q4v_block_max256(amax, red);
+    const float sc = (amax > 0.0f) ? (amax / 448.0f) : 0.0f;
+    const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+    if (threadIdx.x == 0u) dst_scale[row] = sc;
+    for (uint32_t i = threadIdx.x; i < k; i += blockDim.x) {
+        dst[i] = q4v_f32_to_e4m3(q4v_bf16_to_f32(src[i]) * inv);
+    }
+}
+
+__global__ void __launch_bounds__(256) q4v_layernorm_fp8_kernel(
+    const float* __restrict__ inp,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    uint32_t n_rows,
+    uint32_t d,
+    float eps
+) {
+    __shared__ float red[8];
+    const uint32_t row = blockIdx.x;
+    if (row >= n_rows) return;
+    const float* src = inp + static_cast<uint64_t>(row) * d;
+    uint8_t* dst = out_fp8 + static_cast<uint64_t>(row) * d;
+
+    float s = 0.0f;
+    for (uint32_t i = threadIdx.x; i < d; i += blockDim.x) s += src[i];
+    const float mean = q4v_block_sum256(s, red) / static_cast<float>(d);
+
+    float sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+        const float v = src[i] - mean;
+        sq = fmaf(v, v, sq);
+    }
+    const float inv_std = rsqrtf(q4v_block_sum256(sq, red) / static_cast<float>(d) + eps);
+
+    float amax = 0.0f;
+    for (uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+        const float y = (src[i] - mean) * inv_std * w[i] + b[i];
+        amax = fmaxf(amax, fabsf(y));
+    }
+    amax = q4v_block_max256(amax, red);
+    const float sc = (amax > 0.0f) ? (amax / 448.0f) : 0.0f;
+    const float inv_s = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+    if (threadIdx.x == 0u) out_scale[row] = sc;
+    for (uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+        const float y = (src[i] - mean) * inv_std * w[i] + b[i];
+        dst[i] = q4v_f32_to_e4m3(y * inv_s);
+    }
+}
+
+struct Q4vGemmFp8Args {
+    const uint8_t* A;
+    const float* a_scale;
+    const uint8_t* B;
+    const float* b_scale;
+    const float* bias;
+    const float* res;
+    float* out_f32;
+    uint16_t* out_bf16;
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t epilogue;
+};
+
+__global__ void __launch_bounds__(256) q4v_gemm_fp8_kernel(Q4vGemmFp8Args a) {
+#if __CUDA_ARCH__ >= 890
+    // Stride 80 bytes: 16-byte aligned for uint4 stores on every row (80 % 16 == 0) + bank-conflict free!
+    __shared__ __align__(16) uint8_t As[64][80];
+    __shared__ __align__(16) uint8_t Bs[64][80];
+
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t grp = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const uint32_t wm = (warp >> 2) * 32u;
+    const uint32_t wn = (warp & 3u) * 16u;
+
+    const uint32_t ld_r = threadIdx.x >> 2;
+    const uint32_t ld_c = (threadIdx.x & 3u) * 16u;
+
+    float acc[2][2][4];
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            acc[im][in][0] = 0.0f;
+            acc[im][in][1] = 0.0f;
+            acc[im][in][2] = 0.0f;
+            acc[im][in][3] = 0.0f;
+        }
+    }
+
+    for (uint32_t k0 = 0u; k0 < a.K; k0 += 64u) {
+        if (m0 + ld_r < a.M) {
+            *reinterpret_cast<uint4*>(&As[ld_r][ld_c]) = *reinterpret_cast<const uint4*>(
+                a.A + static_cast<uint64_t>(m0 + ld_r) * a.K + k0 + ld_c);
+        } else {
+            *reinterpret_cast<uint4*>(&As[ld_r][ld_c]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        *reinterpret_cast<uint4*>(&Bs[ld_r][ld_c]) = *reinterpret_cast<const uint4*>(
+            a.B + static_cast<uint64_t>(n0 + ld_r) * a.K + k0 + ld_c);
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 64u; ks += 32u) {
+            uint32_t af[2][4];
+            uint32_t bf[2][2];
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const uint32_t r = wm + im * 16u;
+                af[im][0] = *reinterpret_cast<const uint32_t*>(&As[r + grp][ks + 4u * tig]);
+                af[im][1] = *reinterpret_cast<const uint32_t*>(&As[r + grp + 8u][ks + 4u * tig]);
+                af[im][2] = *reinterpret_cast<const uint32_t*>(&As[r + grp][ks + 4u * tig + 16u]);
+                af[im][3] = *reinterpret_cast<const uint32_t*>(&As[r + grp + 8u][ks + 4u * tig + 16u]);
+            }
+            #pragma unroll
+            for (int in = 0; in < 2; ++in) {
+                const uint32_t c = wn + in * 8u;
+                bf[in][0] = *reinterpret_cast<const uint32_t*>(&Bs[c + grp][ks + 4u * tig]);
+                bf[in][1] = *reinterpret_cast<const uint32_t*>(&Bs[c + grp][ks + 4u * tig + 16u]);
+            }
+            #pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                #pragma unroll
+                for (int in = 0; in < 2; ++in) {
+                    q4v_mma_fp8_e4m3(acc[im][in], af[im][0], af[im][1], af[im][2], af[im][3], bf[in][0], bf[in][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    auto emit = [&](uint32_t rm, uint32_t cn, float raw_v) {
+        if (rm >= a.M) return;
+        float v = raw_v * a.a_scale[rm] * a.b_scale[cn];
+        if (a.bias != nullptr) v += a.bias[cn];
+        if (a.epilogue == 1u) {
+            v = q4v_gelu_tanh(v);
+        } else if (a.epilogue == 2u && a.res != nullptr) {
+            v += a.res[static_cast<uint64_t>(rm) * a.N + cn];
+        }
+        const uint64_t idx = static_cast<uint64_t>(rm) * a.N + cn;
+        if (a.out_f32 != nullptr) a.out_f32[idx] = v;
+        if (a.out_bf16 != nullptr) a.out_bf16[idx] = q4v_f32_to_bf16(v);
+    };
+
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        const uint32_t r0 = m0 + wm + im * 16u + grp;
+        const uint32_t r1 = r0 + 8u;
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            const uint32_t c0 = n0 + wn + in * 8u + 2u * tig;
+            const uint32_t c1 = c0 + 1u;
+            emit(r0, c0, acc[im][in][0]);
+            emit(r0, c1, acc[im][in][1]);
+            emit(r1, c0, acc[im][in][2]);
+            emit(r1, c1, acc[im][in][3]);
+        }
+    }
+#endif
+}
+
+static void launch_q4v_gemm_fp8(
+    cudaStream_t stream,
+    const uint8_t* A,
+    const float* a_scale,
+    const uint8_t* B,
+    const float* b_scale,
+    const float* bias,
+    const float* res,
+    float* out_f32,
+    uint16_t* out_bf16,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t epilogue
+) {
+    Q4vGemmFp8Args a{A, a_scale, B, b_scale, bias, res, out_f32, out_bf16, M, N, K, epilogue};
+    dim3 grid(N / 64u, (M + 63u) / 64u);
+    q4v_gemm_fp8_kernel<<<grid, 256, 0, stream>>>(a);
 }
 
 // ---------------------------------------------------------------------------
@@ -750,14 +1003,22 @@ struct Q4VisLayerWeights {
     float* ln1_w = nullptr;
     float* ln1_b = nullptr;
     uint16_t* qkv_w = nullptr;
+    uint8_t* qkv_w_fp8 = nullptr;
+    float* qkv_w_sc = nullptr;
     float* qkv_b = nullptr;
     uint16_t* out_w = nullptr;
+    uint8_t* out_w_fp8 = nullptr;
+    float* out_w_sc = nullptr;
     float* out_b = nullptr;
     float* ln2_w = nullptr;
     float* ln2_b = nullptr;
     uint16_t* ffn_up_w = nullptr;
+    uint8_t* ffn_up_w_fp8 = nullptr;
+    float* ffn_up_w_sc = nullptr;
     float* ffn_up_b = nullptr;
     uint16_t* ffn_dn_w = nullptr;
+    uint8_t* ffn_dn_w_fp8 = nullptr;
+    float* ffn_dn_w_sc = nullptr;
     float* ffn_dn_b = nullptr;
 };
 
@@ -765,6 +1026,7 @@ struct Q4VisLayerWeights {
 
 struct Q4VisContext {
     Q4VisDesc d;
+    bool use_fp8 = false;
     cudaStream_t stream = nullptr;
     Q4vArena w_arena;
     Q4vArena ws_arena;
@@ -790,6 +1052,8 @@ struct Q4VisContext {
     int32_t* pos_yx = nullptr;           // [max_patches * 2]
     float* h = nullptr;                  // [max_patches, hidden]
     uint16_t* norm_bf16 = nullptr;       // [max_patches, hidden]
+    uint8_t* act_fp8 = nullptr;          // [max_patches, max(hidden, ff_pad)]
+    float* act_scale = nullptr;          // [max_patches]
     float* qkv_f32 = nullptr;            // [max_patches, 3 * hidden]
     uint16_t* Q = nullptr;               // [n_heads, max_patches, 80]
     uint16_t* K = nullptr;               // [n_heads, max_patches, 80]
@@ -843,17 +1107,32 @@ int32_t loopy_q4v_create(Q4VisContext** out, const Q4VisDesc* desc) {
     ctx->d = *desc;
     ctx->layers.resize(desc->n_layers);
 
+    int dev_id = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev_id) == cudaSuccess && cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess) {
+        const int sm = prop.major * 10 + prop.minor;
+        const char* env_fp8 = getenv("LOOPY_QWEN4_VIT_FP8");
+        if (sm >= 89 && (env_fp8 == nullptr || strcmp(env_fp8, "0") != 0)) {
+            ctx->use_fp8 = true;
+        }
+    }
+
     cudaError_t e = cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking);
     if (e != cudaSuccess) { delete ctx; return e; }
 
     const uint64_t mp = desc->max_patches;
     const uint64_t mm = mp / (desc->merge_size * desc->merge_size);
+    const uint64_t fp8_cols = (desc->ff_pad > desc->hidden) ? desc->ff_pad : desc->hidden;
     auto alloc_ws = [&]() -> cudaError_t {
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->patch_bf16, mp * 768ull));
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->patch_t1_bf16, mp * 768ull));
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->pos_yx, mp * 2ull));
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->h, mp * desc->hidden));
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->norm_bf16, mp * desc->hidden));
+        if (ctx->use_fp8) {
+            Q4V_TRY(ctx->ws_arena.alloc(&ctx->act_fp8, mp * fp8_cols));
+            Q4V_TRY(ctx->ws_arena.alloc(&ctx->act_scale, mp));
+        }
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->qkv_f32, mp * 3ull * desc->hidden));
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->Q, static_cast<uint64_t>(desc->n_heads) * mp * 80ull));
         Q4V_TRY(ctx->ws_arena.alloc(&ctx->K, static_cast<uint64_t>(desc->n_heads) * mp * 80ull));
@@ -884,6 +1163,22 @@ int32_t loopy_q4v_upload_bf16(
     Q4VisContext* ctx, uint32_t kind, uint32_t layer, const uint16_t* data, uint64_t count
 ) {
     if (!ctx || !data) return cudaErrorInvalidValue;
+    auto upload_fp8_quantized = [&](uint8_t** dst_fp8, float** dst_sc, uint32_t rows, uint32_t cols) -> cudaError_t {
+        if (static_cast<uint64_t>(rows) * cols != count) return cudaErrorInvalidValue;
+        uint16_t* tmp_bf16 = nullptr;
+        Q4V_TRY(cudaMalloc(&tmp_bf16, static_cast<size_t>(count * sizeof(uint16_t))));
+        cudaError_t e = cudaMemcpy(tmp_bf16, data, static_cast<size_t>(count * sizeof(uint16_t)), cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = ctx->w_arena.alloc(dst_fp8, count);
+        if (e == cudaSuccess) e = ctx->w_arena.alloc(dst_sc, rows);
+        if (e == cudaSuccess) {
+            q4v_quant_bf16_to_fp8_rows_kernel<<<rows, 256, 0, ctx->stream>>>(
+                tmp_bf16, *dst_fp8, *dst_sc, rows, cols
+            );
+            e = cudaStreamSynchronize(ctx->stream);
+        }
+        cudaFree(tmp_bf16);
+        return e;
+    };
     uint16_t** dst = nullptr;
     switch (kind) {
         case Q4V_MAT_PATCH_STATIC: dst = &ctx->patch_static_w; break;
@@ -893,6 +1188,19 @@ int32_t loopy_q4v_upload_bf16(
         case Q4V_MAT_MM2:          dst = &ctx->mm2_w; break;
         default:
             if (layer >= ctx->d.n_layers) return cudaErrorInvalidValue;
+            if (ctx->use_fp8) {
+                switch (kind) {
+                    case Q4V_MAT_QKV:
+                        return upload_fp8_quantized(&ctx->layers[layer].qkv_w_fp8, &ctx->layers[layer].qkv_w_sc, 3u * ctx->d.hidden, ctx->d.hidden);
+                    case Q4V_MAT_OUT:
+                        return upload_fp8_quantized(&ctx->layers[layer].out_w_fp8, &ctx->layers[layer].out_w_sc, ctx->d.hidden, ctx->d.hidden);
+                    case Q4V_MAT_FFN_UP:
+                        return upload_fp8_quantized(&ctx->layers[layer].ffn_up_w_fp8, &ctx->layers[layer].ffn_up_w_sc, ctx->d.ff_pad, ctx->d.hidden);
+                    case Q4V_MAT_FFN_DN:
+                        return upload_fp8_quantized(&ctx->layers[layer].ffn_dn_w_fp8, &ctx->layers[layer].ffn_dn_w_sc, ctx->d.hidden, ctx->d.ff_pad);
+                    default: return cudaErrorInvalidValue;
+                }
+            }
             switch (kind) {
                 case Q4V_MAT_QKV:    dst = &ctx->layers[layer].qkv_w; break;
                 case Q4V_MAT_OUT:    dst = &ctx->layers[layer].out_w; break;
@@ -1023,44 +1331,84 @@ int32_t loopy_q4v_encode_batch(
         ctx->tiles_dev, tiles.data(), tiles.size() * sizeof(Q4vAttnTile), cudaMemcpyHostToDevice, s
     ));
 
-    // 2. 27-layer full-attention BF16 Tensor-Core ViT
+    // 2. 27-layer full-attention Tensor-Core ViT (FP8 E4M3 on sm_89/90/120a, BF16 on sm_80/86)
     const float attn_scale = 1.0f / sqrtf(static_cast<float>(ctx->d.head_dim));
     const dim3 qkv_grid(total_patches, ctx->d.n_heads);
     const dim3 fa_grid(static_cast<uint32_t>(tiles.size()), ctx->d.n_heads);
 
     for (uint32_t il = 0u; il < ctx->d.n_layers; ++il) {
         const auto& lw = ctx->layers[il];
-        q4v_layernorm_bf16_kernel<<<total_patches, 256, 0, s>>>(
-            ctx->h, lw.ln1_w, lw.ln1_b, ctx->norm_bf16, total_patches, H, ctx->d.ln_eps
-        );
-        launch_q4v_gemm(
-            s, ctx->norm_bf16, lw.qkv_w, lw.qkv_b, nullptr, ctx->qkv_f32, nullptr,
-            total_patches, 3u * H, H, 0u
-        );
-        q4v_split_qkv_rope72_kernel<<<qkv_grid, 40, 0, s>>>(
-            ctx->qkv_f32, ctx->pos_yx, ctx->Q, ctx->K, ctx->V,
-            total_patches, ctx->d.n_heads, ctx->d.rope_theta
-        );
-        q4v_attn_flash72_bf16_kernel<<<fa_grid, 128, 0, s>>>(
-            ctx->Q, ctx->K, ctx->V, ctx->tiles_dev, ctx->attn_out_bf16,
-            total_patches, ctx->d.n_heads, attn_scale
-        );
-        launch_q4v_gemm(
-            s, ctx->attn_out_bf16, lw.out_w, lw.out_b, ctx->h, ctx->h, nullptr,
-            total_patches, H, H, 2u
-        );
+        if (ctx->use_fp8) {
+            q4v_layernorm_fp8_kernel<<<total_patches, 256, 0, s>>>(
+                ctx->h, lw.ln1_w, lw.ln1_b, ctx->act_fp8, ctx->act_scale, total_patches, H, ctx->d.ln_eps
+            );
+            launch_q4v_gemm_fp8(
+                s, ctx->act_fp8, ctx->act_scale, lw.qkv_w_fp8, lw.qkv_w_sc, lw.qkv_b, nullptr,
+                ctx->qkv_f32, nullptr, total_patches, 3u * H, H, 0u
+            );
+            q4v_split_qkv_rope72_kernel<<<qkv_grid, 40, 0, s>>>(
+                ctx->qkv_f32, ctx->pos_yx, ctx->Q, ctx->K, ctx->V,
+                total_patches, ctx->d.n_heads, ctx->d.rope_theta
+            );
+            q4v_attn_flash72_bf16_kernel<<<fa_grid, 128, 0, s>>>(
+                ctx->Q, ctx->K, ctx->V, ctx->tiles_dev, ctx->attn_out_bf16,
+                total_patches, ctx->d.n_heads, attn_scale
+            );
+            q4v_quant_bf16_to_fp8_rows_kernel<<<total_patches, 256, 0, s>>>(
+                ctx->attn_out_bf16, ctx->act_fp8, ctx->act_scale, total_patches, H
+            );
+            launch_q4v_gemm_fp8(
+                s, ctx->act_fp8, ctx->act_scale, lw.out_w_fp8, lw.out_w_sc, lw.out_b, ctx->h,
+                ctx->h, nullptr, total_patches, H, H, 2u
+            );
 
-        q4v_layernorm_bf16_kernel<<<total_patches, 256, 0, s>>>(
-            ctx->h, lw.ln2_w, lw.ln2_b, ctx->norm_bf16, total_patches, H, ctx->d.ln_eps
-        );
-        launch_q4v_gemm(
-            s, ctx->norm_bf16, lw.ffn_up_w, lw.ffn_up_b, nullptr, nullptr, ctx->ff_mid_bf16,
-            total_patches, ctx->d.ff_pad, H, 1u
-        );
-        launch_q4v_gemm(
-            s, ctx->ff_mid_bf16, lw.ffn_dn_w, lw.ffn_dn_b, ctx->h, ctx->h, nullptr,
-            total_patches, H, ctx->d.ff_pad, 2u
-        );
+            q4v_layernorm_fp8_kernel<<<total_patches, 256, 0, s>>>(
+                ctx->h, lw.ln2_w, lw.ln2_b, ctx->act_fp8, ctx->act_scale, total_patches, H, ctx->d.ln_eps
+            );
+            launch_q4v_gemm_fp8(
+                s, ctx->act_fp8, ctx->act_scale, lw.ffn_up_w_fp8, lw.ffn_up_w_sc, lw.ffn_up_b, nullptr,
+                nullptr, ctx->ff_mid_bf16, total_patches, ctx->d.ff_pad, H, 1u
+            );
+            q4v_quant_bf16_to_fp8_rows_kernel<<<total_patches, 256, 0, s>>>(
+                ctx->ff_mid_bf16, ctx->act_fp8, ctx->act_scale, total_patches, ctx->d.ff_pad
+            );
+            launch_q4v_gemm_fp8(
+                s, ctx->act_fp8, ctx->act_scale, lw.ffn_dn_w_fp8, lw.ffn_dn_w_sc, lw.ffn_dn_b, ctx->h,
+                ctx->h, nullptr, total_patches, H, ctx->d.ff_pad, 2u
+            );
+        } else {
+            q4v_layernorm_bf16_kernel<<<total_patches, 256, 0, s>>>(
+                ctx->h, lw.ln1_w, lw.ln1_b, ctx->norm_bf16, total_patches, H, ctx->d.ln_eps
+            );
+            launch_q4v_gemm(
+                s, ctx->norm_bf16, lw.qkv_w, lw.qkv_b, nullptr, ctx->qkv_f32, nullptr,
+                total_patches, 3u * H, H, 0u
+            );
+            q4v_split_qkv_rope72_kernel<<<qkv_grid, 40, 0, s>>>(
+                ctx->qkv_f32, ctx->pos_yx, ctx->Q, ctx->K, ctx->V,
+                total_patches, ctx->d.n_heads, ctx->d.rope_theta
+            );
+            q4v_attn_flash72_bf16_kernel<<<fa_grid, 128, 0, s>>>(
+                ctx->Q, ctx->K, ctx->V, ctx->tiles_dev, ctx->attn_out_bf16,
+                total_patches, ctx->d.n_heads, attn_scale
+            );
+            launch_q4v_gemm(
+                s, ctx->attn_out_bf16, lw.out_w, lw.out_b, ctx->h, ctx->h, nullptr,
+                total_patches, H, H, 2u
+            );
+
+            q4v_layernorm_bf16_kernel<<<total_patches, 256, 0, s>>>(
+                ctx->h, lw.ln2_w, lw.ln2_b, ctx->norm_bf16, total_patches, H, ctx->d.ln_eps
+            );
+            launch_q4v_gemm(
+                s, ctx->norm_bf16, lw.ffn_up_w, lw.ffn_up_b, nullptr, nullptr, ctx->ff_mid_bf16,
+                total_patches, ctx->d.ff_pad, H, 1u
+            );
+            launch_q4v_gemm(
+                s, ctx->ff_mid_bf16, lw.ffn_dn_w, lw.ffn_dn_b, ctx->h, ctx->h, nullptr,
+                total_patches, H, ctx->d.ff_pad, 2u
+            );
+        }
     }
 
     // 3. Post-LayerNorm + zero-copy 2x2 spatial merge ([total_patches, 1152] -> [n_merged, 4608])

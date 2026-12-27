@@ -13,6 +13,10 @@ pub const Q4A_KV_FMT_FP16: u32 = 0;
 pub const Q4A_KV_FMT_FP8_64: u32 = 1;
 pub const Q4A_KV_FMT_NF4_64: u32 = 2;
 
+/// Flag OR'd into `mrope_pos_len` to index `mrope_pos_3d` by packed wave token index `tok`
+/// instead of logical sequence position `pos` (enables packed ragged multimodal prefill!).
+pub const Q4A_MROPE_BY_TOK_FLAG: u32 = 0x8000_0000;
+
 pub const Q4A_MAX_DECIDE_LABELS: usize = 16;
 pub const Q4A_MAX_LABEL_VARS: usize = 8;
 
@@ -376,6 +380,8 @@ extern "C" {
         dilation: u32,
         batch_state_stride: u64,
         res_hc: u64,
+        chk_state: u64,
+        chk_k: u32,
     ) -> i32;
 
     fn loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
@@ -397,6 +403,8 @@ extern "C" {
         q_out: u64,
         k_out: u64,
         v_out: u64,
+        chk_state: u64,
+        chk_k: u32,
     ) -> i32;
 
     fn loopy_cuda_q4a_gdn_prefill_ragged(
@@ -421,6 +429,8 @@ extern "C" {
         z_offset: u32,
         ssm_norm: u64,
         eps: f32,
+        chk_state: u64,
+        chk_k: u32,
     ) -> i32;
 
     fn loopy_cuda_q4a_qsa_indexer_update_ragged(
@@ -440,6 +450,8 @@ extern "C" {
         rope_dim: u32,
         rope_theta: f32,
         eps: f32,
+        mrope_pos_3d: u64,
+        mrope_pos_len: u32,
         slot_mrope_deltas: u64,
     ) -> i32;
 }
@@ -1113,6 +1125,30 @@ pub fn ple_dilated_conv1d_add_ragged(
     batch_state_stride: u64,
     res_hc: u64,
 ) -> Result<()> {
+    ple_dilated_conv1d_add_ragged_chk(
+        stream, normed, gated, conv_w_f16, ple_conv_state, seg_slots, seg_offsets, n_segs,
+        channels, conv_kernel, dilation, batch_state_stride, res_hc, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ple_dilated_conv1d_add_ragged_chk(
+    stream: &CudaStream,
+    normed: u64,
+    gated: u64,
+    conv_w_f16: u64,
+    ple_conv_state: u64,
+    seg_slots: u64,
+    seg_offsets: u64,
+    n_segs: u32,
+    channels: u32,
+    conv_kernel: u32,
+    dilation: u32,
+    batch_state_stride: u64,
+    res_hc: u64,
+    chk_state: u64,
+    chk_k: u32,
+) -> Result<()> {
     let rc = unsafe {
         loopy_cuda_q4a_ple_dilated_conv1d_add_ragged(
             stream.raw(),
@@ -1128,6 +1164,8 @@ pub fn ple_dilated_conv1d_add_ragged(
             dilation,
             batch_state_stride,
             res_hc,
+            chk_state,
+            chk_k,
         )
     };
     chk(rc, "loopy_cuda_q4a_ple_dilated_conv1d_add_ragged")
@@ -1154,6 +1192,36 @@ pub fn gdn_conv1d_silu_l2norm_ragged(
     k_out: u64,
     v_out: u64,
 ) -> Result<()> {
+    gdn_conv1d_silu_l2norm_ragged_chk(
+        stream, qkv_in, qkv_stride, conv_w, conv_state, seg_slots, seg_offsets, n_segs,
+        h_k, h_v, head_k_dim, head_v_dim, conv_kernel, eps, batch_state_stride, q_out, k_out,
+        v_out, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv1d_silu_l2norm_ragged_chk(
+    stream: &CudaStream,
+    qkv_in: u64,
+    qkv_stride: u32,
+    conv_w: u64,
+    conv_state: u64,
+    seg_slots: u64,
+    seg_offsets: u64,
+    n_segs: u32,
+    h_k: u32,
+    h_v: u32,
+    head_k_dim: u32,
+    head_v_dim: u32,
+    conv_kernel: u32,
+    eps: f32,
+    batch_state_stride: u64,
+    q_out: u64,
+    k_out: u64,
+    v_out: u64,
+    chk_state: u64,
+    chk_k: u32,
+) -> Result<()> {
     let rc = unsafe {
         loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
             stream.raw(),
@@ -1174,6 +1242,8 @@ pub fn gdn_conv1d_silu_l2norm_ragged(
             q_out,
             k_out,
             v_out,
+            chk_state,
+            chk_k,
         )
     };
     chk(rc, "loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged")
@@ -1203,6 +1273,38 @@ pub fn gdn_prefill_ragged(
     ssm_norm: u64,
     eps: f32,
 ) -> Result<()> {
+    gdn_prefill_ragged_chk(
+        stream, q, k, v, g, beta, ssm_state, gdn_bf16, seg_slots, seg_offsets, n_segs, n_tok,
+        h_k, h_v, batch_state_stride, out, z, z_stride, z_offset, ssm_norm, eps, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prefill_ragged_chk(
+    stream: &CudaStream,
+    q: u64,
+    k: u64,
+    v: u64,
+    g: u64,
+    beta: u64,
+    ssm_state: u64,
+    gdn_bf16: bool,
+    seg_slots: u64,
+    seg_offsets: u64,
+    n_segs: u32,
+    n_tok: u32,
+    h_k: u32,
+    h_v: u32,
+    batch_state_stride: u64,
+    out: u64,
+    z: u64,
+    z_stride: u32,
+    z_offset: u32,
+    ssm_norm: u64,
+    eps: f32,
+    chk_state: u64,
+    chk_k: u32,
+) -> Result<()> {
     let rc = unsafe {
         loopy_cuda_q4a_gdn_prefill_ragged(
             stream.raw(),
@@ -1226,6 +1328,8 @@ pub fn gdn_prefill_ragged(
             z_offset,
             ssm_norm,
             eps,
+            chk_state,
+            chk_k,
         )
     };
     chk(rc, "loopy_cuda_q4a_gdn_prefill_ragged")
@@ -1253,7 +1357,7 @@ pub fn qsa_indexer_update_ragged(
     qsa_indexer_update_ragged_mrope(
         stream, k_raw_in, indexer_k_norm, k_raw_ring, k_pool_pages, page_table, max_pages,
         seg_slots, seg_offsets, seg_start_pos, n_segs, indexer_head_dim, kpool, rope_dim,
-        rope_theta, eps, 0,
+        rope_theta, eps, 0, 0, 0,
     )
 }
 
@@ -1275,6 +1379,8 @@ pub fn qsa_indexer_update_ragged_mrope(
     rope_dim: u32,
     rope_theta: f32,
     eps: f32,
+    mrope_pos_3d: u64,
+    mrope_pos_len: u32,
     slot_mrope_deltas: u64,
 ) -> Result<()> {
     let rc = unsafe {
@@ -1295,6 +1401,8 @@ pub fn qsa_indexer_update_ragged_mrope(
             rope_dim,
             rope_theta,
             eps,
+            mrope_pos_3d,
+            mrope_pos_len,
             slot_mrope_deltas,
         )
     };

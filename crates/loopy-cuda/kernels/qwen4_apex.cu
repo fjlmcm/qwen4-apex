@@ -103,6 +103,54 @@ __device__ __forceinline__ void q4a_apply_partial_imrope_3d(
     }
 }
 
+#define Q4A_MROPE_BY_TOK_FLAG 0x80000000u
+
+__device__ __forceinline__ void q4a_apply_partial_imrope_dispatch_tok(
+    float* __restrict__ vec,
+    uint32_t tok_idx,
+    uint32_t pos,
+    uint32_t slot,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
+    const int32_t* __restrict__ slot_mrope_deltas,
+    uint32_t rope_dim,
+    float rope_theta,
+    uint32_t tid,
+    uint32_t stride
+) {
+    if (mrope_pos_3d != nullptr) {
+        if ((mrope_pos_len & Q4A_MROPE_BY_TOK_FLAG) != 0u) {
+            const uint32_t lim = mrope_pos_len & 0x7FFFFFFFu;
+            if (tok_idx < lim) {
+                const size_t base = static_cast<size_t>(tok_idx) * 3u;
+                q4a_apply_partial_imrope_3d(
+                    vec,
+                    __ldg(&mrope_pos_3d[base + 0u]),
+                    __ldg(&mrope_pos_3d[base + 1u]),
+                    __ldg(&mrope_pos_3d[base + 2u]),
+                    rope_dim, rope_theta, tid, stride
+                );
+                return;
+            }
+        } else if (pos < mrope_pos_len) {
+            const size_t base = static_cast<size_t>(pos) * 3u;
+            q4a_apply_partial_imrope_3d(
+                vec,
+                __ldg(&mrope_pos_3d[base + 0u]),
+                __ldg(&mrope_pos_3d[base + 1u]),
+                __ldg(&mrope_pos_3d[base + 2u]),
+                rope_dim, rope_theta, tid, stride
+            );
+            return;
+        }
+    }
+    const int32_t delta = (slot_mrope_deltas != nullptr) ? __ldg(&slot_mrope_deltas[slot]) : 0;
+    const int32_t eff = static_cast<int32_t>(pos) + delta;
+    q4a_apply_partial_imrope(
+        vec, static_cast<uint32_t>(eff > 0 ? eff : 0), rope_dim, rope_theta, tid, stride
+    );
+}
+
 __device__ __forceinline__ void q4a_apply_partial_imrope_dispatch(
     float* __restrict__ vec,
     uint32_t pos,
@@ -115,22 +163,10 @@ __device__ __forceinline__ void q4a_apply_partial_imrope_dispatch(
     uint32_t tid,
     uint32_t stride
 ) {
-    if (mrope_pos_3d != nullptr && pos < mrope_pos_len) {
-        const size_t base = static_cast<size_t>(pos) * 3u;
-        q4a_apply_partial_imrope_3d(
-            vec,
-            __ldg(&mrope_pos_3d[base + 0u]),
-            __ldg(&mrope_pos_3d[base + 1u]),
-            __ldg(&mrope_pos_3d[base + 2u]),
-            rope_dim, rope_theta, tid, stride
-        );
-    } else {
-        const int32_t delta = (slot_mrope_deltas != nullptr) ? __ldg(&slot_mrope_deltas[slot]) : 0;
-        const int32_t eff = static_cast<int32_t>(pos) + delta;
-        q4a_apply_partial_imrope(
-            vec, static_cast<uint32_t>(eff > 0 ? eff : 0), rope_dim, rope_theta, tid, stride
-        );
-    }
+    q4a_apply_partial_imrope_dispatch_tok(
+        vec, pos, pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+        rope_dim, rope_theta, tid, stride
+    );
 }
 
 __device__ __forceinline__ uint32_t q4a_resolve_pos(
@@ -472,8 +508,8 @@ __global__ void q4a_qsa_kvwrite_paged_kernel(
             }
         }
         __syncthreads();
-        q4a_apply_partial_imrope_dispatch(
-            smem_head, rope_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+        q4a_apply_partial_imrope_dispatch_tok(
+            smem_head, tok, rope_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
             rope_dim, rope_theta, threadIdx.x, blockDim.x
         );
         __syncthreads();
@@ -512,8 +548,8 @@ __global__ void q4a_qsa_kvwrite_paged_kernel(
             }
         }
         __syncthreads();
-        q4a_apply_partial_imrope_dispatch(
-            smem_head, rope_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+        q4a_apply_partial_imrope_dispatch_tok(
+            smem_head, tok, rope_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
             rope_dim, rope_theta, threadIdx.x, blockDim.x
         );
         __syncthreads();
@@ -592,8 +628,13 @@ __global__ void q4a_qsa_indexer_update_ring_kernel(
                 smem_k[i] = smem_k[i] * inv * __ldg(&indexer_k_norm[i]);
             }
             __syncthreads();
-            q4a_apply_partial_imrope_dispatch(
-                smem_k, blk_start_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+            const uint32_t blk_tok_idx = (blk_start_pos >= imm_start_pos && batch_pos == nullptr)
+                ? (blk_start_pos - imm_start_pos)
+                : ((tok >= (kpool - 1u) && pos >= blk_start_pos && (pos - blk_start_pos) <= tok)
+                    ? (tok - (pos - blk_start_pos))
+                    : 0x7FFFFFFFu);
+            q4a_apply_partial_imrope_dispatch_tok(
+                smem_k, blk_tok_idx, blk_start_pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
                 rope_dim, rope_theta, threadIdx.x, blockDim.x
             );
             __syncthreads();
@@ -663,8 +704,9 @@ __global__ void q4a_qsa_indexer_prefill_pool_kernel(
         smem_k[i] = smem_k[i] * inv * __ldg(&indexer_k_norm[i]);
     }
     __syncthreads();
-    q4a_apply_partial_imrope_dispatch(
-        smem_k, blk_start, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+    const uint32_t blk_tok_idx = (blk_start >= start_pos) ? (blk_start - start_pos) : 0x7FFFFFFFu;
+    q4a_apply_partial_imrope_dispatch_tok(
+        smem_k, blk_tok_idx, blk_start, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
         rope_dim, rope_theta, threadIdx.x, blockDim.x
     );
     __syncthreads();
@@ -758,8 +800,8 @@ __global__ void q4a_qsa_indexer_score_paged_fp16_kernel(
             smem_q[h][i] = smem_q[h][i] * inv * __ldg(&indexer_q_norm[i]);
         }
         __syncthreads();
-        q4a_apply_partial_imrope_dispatch(
-            smem_q[h], pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+        q4a_apply_partial_imrope_dispatch_tok(
+            smem_q[h], tok, pos, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
             rope_dim, rope_theta, threadIdx.x, blockDim.x
         );
         __syncthreads();
@@ -915,8 +957,8 @@ __global__ void __launch_bounds__(256) q4a_qsa_indexer_score_paged_tc_kernel(
                 smem_qf[warp][i] = smem_qf[warp][i] * inv * __ldg(&indexer_q_norm[i]);
             }
             __syncwarp();
-            q4a_apply_partial_imrope_dispatch(
-                smem_qf[warp], smem_pos[m], imm_slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
+            q4a_apply_partial_imrope_dispatch_tok(
+                smem_qf[warp], tok, smem_pos[m], imm_slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
                 rope_dim, rope_theta, lane, 32u
             );
             __syncwarp();
@@ -2752,7 +2794,9 @@ __global__ void __launch_bounds__(256) q4a_ple_dilated_conv1d_add_ragged_kernel(
     uint32_t conv_kernel,
     uint32_t dilation,
     size_t batch_state_stride,
-    float* __restrict__ res_hc
+    float* __restrict__ res_hc,
+    float* __restrict__ chk_state,
+    uint32_t chk_k
 ) {
     LOOPY_PDL_ENTRY();
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2795,6 +2839,13 @@ __global__ void __launch_bounds__(256) q4a_ple_dilated_conv1d_add_ragged_kernel(
             buf[s] = buf[s + 1u];
         }
         if (hist > 0u) buf[hist - 1u] = cur;
+        const uint32_t lt = t - t_beg;
+        if (chk_state != nullptr && lt < chk_k) {
+            float* c_ptr = chk_state + (static_cast<size_t>(seg) * chk_k + lt) * batch_state_stride;
+            for (uint32_t s = 0u; s < hist; ++s) {
+                c_ptr[static_cast<size_t>(s) * channels + c] = buf[s];
+            }
+        }
     }
 
     for (uint32_t s = 0u; s < hist; ++s) {
@@ -2819,7 +2870,9 @@ __global__ void __launch_bounds__(128) q4a_gdn_conv1d_silu_l2norm_ragged_kernel(
     size_t batch_state_stride,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
-    float* __restrict__ v_out
+    float* __restrict__ v_out,
+    float* __restrict__ chk_state,
+    uint32_t chk_k
 ) {
     LOOPY_PDL_ENTRY();
     __shared__ float smem_warp[8];
@@ -2912,6 +2965,20 @@ __global__ void __launch_bounds__(128) q4a_gdn_conv1d_silu_l2norm_ragged_kernel(
             if (v0) dst[d0] = y0;
             if (v1) dst[d1] = y1;
         }
+        const uint32_t lt = t - t_beg;
+        if (chk_state != nullptr && lt < chk_k) {
+            float* c_ptr = chk_state + (static_cast<size_t>(seg) * chk_k + lt) * batch_state_stride;
+            if (v0) {
+                for (uint32_t s = 0u; s < hist; ++s) {
+                    c_ptr[static_cast<size_t>(s) * conv_ch + (ch_base + d0)] = b0[s];
+                }
+            }
+            if (v1) {
+                for (uint32_t s = 0u; s < hist; ++s) {
+                    c_ptr[static_cast<size_t>(s) * conv_ch + (ch_base + d1)] = b1[s];
+                }
+            }
+        }
     }
 
     if (v0) {
@@ -2940,7 +3007,9 @@ __global__ void __launch_bounds__(256) q4a_gdn_prefill_ragged_kernel(
     uint32_t h_k,
     uint32_t h_v,
     size_t batch_state_stride,
-    float* __restrict__ out
+    float* __restrict__ out,
+    void* __restrict__ chk_state_raw,
+    uint32_t chk_k
 ) {
     const uint32_t hv = blockIdx.x;
     const uint32_t warp = threadIdx.x >> 5;
@@ -2995,6 +3064,22 @@ __global__ void __launch_bounds__(256) q4a_gdn_prefill_ragged_kernel(
         if (lane == 0u) {
             out[(static_cast<size_t>(t) * h_v + hv) * 128u + j] = scale * q_dot;
         }
+        const uint32_t lt = t - t_beg;
+        if (chk_state_raw != nullptr && lt < chk_k) {
+            const size_t c_off = (static_cast<size_t>(seg) * chk_k + lt) * batch_state_stride;
+            if constexpr (BF16_STATE) {
+                uint16_t* c_base = reinterpret_cast<uint16_t*>(chk_state_raw) + c_off;
+                const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(sx, sy));
+                const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(sz, sw));
+                uint32_t u01, u23;
+                __builtin_memcpy(&u01, &b01, 4);
+                __builtin_memcpy(&u23, &b23, 4);
+                reinterpret_cast<uint2*>(c_base)[row_off] = make_uint2(u01, u23);
+            } else {
+                float* c_base = reinterpret_cast<float*>(chk_state_raw) + c_off;
+                reinterpret_cast<float4*>(c_base)[row_off] = make_float4(sx, sy, sz, sw);
+            }
+        }
     }
 
     if constexpr (BF16_STATE) {
@@ -3029,6 +3114,8 @@ __global__ void __launch_bounds__(128) q4a_qsa_indexer_update_ragged_kernel(
     uint32_t rope_dim,
     float rope_theta,
     float eps,
+    const int32_t* __restrict__ mrope_pos_3d,
+    uint32_t mrope_pos_len,
     const int32_t* __restrict__ slot_mrope_deltas
 ) {
     LOOPY_PDL_ENTRY();
@@ -3076,8 +3163,9 @@ __global__ void __launch_bounds__(128) q4a_qsa_indexer_update_ragged_kernel(
                 smem_k[i] = smem_k[i] * inv * __ldg(&indexer_k_norm[i]);
             }
             __syncthreads();
-            q4a_apply_partial_imrope_dispatch(
-                smem_k, blk_start, slot, nullptr, 0u, slot_mrope_deltas,
+            const uint32_t blk_tok_idx = (blk_start >= pos0) ? (t_beg + (blk_start - pos0)) : 0x7FFFFFFFu;
+            q4a_apply_partial_imrope_dispatch_tok(
+                smem_k, blk_tok_idx, blk_start, slot, mrope_pos_3d, mrope_pos_len, slot_mrope_deltas,
                 rope_dim, rope_theta, threadIdx.x, blockDim.x
             );
             __syncthreads();
@@ -3597,6 +3685,23 @@ int32_t loopy_cuda_q4a_gdn_recurrence_bf16_batched(
     return static_cast<int32_t>(cudaGetLastError());
 }
 
+extern "C" bool loopy_cuda_qwen4_gdn_wy_tc_prefill(
+    cudaStream_t stream,
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* g,
+    const float* beta,
+    void* ssm_state,
+    bool bf16_state,
+    uint32_t n_tok,
+    uint32_t h_k,
+    uint32_t h_v,
+    uint32_t head_k_dim,
+    uint32_t head_v_dim,
+    float* out
+);
+
 int32_t loopy_cuda_q4a_gdn_prefill_bf16(
     uint64_t stream, uint64_t q, uint64_t k, uint64_t v, uint64_t g, uint64_t beta,
     uint64_t ssm_state_bf16, uint32_t n_tok, uint32_t h_k, uint32_t h_v,
@@ -3605,17 +3710,36 @@ int32_t loopy_cuda_q4a_gdn_prefill_bf16(
 ) {
     if (n_tok == 0u || h_k == 0u || h_v == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
-    dim3 grid(h_v, 16u);
-    q4a_gdn_prefill_bf16_kernel<<<grid, 256, 0, st>>>(
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(q)),
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(k)),
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(v)),
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(g)),
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(beta)),
-        reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(ssm_state_bf16)),
-        n_tok, h_k, h_v,
-        reinterpret_cast<float*>(static_cast<uintptr_t>(out))
-    );
+    static const bool wy_tc_enabled = getenv("LOOPY_QWEN4_GDN_WY_TC") != nullptr
+        && getenv("LOOPY_QWEN4_GDN_WY_TC")[0] == '1';
+    bool used_wy = false;
+    if (wy_tc_enabled && n_tok >= 64u) {
+        used_wy = loopy_cuda_qwen4_gdn_wy_tc_prefill(
+            st,
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(q)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(k)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(v)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(g)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(beta)),
+            reinterpret_cast<void*>(static_cast<uintptr_t>(ssm_state_bf16)),
+            true,
+            n_tok, h_k, h_v, 128u, 128u,
+            reinterpret_cast<float*>(static_cast<uintptr_t>(out))
+        );
+    }
+    if (!used_wy) {
+        dim3 grid(h_v, 16u);
+        q4a_gdn_prefill_bf16_kernel<<<grid, 256, 0, st>>>(
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(q)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(k)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(v)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(g)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(beta)),
+            reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(ssm_state_bf16)),
+            n_tok, h_k, h_v,
+            reinterpret_cast<float*>(static_cast<uintptr_t>(out))
+        );
+    }
     dim3 gn(h_v, n_tok);
     q4a_gdn_gated_rmsnorm_kernel<<<gn, 128, 0, st>>>(
         reinterpret_cast<float*>(static_cast<uintptr_t>(out)),
@@ -3788,7 +3912,8 @@ int32_t loopy_cuda_q4a_ple_dilated_conv1d_add_ragged(
     uint64_t stream, uint64_t normed, uint64_t gated, uint64_t conv_w_f16,
     uint64_t ple_conv_state, uint64_t seg_slots, uint64_t seg_offsets,
     uint32_t n_segs, uint32_t channels, uint32_t conv_kernel, uint32_t dilation,
-    uint64_t batch_state_stride, uint64_t res_hc
+    uint64_t batch_state_stride, uint64_t res_hc,
+    uint64_t chk_state, uint32_t chk_k
 ) {
     if (n_segs == 0u || channels == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
@@ -3802,7 +3927,9 @@ int32_t loopy_cuda_q4a_ple_dilated_conv1d_add_ragged(
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_offsets)),
         n_segs, channels, conv_kernel, dilation,
         static_cast<size_t>(batch_state_stride),
-        reinterpret_cast<float*>(static_cast<uintptr_t>(res_hc))
+        reinterpret_cast<float*>(static_cast<uintptr_t>(res_hc)),
+        reinterpret_cast<float*>(static_cast<uintptr_t>(chk_state)),
+        chk_k
     );
     return static_cast<int32_t>(cudaGetLastError());
 }
@@ -3812,7 +3939,8 @@ int32_t loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
     uint64_t conv_state, uint64_t seg_slots, uint64_t seg_offsets, uint32_t n_segs,
     uint32_t h_k, uint32_t h_v, uint32_t head_k_dim, uint32_t head_v_dim,
     uint32_t conv_kernel, float eps, uint64_t batch_state_stride,
-    uint64_t q_out, uint64_t k_out, uint64_t v_out
+    uint64_t q_out, uint64_t k_out, uint64_t v_out,
+    uint64_t chk_state, uint32_t chk_k
 ) {
     if (n_segs == 0u || (2u * h_k + h_v) == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
@@ -3828,7 +3956,9 @@ int32_t loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
         static_cast<size_t>(batch_state_stride),
         reinterpret_cast<float*>(static_cast<uintptr_t>(q_out)),
         reinterpret_cast<float*>(static_cast<uintptr_t>(k_out)),
-        reinterpret_cast<float*>(static_cast<uintptr_t>(v_out))
+        reinterpret_cast<float*>(static_cast<uintptr_t>(v_out)),
+        reinterpret_cast<float*>(static_cast<uintptr_t>(chk_state)),
+        chk_k
     );
     return static_cast<int32_t>(cudaGetLastError());
 }
@@ -3838,7 +3968,8 @@ int32_t loopy_cuda_q4a_gdn_prefill_ragged(
     uint64_t ssm_state, uint32_t gdn_bf16, uint64_t seg_slots, uint64_t seg_offsets,
     uint32_t n_segs, uint32_t n_tok, uint32_t h_k, uint32_t h_v,
     uint64_t batch_state_stride, uint64_t out, uint64_t z, uint32_t z_stride,
-    uint32_t z_offset, uint64_t ssm_norm, float eps
+    uint32_t z_offset, uint64_t ssm_norm, float eps,
+    uint64_t chk_state, uint32_t chk_k
 ) {
     if (n_segs == 0u || n_tok == 0u || h_k == 0u || h_v == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
@@ -3854,7 +3985,9 @@ int32_t loopy_cuda_q4a_gdn_prefill_ragged(
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_slots)),
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_offsets)),
             n_segs, h_k, h_v, static_cast<size_t>(batch_state_stride),
-            reinterpret_cast<float*>(static_cast<uintptr_t>(out))
+            reinterpret_cast<float*>(static_cast<uintptr_t>(out)),
+            reinterpret_cast<void*>(static_cast<uintptr_t>(chk_state)),
+            chk_k
         );
     } else {
         q4a_gdn_prefill_ragged_kernel<false><<<grid, 256, 0, st>>>(
@@ -3867,7 +4000,9 @@ int32_t loopy_cuda_q4a_gdn_prefill_ragged(
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_slots)),
             reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_offsets)),
             n_segs, h_k, h_v, static_cast<size_t>(batch_state_stride),
-            reinterpret_cast<float*>(static_cast<uintptr_t>(out))
+            reinterpret_cast<float*>(static_cast<uintptr_t>(out)),
+            reinterpret_cast<void*>(static_cast<uintptr_t>(chk_state)),
+            chk_k
         );
     }
     dim3 gn(h_v, n_tok);
@@ -3886,7 +4021,7 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
     uint64_t k_raw_ring, uint64_t k_pool_pages, uint64_t page_table, uint32_t max_pages,
     uint64_t seg_slots, uint64_t seg_offsets, uint64_t seg_start_pos, uint32_t n_segs,
     uint32_t indexer_head_dim, uint32_t kpool, uint32_t rope_dim, float rope_theta, float eps,
-    uint64_t slot_mrope_deltas
+    uint64_t mrope_pos_3d, uint32_t mrope_pos_len, uint64_t slot_mrope_deltas
 ) {
     if (n_segs == 0u || kpool == 0u) return 0;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
@@ -3901,6 +4036,8 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_offsets)),
         reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(seg_start_pos)),
         n_segs, indexer_head_dim, kpool, rope_dim, rope_theta, eps,
+        reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(mrope_pos_3d)),
+        mrope_pos_len,
         reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(slot_mrope_deltas))
     );
     return static_cast<int32_t>(cudaGetLastError());

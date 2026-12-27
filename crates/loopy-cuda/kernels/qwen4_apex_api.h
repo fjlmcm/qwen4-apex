@@ -349,7 +349,9 @@ int32_t loopy_cuda_q4a_ple_dilated_conv1d_add_ragged(
     uint32_t conv_kernel,
     uint32_t dilation,
     uint64_t batch_state_stride,
-    uint64_t res_hc             // [n_tok, channels] f32 in-place
+    uint64_t res_hc,            // [n_tok, channels] f32 in-place
+    uint64_t chk_state,         // optional [n_segs * chk_k, batch_state_stride] f32 or 0
+    uint32_t chk_k
 );
 
 int32_t loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
@@ -370,7 +372,9 @@ int32_t loopy_cuda_q4a_gdn_conv1d_silu_l2norm_ragged(
     uint64_t batch_state_stride,
     uint64_t q_out,
     uint64_t k_out,
-    uint64_t v_out
+    uint64_t v_out,
+    uint64_t chk_state,
+    uint32_t chk_k
 );
 
 int32_t loopy_cuda_q4a_gdn_prefill_ragged(
@@ -394,7 +398,9 @@ int32_t loopy_cuda_q4a_gdn_prefill_ragged(
     uint32_t z_stride,
     uint32_t z_offset,
     uint64_t ssm_norm,
-    float eps
+    float eps,
+    uint64_t chk_state,
+    uint32_t chk_k
 );
 
 int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
@@ -414,6 +420,8 @@ int32_t loopy_cuda_q4a_qsa_indexer_update_ragged(
     uint32_t rope_dim,
     float rope_theta,
     float eps,
+    uint64_t mrope_pos_3d,
+    uint32_t mrope_pos_len,
     uint64_t slot_mrope_deltas
 );
 

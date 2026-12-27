@@ -1,5 +1,6 @@
 //! CUDA Multimodal Vision runtime for Qwen4-35B-A3B (`mmproj-BF16.gguf` / `F16` / `F32`).
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use half::bf16;
@@ -14,8 +15,8 @@ use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 
 use crate::error::{EngineError, Result};
 use crate::qwen4_mm::{
-    decode_qwen4_rgb, default_qwen4_max_image_tokens, Qwen4DecodedRgb, Qwen4ImageSpan,
-    Qwen4RawMedia, QWEN4_MERGE_SIZE, QWEN4_PATCH_SIZE, QWEN4_POS_GRID,
+    decode_qwen4_rgb, default_qwen4_max_image_tokens, qwen4_media_content_hash, Qwen4DecodedRgb,
+    Qwen4ImageSpan, Qwen4RawMedia, QWEN4_MERGE_SIZE, QWEN4_PATCH_SIZE, QWEN4_POS_GRID,
 };
 
 fn vis_tensor_err(name: &str, reason: impl Into<String>) -> EngineError {
@@ -63,11 +64,23 @@ fn read_bf16_mat(gguf: &GgufFile, name: &str, rows: usize, cols: usize) -> Resul
         .collect())
 }
 
+struct VitCacheEntry {
+    embeds: Arc<Vec<f32>>,
+    n_tokens: usize,
+    ph: u32,
+    pw: u32,
+}
+
 pub struct CudaQwen4Vision {
     ctx: Q4VisionContext,
     llm_dim: usize,
     max_image_tokens: u32,
     max_patches: u32,
+    embed_cache: HashMap<u64, VitCacheEntry>,
+    embed_cache_lru: VecDeque<u64>,
+    embed_cache_cap: usize,
+    pub vit_cache_hits: u64,
+    pub vit_cache_misses: u64,
 }
 
 impl CudaQwen4Vision {
@@ -280,11 +293,20 @@ impl CudaQwen4Vision {
             &read_f32_vec(mmproj, "mm.2.bias", llm_dim)?,
         )?;
 
+        let embed_cache_cap = std::env::var("LOOPY_QWEN4_VIT_CACHE")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(64);
         Ok(Self {
             ctx,
             llm_dim,
             max_image_tokens,
             max_patches,
+            embed_cache: HashMap::with_capacity(embed_cache_cap),
+            embed_cache_lru: VecDeque::with_capacity(embed_cache_cap),
+            embed_cache_cap,
+            vit_cache_hits: 0,
+            vit_cache_misses: 0,
         })
     }
 
@@ -292,95 +314,207 @@ impl CudaQwen4Vision {
         self.ctx.vram_bytes()
     }
 
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (self.vit_cache_hits, self.vit_cache_misses)
+    }
+
+    fn lookup_embed_cache(&mut self, hash: u64, n_merged: usize, ph: u32, pw: u32) -> Option<Arc<Vec<f32>>> {
+        if self.embed_cache_cap == 0 {
+            return None;
+        }
+        let ent = self.embed_cache.get(&hash)?;
+        if ent.n_tokens == n_merged && ent.ph == ph && ent.pw == pw {
+            let emb = Arc::clone(&ent.embeds);
+            if let Some(pos) = self.embed_cache_lru.iter().position(|&k| k == hash) {
+                self.embed_cache_lru.remove(pos);
+            }
+            self.embed_cache_lru.push_back(hash);
+            self.vit_cache_hits += 1;
+            return Some(emb);
+        }
+        None
+    }
+
+    fn insert_embed_cache(&mut self, hash: u64, n_tokens: usize, ph: u32, pw: u32, embeds: Arc<Vec<f32>>) {
+        if self.embed_cache_cap == 0 {
+            return;
+        }
+        if self.embed_cache.contains_key(&hash) {
+            if let Some(pos) = self.embed_cache_lru.iter().position(|&k| k == hash) {
+                self.embed_cache_lru.remove(pos);
+            }
+        } else {
+            while self.embed_cache.len() >= self.embed_cache_cap {
+                if let Some(old) = self.embed_cache_lru.pop_front() {
+                    self.embed_cache.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.embed_cache.insert(
+            hash,
+            VitCacheEntry {
+                embeds,
+                n_tokens,
+                ph,
+                pw,
+            },
+        );
+        self.embed_cache_lru.push_back(hash);
+    }
+
     /// Encodes a slice of raw static images and/or 2-frame video temporal pairs into
-    /// `[n_merged, llm_dim]` F32 visual embedding spans, automatically chunking to `max_patches`.
+    /// `[n_merged, llm_dim]` F32 visual embedding spans, hitting the LRU ViT embedding cache on
+    /// identical media and batching all cache misses through the Tensor-Core ViT in one pass.
     pub fn encode_raw_media(&mut self, items: &[Qwen4RawMedia]) -> Result<Vec<Qwen4ImageSpan>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        // Decode static images to raw RGB8 (video pairs are already decoded RGB8).
-        let mut decoded_imgs: Vec<Option<Qwen4DecodedRgb>> = Vec::with_capacity(items.len());
-        for it in items {
-            if it.temporal_pair.is_some() {
-                decoded_imgs.push(None);
-            } else {
-                let d = decode_qwen4_rgb(&it.bytes, self.max_image_tokens)?;
-                if d.n_merged != it.n_merged || d.grid_h != it.grid_h || d.grid_w != it.grid_w {
-                    return Err(EngineError::InvalidArgument(format!(
-                        "Qwen4 vision token mismatch: expected {} ({}x{}), decoded {} ({}x{})",
-                        it.n_merged, it.grid_h, it.grid_w, d.n_merged, d.grid_h, d.grid_w
-                    )));
-                }
-                decoded_imgs.push(Some(d));
-            }
-        }
+        let hashes: Vec<u64> = items.iter().map(qwen4_media_content_hash).collect();
+        let mut results: Vec<Option<Qwen4ImageSpan>> = vec![None; items.len()];
+        let mut miss_indices: Vec<usize> = Vec::new();
+        let mut seen_miss: HashMap<u64, usize> = HashMap::new();
+        let mut dup_of: Vec<(usize, usize)> = Vec::new();
 
-        let mut spans = Vec::with_capacity(items.len());
-        let mut start = 0usize;
-        while start < items.len() {
-            let mut end = start;
-            let mut batch_patches = 0u32;
-            let mut batch_merged = 0usize;
-            while end < items.len() {
-                let np = items[end].grid_h * items[end].grid_w;
-                if np > self.max_patches {
-                    return Err(EngineError::InvalidArgument(format!(
-                        "image patches {np} exceed ViT workspace limit {}",
-                        self.max_patches
-                    )));
-                }
-                if end > start && batch_patches + np > self.max_patches {
-                    break;
-                }
-                batch_patches += np;
-                batch_merged += items[end].n_merged;
-                end += 1;
-            }
-
-            let mut batch_items = Vec::with_capacity(end - start);
-            for i in start..end {
-                if let Some(pair) = items[i].temporal_pair.as_ref() {
-                    batch_items.push(Q4VisBatchItem {
-                        rgb_t0: pair.rgb_t0.as_ptr(),
-                        rgb_t1: pair.rgb_t1.as_ptr(),
-                        orig_h: pair.orig_h,
-                        orig_w: pair.orig_w,
-                        grid_h: items[i].grid_h,
-                        grid_w: items[i].grid_w,
-                    });
-                } else {
-                    let dec = decoded_imgs[i].as_ref().expect("decoded image");
-                    batch_items.push(Q4VisBatchItem {
-                        rgb_t0: dec.rgb.as_ptr(),
-                        rgb_t1: std::ptr::null(),
-                        orig_h: dec.orig_h,
-                        orig_w: dec.orig_w,
-                        grid_h: dec.grid_h,
-                        grid_w: dec.grid_w,
-                    });
-                }
-            }
-
-            let mut flat_out = vec![0.0f32; batch_merged * self.llm_dim];
-            self.ctx.encode_batch(&batch_items, &mut flat_out)?;
-
-            let mut tok_cursor = 0usize;
-            for i in start..end {
-                let nt = items[i].n_merged;
-                let lo = tok_cursor * self.llm_dim;
-                let hi = (tok_cursor + nt) * self.llm_dim;
-                spans.push(Qwen4ImageSpan {
-                    token_offset: items[i].token_offset,
-                    n_tokens: nt,
-                    ph: items[i].ph,
-                    pw: items[i].pw,
-                    embeds: Arc::new(flat_out[lo..hi].to_vec()),
+        for (i, it) in items.iter().enumerate() {
+            let h = hashes[i];
+            if let Some(cached) = self.lookup_embed_cache(h, it.n_merged, it.ph, it.pw) {
+                results[i] = Some(Qwen4ImageSpan {
+                    token_offset: it.token_offset,
+                    n_tokens: it.n_merged,
+                    ph: it.ph,
+                    pw: it.pw,
+                    content_hash: h,
+                    embeds: cached,
                 });
-                tok_cursor += nt;
+            } else if let Some(&first_miss_idx) = seen_miss.get(&h) {
+                // Deduplicate identical images/frames within the SAME batch!
+                if items[first_miss_idx].n_merged == it.n_merged
+                    && items[first_miss_idx].ph == it.ph
+                    && items[first_miss_idx].pw == it.pw
+                {
+                    dup_of.push((i, first_miss_idx));
+                } else {
+                    self.vit_cache_misses += 1;
+                    miss_indices.push(i);
+                }
+            } else {
+                self.vit_cache_misses += 1;
+                seen_miss.insert(h, i);
+                miss_indices.push(i);
             }
-            start = end;
         }
 
-        Ok(spans)
+        if !miss_indices.is_empty() {
+            let mut decoded_imgs: Vec<Option<Qwen4DecodedRgb>> = Vec::with_capacity(miss_indices.len());
+            for &idx in &miss_indices {
+                let it = &items[idx];
+                if it.temporal_pair.is_some() {
+                    decoded_imgs.push(None);
+                } else {
+                    let d = decode_qwen4_rgb(&it.bytes, self.max_image_tokens)?;
+                    if d.n_merged != it.n_merged || d.grid_h != it.grid_h || d.grid_w != it.grid_w {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "Qwen4 vision token mismatch: expected {} ({}x{}), decoded {} ({}x{})",
+                            it.n_merged, it.grid_h, it.grid_w, d.n_merged, d.grid_h, d.grid_w
+                        )));
+                    }
+                    decoded_imgs.push(Some(d));
+                }
+            }
+
+            let mut start = 0usize;
+            while start < miss_indices.len() {
+                let mut end = start;
+                let mut batch_patches = 0u32;
+                let mut batch_merged = 0usize;
+                while end < miss_indices.len() {
+                    let it = &items[miss_indices[end]];
+                    let np = it.grid_h * it.grid_w;
+                    if np > self.max_patches {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "image patches {np} exceed ViT workspace limit {}",
+                            self.max_patches
+                        )));
+                    }
+                    if end > start && batch_patches + np > self.max_patches {
+                        break;
+                    }
+                    batch_patches += np;
+                    batch_merged += it.n_merged;
+                    end += 1;
+                }
+
+                let mut batch_items = Vec::with_capacity(end - start);
+                for k in start..end {
+                    let it = &items[miss_indices[k]];
+                    if let Some(pair) = it.temporal_pair.as_ref() {
+                        batch_items.push(Q4VisBatchItem {
+                            rgb_t0: pair.rgb_t0.as_ptr(),
+                            rgb_t1: pair.rgb_t1.as_ptr(),
+                            orig_h: pair.orig_h,
+                            orig_w: pair.orig_w,
+                            grid_h: it.grid_h,
+                            grid_w: it.grid_w,
+                        });
+                    } else {
+                        let dec = decoded_imgs[k].as_ref().expect("decoded image");
+                        batch_items.push(Q4VisBatchItem {
+                            rgb_t0: dec.rgb.as_ptr(),
+                            rgb_t1: std::ptr::null(),
+                            orig_h: dec.orig_h,
+                            orig_w: dec.orig_w,
+                            grid_h: dec.grid_h,
+                            grid_w: dec.grid_w,
+                        });
+                    }
+                }
+
+                let mut flat_out = vec![0.0f32; batch_merged * self.llm_dim];
+                self.ctx.encode_batch(&batch_items, &mut flat_out)?;
+
+                let mut tok_cursor = 0usize;
+                for k in start..end {
+                    let idx = miss_indices[k];
+                    let it = &items[idx];
+                    let nt = it.n_merged;
+                    let lo = tok_cursor * self.llm_dim;
+                    let hi = (tok_cursor + nt) * self.llm_dim;
+                    let embeds = Arc::new(flat_out[lo..hi].to_vec());
+                    let h = hashes[idx];
+                    self.insert_embed_cache(h, nt, it.ph, it.pw, Arc::clone(&embeds));
+                    results[idx] = Some(Qwen4ImageSpan {
+                        token_offset: it.token_offset,
+                        n_tokens: nt,
+                        ph: it.ph,
+                        pw: it.pw,
+                        content_hash: h,
+                        embeds,
+                    });
+                    tok_cursor += nt;
+                }
+                start = end;
+            }
+        }
+
+        for (dup_idx, src_idx) in dup_of {
+            let src = results[src_idx].as_ref().expect("encoded source span");
+            let it = &items[dup_idx];
+            self.vit_cache_hits += 1;
+            results[dup_idx] = Some(Qwen4ImageSpan {
+                token_offset: it.token_offset,
+                n_tokens: it.n_merged,
+                ph: it.ph,
+                pw: it.pw,
+                content_hash: hashes[dup_idx],
+                embeds: Arc::clone(&src.embeds),
+            });
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|r| r.expect("all media spans resolved"))
+            .collect())
     }
 }

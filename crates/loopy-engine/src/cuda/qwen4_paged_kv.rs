@@ -253,9 +253,10 @@ impl Qwen4PagedLayerBuffers {
     }
 }
 
-/// Shared CoW-paged QSA KV pool across all trunk QSA layers + optional MTP layer.
+/// Shared CoW-paged QSA KV pool across all trunk QSA layers + optional Layer-40 MTP QSA layer.
 pub struct Qwen4PagedQsaPool {
     pub layers: Vec<Option<Qwen4PagedLayerBuffers>>,
+    pub mtp_layer: Option<Qwen4PagedLayerBuffers>,
     pub kv_bits: Qwen4KvBits,
     pub total_pages: usize,
     pub max_slots: usize,
@@ -284,16 +285,47 @@ impl Qwen4PagedQsaPool {
         min_pages: usize,
         reserve_bytes: usize,
     ) -> Result<Self> {
+        Self::alloc_with_mtp(
+            device,
+            cfg,
+            max_slots,
+            max_ctx,
+            kv_bits,
+            mega_pool,
+            min_pages,
+            reserve_bytes,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_with_mtp(
+        device: &CudaDevice,
+        cfg: &Qwen4Config,
+        max_slots: usize,
+        max_ctx: usize,
+        kv_bits: Qwen4KvBits,
+        mega_pool: bool,
+        min_pages: usize,
+        reserve_bytes: usize,
+        with_mtp: bool,
+    ) -> Result<Self> {
         let max_slots = max_slots.max(1);
         let max_ctx = max_ctx.max(Q4A_PAGE_TOKENS);
         let max_pages_per_slot = max_ctx.div_ceil(Q4A_PAGE_TOKENS);
 
+        let mtp_lcfg = if with_mtp && cfg.has_mtp() {
+            cfg.layers.get(cfg.n_trunk_layers).filter(|l| !l.is_recurrent)
+        } else {
+            None
+        };
         let n_qsa = cfg
             .layers
             .iter()
             .take(cfg.n_trunk_layers)
             .filter(|l| !l.is_recurrent)
-            .count();
+            .count()
+            + usize::from(mtp_lcfg.is_some());
         let has_idx = cfg
             .layers
             .iter()
@@ -332,6 +364,19 @@ impl Qwen4PagedQsaPool {
             }
         }
 
+        let mtp_layer = if let Some(mcfg) = mtp_lcfg {
+            Some(Qwen4PagedLayerBuffers::alloc(
+                device,
+                cfg,
+                mcfg.compress_ratio,
+                kv_bits,
+                total_pages,
+                max_slots,
+            )?)
+        } else {
+            None
+        };
+
         let pt_elems = (max_slots * max_pages_per_slot).max(16);
         let page_table_dev = device.alloc_zeroed(pt_elems * 4, Some("q4a_page_table"))?;
         let host_page_table = PinnedHostBuffer::alloc(pt_elems * 4)?;
@@ -339,6 +384,7 @@ impl Qwen4PagedQsaPool {
 
         Ok(Self {
             layers,
+            mtp_layer,
             kv_bits,
             total_pages,
             max_slots,
@@ -378,6 +424,7 @@ impl Qwen4PagedQsaPool {
             .flatten()
             .map(Qwen4PagedLayerBuffers::vram_bytes)
             .sum::<usize>()
+            + self.mtp_layer.as_ref().map_or(0, Qwen4PagedLayerBuffers::vram_bytes)
             + self.page_table_dev.len()
     }
 
@@ -463,6 +510,9 @@ impl Qwen4PagedQsaPool {
                 for layer in self.layers.iter().flatten() {
                     layer.copy_page_d2d(stream, new_pg, old_pg)?;
                 }
+                if let Some(ml) = &self.mtp_layer {
+                    ml.copy_page_d2d(stream, new_pg, old_pg)?;
+                }
                 self.dec_ref(old_pg);
                 self.slot_pages[slot][write_pg_idx] = new_pg;
                 self.slot_dirty[slot] = true;
@@ -509,8 +559,13 @@ impl Qwen4PagedQsaPool {
 }
 
 /// Snapshot of a cached Qwen4 prefix (CoW QSA page IDs + compact 16-tok k_raw tail + GDN/PLE state).
+/// Supports BOTH pure-text and multimodal content-hashed prefixes (`tokens` holds virtual content-hash
+/// keys for collision-free matching; `real_tokens` holds actual PLE-mapped token IDs; `mrope_delta`
+/// preserves exact 3D Interleaved M-RoPE offset for all post-vision tokens).
 pub struct Qwen4PrefixSnapshot {
     pub tokens: Vec<u32>,
+    pub real_tokens: Vec<u32>,
+    pub mrope_delta: i32,
     pub qsa_pages: Vec<u32>,
     /// Compact 16-tok k_raw ring tail for each QSA layer (only 80 KiB total!).
     pub k_raw_rings: Vec<Vec<u8>>,

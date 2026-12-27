@@ -107,11 +107,12 @@ pub use glimmer_mm::{
 };
 pub use profiler::{EngineProfile, StageProfile};
 pub use qwen4_mm::{
-    build_qwen4_mrope_positions, decode_qwen4_rgb, default_qwen4_max_image_tokens,
+    build_qwen4_mrope_positions, build_qwen4_prefix_cache_key_raw,
+    build_qwen4_prefix_cache_key_spans, decode_qwen4_rgb, default_qwen4_max_image_tokens,
     default_qwen4_max_video_frame_tokens, inspect_qwen4_image_tokens,
-    inspect_qwen4_video_frame_tokens, qwen4_smart_resize, Qwen4DecodedRgb, Qwen4ImageSpan,
-    Qwen4RawMedia, QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID,
-    QWEN4_VISION_START_ID,
+    inspect_qwen4_video_frame_tokens, qwen4_media_content_hash, qwen4_smart_resize,
+    qwen4_span_content_hash, Qwen4DecodedRgb, Qwen4ImageSpan, Qwen4RawMedia, QWEN4_IMAGE_PAD_ID,
+    QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
 };
 pub use speculative::{
     generate_with_callback, GenerateConfig, GenerationOutput, SpecMode, SpecStats,

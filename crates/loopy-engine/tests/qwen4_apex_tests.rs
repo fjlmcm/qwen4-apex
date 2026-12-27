@@ -891,6 +891,7 @@ fn test_7_qwen4_mrope_vision_and_multimodal_decide_parity() {
         n_tokens: 6,
         ph: 2,
         pw: 3,
+        content_hash: 0x2323_0001,
         embeds: Arc::new(embeds.clone()),
     };
     let span_1x6 = Qwen4ImageSpan {
@@ -898,6 +899,7 @@ fn test_7_qwen4_mrope_vision_and_multimodal_decide_parity() {
         n_tokens: 6,
         ph: 1,
         pw: 6,
+        content_hash: 0x1616_0002,
         embeds: Arc::new(embeds),
     };
 
@@ -1047,4 +1049,236 @@ fn test_7_qwen4_mrope_vision_and_multimodal_decide_parity() {
         step_cas.slot_tokens[0].1, step_ref.slot_tokens[0].1,
         "multimodal cascade restore must match fresh prefill bit-for-bit!"
     );
+
+    // 3. Packed Ragged Multimodal Batch Prefill parity (`prefill_slots_packed_vision_sampled`)!
+    //    Pack two DIFFERENT images (`span_2x3` delta=-3 vs `span_1x6` delta=0) in ONE ragged pass
+    //    and verify bit-exact next-token + 4-step decode parity vs independent single-slot prefills!
+    batch.clear_prefix_cache();
+    batch.reset_slot(0).expect("reset 0");
+    batch.reset_slot(1).expect("reset 1");
+    let ref0 = batch
+        .prefill_slot_vision_at(0, &prompt_mm, std::slice::from_ref(&span_2x3), 0, 64, SamplingMode::Greedy)
+        .expect("ref0");
+    let ref1 = batch
+        .prefill_slot_vision_at(1, &prompt_mm2, std::slice::from_ref(&span_1x6), 0, 64, SamplingMode::Greedy)
+        .expect("ref1");
+    let mut ref0_seq = vec![ref0.next_token_id];
+    let mut ref1_seq = vec![ref1.next_token_id];
+    for _ in 0..3 {
+        let s = batch.step_batch(&[(0, *ref0_seq.last().unwrap()), (1, *ref1_seq.last().unwrap())]).expect("ref step");
+        ref0_seq.push(s.slot_tokens[0].1);
+        ref1_seq.push(s.slot_tokens[1].1);
+    }
+
+    batch.reset_slot(2).expect("reset 2");
+    batch.reset_slot(3).expect("reset 3");
+    let greedy_sp = Q4aSampleParam {
+        temp: 0.0,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_k: 0,
+        rng_u: 0.0,
+        rep_penalty: 1.0,
+        freq_penalty: 0.0,
+        pres_penalty: 0.0,
+        mask_row: -1,
+        hist_offset: 0,
+        hist_len: 0,
+        pad: 0,
+    };
+    let packed_first = batch
+        .prefill_slots_packed_vision_sampled(
+            &[
+                (2, &prompt_mm, std::slice::from_ref(&span_2x3), 0),
+                (3, &prompt_mm2, std::slice::from_ref(&span_1x6), 0),
+            ],
+            &[greedy_sp, greedy_sp],
+            &[None, None],
+            64,
+        )
+        .expect("packed vision sampled");
+    let mut p0_seq = vec![packed_first[0]];
+    let mut p1_seq = vec![packed_first[1]];
+    for _ in 0..3 {
+        let s = batch.step_batch(&[(2, *p0_seq.last().unwrap()), (3, *p1_seq.last().unwrap())]).expect("packed step");
+        p0_seq.push(s.slot_tokens[0].1);
+        p1_seq.push(s.slot_tokens[1].1);
+    }
+    assert_eq!(ref0_seq, p0_seq, "packed ragged multimodal slot 0 (2x3) must match serial!");
+    assert_eq!(ref1_seq, p1_seq, "packed ragged multimodal slot 1 (1x6) must match serial!");
+
+    // 4. Multimodal Content-Hash Radix Prefix Cache: save past span_2x3 -> HIT on same image,
+    //    MISS past image on different content_hash (span_1x6), and bit-exact follow-up token!
+    let key_turn1 = loopy_engine::build_qwen4_prefix_cache_key_spans(&prompt_mm, std::slice::from_ref(&span_2x3));
+    batch.reset_slot(0).expect("reset 0");
+    batch
+        .prefill_slot_vision_no_head_at(0, &prompt_mm, std::slice::from_ref(&span_2x3), 0, 64)
+        .expect("turn1 mm prefill");
+    batch
+        .save_prefix_cache_keyed(0, &key_turn1, &prompt_mm)
+        .expect("save mm prefix cache");
+
+    let mut prompt_turn2 = prompt_mm.clone();
+    prompt_turn2.extend_from_slice(&[81, 82, 83, 84]);
+    let key_turn2_same = loopy_engine::build_qwen4_prefix_cache_key_spans(&prompt_turn2, std::slice::from_ref(&span_2x3));
+    let key_turn2_diff = loopy_engine::build_qwen4_prefix_cache_key_spans(&prompt_turn2, std::slice::from_ref(&span_1x6));
+
+    batch.reset_slot(1).expect("reset 1");
+    let hit_same = batch
+        .match_prefix_cache_keyed(1, &key_turn2_same, prompt_turn2.len() - 1)
+        .expect("match same image");
+    assert_eq!(
+        hit_same,
+        prompt_mm.len(),
+        "multimodal content-hash prefix cache must hit past identical image!"
+    );
+    let pf_cached = batch
+        .prefill_slot_at(1, &prompt_turn2[hit_same..], hit_same, 64, SamplingMode::Greedy)
+        .expect("turn2 suffix prefill");
+
+    batch.reset_slot(2).expect("reset 2");
+    let hit_diff = batch
+        .match_prefix_cache_keyed(2, &key_turn2_diff, prompt_turn2.len() - 1)
+        .expect("match diff image");
+    assert_eq!(
+        hit_diff, 0,
+        "different image content_hash at same offsets must NOT falsely match cached multimodal prefix!"
+    );
+    let pf_fresh = batch
+        .prefill_slot_vision_at(2, &prompt_turn2, std::slice::from_ref(&span_2x3), 0, 64, SamplingMode::Greedy)
+        .expect("turn2 fresh prefill");
+    assert_eq!(
+        pf_cached.next_token_id, pf_fresh.next_token_id,
+        "multimodal Radix prefix cache follow-up must match fresh prefill bit-for-bit!"
+    );
+}
+
+#[test]
+fn test_8_wave_b_wy_tc_gdn_and_batch_mtp_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let spec = qwen4_shaped_mini_spec();
+    let raw = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(raw).expect("parse mini qwen4 gguf"));
+    let cpu_model = CpuQwen4Model::from_gguf(Arc::clone(&gguf)).expect("cpu model");
+    let dev = Device::new(0).expect("cuda device 0");
+    let weights = Arc::new(Qwen4Weights::load_from_gguf_file(dev, gguf).expect("load weights"));
+
+    // 1. TF32 Tensor-Core Chunkwise WY GDN Prefill (n_tok = 96 >= 64) parity vs EXACT CPU reference
+    //    for BOTH FP32 and BF16 GDN recurrent state!
+    let long_prompt: Vec<u32> = (0..96u32).map(|i| 1 + ((i * 7 + 3) % 240)).collect();
+    let mut cpu_state = CpuQwen4State::new(cpu_model.config());
+    let cpu_pf = cpu_model
+        .forward_tokens(&long_prompt, 0, &mut cpu_state)
+        .expect("cpu pf 96");
+    let cpu_logits = &cpu_pf.last().unwrap().logits;
+
+    let mut b_fp32 = BatchQwen4Engine::from_weights_with_options(
+        Arc::clone(&weights),
+        BatchEngineConfig {
+            max_batch: 8,
+            initial_full_kv_capacity: 256,
+            ..BatchEngineConfig::default()
+        },
+        Qwen4BatchOptions {
+            kv_bits: Qwen4KvBits::Fp16,
+            mega_pool: false,
+            max_ctx: 256,
+            gdn_bf16: false,
+            prefix_cache_entries: 4,
+        },
+    )
+    .expect("batch fp32");
+    let mut b_bf16 = BatchQwen4Engine::from_weights_with_options(
+        Arc::clone(&weights),
+        BatchEngineConfig {
+            max_batch: 8,
+            initial_full_kv_capacity: 256,
+            ..BatchEngineConfig::default()
+        },
+        Qwen4BatchOptions {
+            kv_bits: Qwen4KvBits::Fp16,
+            mega_pool: false,
+            max_ctx: 256,
+            gdn_bf16: true,
+            prefix_cache_entries: 4,
+        },
+    )
+    .expect("batch bf16");
+    let pf_fp32 = b_fp32
+        .prefill_slot(0, &long_prompt, 128, SamplingMode::Logits)
+        .expect("fp32 wy prefill");
+    let pf_bf16 = b_bf16
+        .prefill_slot(0, &long_prompt, 128, SamplingMode::Logits)
+        .expect("bf16 wy prefill");
+    let diff_fp32_cpu = max_abs_diff(cpu_logits, pf_fp32.logits.as_ref().unwrap());
+    let diff_bf16_cpu = max_abs_diff(cpu_logits, pf_bf16.logits.as_ref().unwrap());
+    assert!(
+        diff_fp32_cpu < 6e-2,
+        "WY TC GDN FP32 vs CPU logits diverged: max_diff={diff_fp32_cpu}"
+    );
+    assert!(
+        diff_bf16_cpu < 8e-2,
+        "WY TC GDN BF16 vs CPU logits diverged: max_diff={diff_bf16_cpu}"
+    );
+    assert_eq!(
+        greedy_argmax(cpu_logits),
+        pf_fp32.next_token_id,
+        "WY TC GDN FP32 next token must match CPU reference!"
+    );
+    assert_eq!(
+        greedy_argmax(cpu_logits),
+        pf_bf16.next_token_id,
+        "WY TC GDN BF16 next token must match CPU reference!"
+    );
+
+    // 2. C=4 Batched Layer-40 MTP Speculative Decode (`k=1` and `k=2`) bit-exact parity vs plain `step_batch`!
+    let prompts: Vec<Vec<u32>> = (0..4)
+        .map(|s| (0..(18 + s * 3)).map(|i| 2 + ((i * 11 + s * 19) % 230) as u32).collect())
+        .collect();
+
+    // Reference: plain step_batch for 10 tokens per slot.
+    b_fp32.reset_slot(0).unwrap();
+    let mut ref_seqs: Vec<Vec<u32>> = Vec::new();
+    for s in 0..4 {
+        let pf = b_fp32
+            .prefill_slot(s, &prompts[s], 64, SamplingMode::Greedy)
+            .expect("ref prefill");
+        ref_seqs.push(vec![pf.next_token_id]);
+    }
+    for _ in 0..9 {
+        let active: Vec<(usize, u32)> = (0..4).map(|s| (s, *ref_seqs[s].last().unwrap())).collect();
+        let out = b_fp32.step_batch(&active).expect("ref step_batch");
+        for (s, t) in out.slot_tokens {
+            ref_seqs[s].push(t);
+        }
+    }
+
+    // Speculative test: both k_draft = 1 AND k_draft = 2 with zero-replay in-kernel checkpoints!
+    for k_draft in [1usize, 2usize] {
+        let mut spec_seqs: Vec<Vec<u32>> = Vec::new();
+        for s in 0..4 {
+            let pf = b_fp32
+                .prefill_slot(s, &prompts[s], 64, SamplingMode::Greedy)
+                .expect("spec prefill");
+            spec_seqs.push(vec![pf.next_token_id]);
+        }
+        assert!(b_fp32.has_batch_mtp(), "batch MTP must be enabled");
+        while spec_seqs.iter().any(|v| v.len() < 10) {
+            let active: Vec<(usize, u32)> = (0..4)
+                .map(|s| (s, *spec_seqs[s].last().unwrap()))
+                .collect();
+            assert!(b_fp32.can_batch_mtp(&active), "all 4 slots must be MTP ready");
+            let out = b_fp32.step_batch_mtp(&active, k_draft).expect("step_batch_mtp");
+            for (s, toks) in out.slot_tokens {
+                spec_seqs[s].extend(toks);
+            }
+        }
+        for s in 0..4 {
+            assert_eq!(
+                &spec_seqs[s][..10],
+                &ref_seqs[s][..10],
+                "Batch MTP (k={k_draft}) slot {s} diverged from exact step_batch!"
+            );
+        }
+    }
 }

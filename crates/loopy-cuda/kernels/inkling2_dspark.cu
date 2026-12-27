@@ -243,6 +243,21 @@ __device__ __forceinline__ uint32_t ds_scale_e2m1x2_f16x2(uint32_t byte8, __half
     uint32_t out;
     memcpy(&out, &hv, 4u);
     return out;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // Exact branchless E2M1x2 -> FP16x2 dequant on Ampere/Ada/Hopper (sm_80/89/90):
+    // E2M1 magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6} have FP16 high bytes {00,38,3C,3E,40,42,44,46} and low byte 00.
+    const uint32_t sel = (byte8 & 7u) | ((byte8 & 0x70u));
+    const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+    const uint32_t h = ((hb & 0xFFu) << 8)
+        | ((hb & 0xFF00u) << 16)
+        | ((byte8 & 0x08u) << 12)
+        | ((byte8 & 0x80u) << 24);
+    __half2 hv;
+    memcpy(&hv, &h, 4u);
+    hv = __hmul2(hv, d_h2);
+    uint32_t out;
+    memcpy(&out, &hv, 4u);
+    return out;
 #else
     (void)byte8; (void)d_h2;
     return 0u;
@@ -1710,6 +1725,68 @@ __global__ void __launch_bounds__(256) ds_base_mma_kernel(DsBaseArgs a, uint32_t
     }
 }
 
+template <uint32_t NT_TILES>
+__global__ void __launch_bounds__(256) ds_base_f16mma_kernel(DsBaseArgs a, uint32_t kchunk) {
+    LOOPY_PDL_ENTRY();
+    constexpr uint32_t N_COLS = NT_TILES * 8u;
+    constexpr uint32_t WARPS = 8u;
+    constexpr uint32_t RPC = WARPS * 16u;
+    __shared__ uint32_t s_ids[WARPS * 16u];
+    extern __shared__ __align__(16) __half ds_base_f16_smem[];
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t g = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const uint32_t live = ds_live_rows(ds_p<const DsStep>(a.st), a.n_short);
+    const uint32_t total_tiles = (live + RPC - 1u) / RPC;
+    const uint32_t n_tok = a.n_tok;
+    const uint32_t d = a.d;
+    const float* x = ds_p<const float>(a.x) + d;
+    float* base = ds_p<float>(a.base);
+    const uint32_t* ids = ds_p<const uint32_t>(a.ids);
+    const uint8_t* w_qs = ds_p<const uint8_t>(a.out_w.qs);
+    const uint8_t* w_sc = ds_p<const uint8_t>(a.out_w.scales);
+
+    for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        if (lane < 16u) {
+            const uint32_t rr = tile * RPC + warp * 16u + lane;
+            s_ids[warp * 16u + lane] = (rr < live) ? ds_short_id(ids, a.n_base, rr) : 0xFFFFFFFFu;
+        }
+        __syncwarp();
+        const uint32_t wr = s_ids[warp * 16u + (lane >> 1)];
+        const bool valid_w = (wr != 0xFFFFFFFFu);
+
+        float acc[NT_TILES][4] = {};
+        for (uint32_t k0 = 0u; k0 < d; k0 += kchunk) {
+            const uint32_t kc = min(kchunk, d - k0);
+            const uint32_t k64_n = kc >> 6;
+            ds_f16mma_load_x<N_COLS>(x, d, n_tok, k0, kc, ds_base_f16_smem);
+            __syncthreads();
+            for (uint32_t k64 = 0u; k64 < k64_n; ++k64) {
+                const uint32_t col0 = k0 + (k64 << 6);
+                ds_f16mma_accum_warp<NT_TILES>(w_qs, w_sc, d, wr, valid_w, col0, ds_base_f16_smem, k64 << 2, acc);
+            }
+            __syncthreads();
+        }
+        const uint32_t r0_w = tile * RPC + warp * 16u + g;
+        const uint32_t r1_w = r0_w + 8u;
+#pragma unroll
+        for (uint32_t jt = 0u; jt < NT_TILES; ++jt) {
+            const uint32_t t0 = jt * 8u + 2u * tig;
+            const uint32_t t1 = t0 + 1u;
+            if (r0_w < live) {
+                if (t0 < n_tok) base[static_cast<size_t>(t0) * a.n_short + r0_w] = acc[jt][0];
+                if (t1 < n_tok) base[static_cast<size_t>(t1) * a.n_short + r0_w] = acc[jt][1];
+            }
+            if (r1_w < live) {
+                if (t0 < n_tok) base[static_cast<size_t>(t0) * a.n_short + r1_w] = acc[jt][2];
+                if (t1 < n_tok) base[static_cast<size_t>(t1) * a.n_short + r1_w] = acc[jt][3];
+            }
+        }
+    }
+}
+
 template <uint32_t NT, uint32_t LPR>
 __global__ void __launch_bounds__(256) ds_base_kernel(DsBaseArgs a, uint32_t kchunk) {
     LOOPY_PDL_ENTRY();
@@ -2112,6 +2189,23 @@ static inline bool ds_mma_enabled() {
             int major = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            enabled = major >= 8 ? 1 : 0;
+        }
+    }
+    return enabled != 0;
+}
+
+static inline bool ds_f4_mma_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("LOOPY_DSPARK_MMA");
+        if (v != nullptr && v[0] == '0') {
+            enabled = 0;
+        } else {
+            int dev = 0;
+            int major = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
             enabled = major >= 12 ? 1 : 0;
         }
     }
@@ -2197,7 +2291,7 @@ static inline bool ds_f4mma_preq_enabled() {
         const char* v = getenv("LOOPY_DS_GEMV_F4MMA_PREQ");
         enabled = (v != nullptr && v[0] == '0') ? 0 : 1;
     }
-    return ds_mma_enabled() && enabled != 0;
+    return ds_f4_mma_enabled() && enabled != 0;
 }
 
 static inline bool ds_quant_fast_enabled() {
@@ -2998,7 +3092,7 @@ extern "C" int32_t loopy_cuda_ds_base(uint64_t stream, const DsBaseArgs* args) {
     if (a.n_tok == 0u || a.n_tok >= DS_MAX_TOK || a.n_short == 0u || a.n_base > a.n_short) return DS_BAD;
     if (!ds_mat_ok(a.out_w) || a.out_w.n_cols != a.d || a.d % 4u != 0u) return DS_BAD;
     if (a.n_base > a.out_w.n_rows || (a.n_short > a.n_base && a.ids == 0u)) return DS_BAD;
-    if (ds_base_mma_enabled(a.n_tok) && a.n_tok <= 8u && a.out_w.fmt == DS_FMT_NVFP4 && (a.d % 64u) == 0u
+    if (ds_f4_mma_enabled() && ds_base_mma_enabled(a.n_tok) && a.n_tok <= 8u && a.out_w.fmt == DS_FMT_NVFP4 && (a.d % 64u) == 0u
         && (a.out_w.qs & 3u) == 0u && (a.out_w.scales & 3u) == 0u && (a.x % 16u) == 0u) {
         const uint32_t rpc = 8u * 16u;
         const uint32_t total_tiles = (a.n_short + rpc - 1u) / rpc;
@@ -3008,6 +3102,24 @@ extern "C" int32_t loopy_cuda_ds_base(uint64_t stream, const DsBaseArgs* args) {
         const size_t smem = (2u * static_cast<size_t>(kchunk >> 6) * 8u * 13u + 8u + 128u) * sizeof(uint32_t);
         if (smem <= 48u * 1024u) {
             return ds_launch(ds_base_mma_kernel, dim3(grid), dim3(256), smem, stream, a, kchunk, ds_fp4_swap());
+        }
+    }
+    if (ds_base_mma_enabled(a.n_tok) && a.n_tok <= 16u && a.out_w.fmt == DS_FMT_NVFP4 && (a.d % 64u) == 0u
+        && (a.out_w.qs & 15u) == 0u && (a.out_w.scales & 3u) == 0u && (a.x % 16u) == 0u) {
+        const uint32_t rpc = 8u * 16u;
+        const uint32_t total_tiles = (a.n_short + rpc - 1u) / rpc;
+        const uint32_t max_ctas = ds_sm_count() * 4u;
+        const uint32_t grid = total_tiles < max_ctas ? total_tiles : max_ctas;
+        const uint32_t nt_tiles = a.n_tok <= 8u ? 1u : 2u;
+        const uint32_t n_cols = nt_tiles * 8u;
+        const uint32_t k_cap = nt_tiles == 1u ? 1024u : 512u;
+        const uint32_t kchunk = a.d <= k_cap ? a.d : k_cap;
+        const size_t smem = static_cast<size_t>(kchunk >> 4) * n_cols * 24u * sizeof(__half);
+        if (smem <= 44u * 1024u) {
+            if (nt_tiles == 1u) {
+                return ds_launch(ds_base_f16mma_kernel<1u>, dim3(grid), dim3(256), smem, stream, a, kchunk);
+            }
+            return ds_launch(ds_base_f16mma_kernel<2u>, dim3(grid), dim3(256), smem, stream, a, kchunk);
         }
     }
     const uint32_t lpr = ds_pick_lpr(a.n_short);

@@ -1849,7 +1849,11 @@ impl Qwen4Weights {
         ple_shard_idx: usize,
         ple_range: Range<usize>,
     ) -> Option<Qwen4PleGpu> {
-        if std::env::var("LOOPY_QWEN4_PLE_GPU").is_ok_and(|v| v == "0") {
+        if std::env::var("LOOPY_QWEN4_PLE_GPU").is_ok_and(|v| v == "0")
+            || std::env::var("LOOPY_QWEN4_PLE_STREAM")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        {
             return None;
         }
         let table = gguf.tensor("per_layer_token_embd.weight")?;

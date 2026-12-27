@@ -550,6 +550,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let req_parallel = args.parallel.unwrap_or(16).clamp(1, QWEN4_MAX_BATCH_SEQS);
                     let device = Device::system_default()?;
                     let total_vram = device.info().total_global_mem_bytes;
+                    args.runtime_opts.apply_engram_env();
                     let ple_path = args.runtime_opts.resolved_ple();
                     let weights = Arc::new(Qwen4Weights::load_from_gguf_with_options(
                         device,

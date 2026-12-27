@@ -298,11 +298,14 @@ pub fn optimize_mmap_for_host_table(
     #[cfg(unix)]
     {
         let keep_len = keep_hi.saturating_sub(keep_lo);
+        let stream_mode = std::env::var("LOOPY_QWEN4_PLE_STREAM")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
         let avail_ok = available_host_ram_bytes()
             .is_some_and(|avail| keep_len.saturating_add(512 * 1024 * 1024) <= avail);
         let total_ok = total_host_ram_bytes()
             .is_some_and(|total| keep_len.saturating_add(4 * 1024 * 1024 * 1024) <= total);
-        let should_warm = avail_ok || total_ok;
+        let should_warm = !stream_mode && (avail_ok || total_ok);
         if should_warm && keep_len > 0 {
             unsafe {
                 madvise_range(keep_lo, keep_len, libc::MADV_SEQUENTIAL);
@@ -311,6 +314,10 @@ pub fn optimize_mmap_for_host_table(
             let keep_slice = &full_mmap[keep_range.start..keep_range.end];
             warm_pages_sequential(keep_slice);
             report.warmed_bytes = keep_slice.len();
+        } else if stream_mode && keep_len > 0 {
+            // Direct-NVMe / Low-RAM streaming mode: keep RSS tiny (<2 GiB) by NOT warming
+            // the 13-20 GiB Engram table into page cache; drop any cold pages and hint RANDOM.
+            report.evicted_bytes += evict_aligned_file_range(keep_lo, keep_hi);
         }
         // 3. Switch to MADV_RANDOM so random token lookups never trigger 128 KiB readahead.
         if keep_len > 0 {

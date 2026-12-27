@@ -112,11 +112,28 @@ pub struct RuntimeOpts {
     /// Skip uploading Qwen4's built-in `blk.40` MTP layer to VRAM (saves ~1.8 GiB on Q8_0 MTP / UD-Q6_K_XL, allowing single-GPU 32 GB operation with DFlash2 or larger KV pools; falls back to `LOOPY_QWEN4_NO_MTP=1`).
     #[arg(long)]
     pub no_mtp: bool,
+
+    /// Stream Qwen4 Engram / PLE table directly from NVMe/mmap without pinning 13-20 GiB in host RAM (`LOOPY_QWEN4_PLE_STREAM=1`, keeps host RSS < 2 GiB on 16-24 GB RAM systems).
+    #[arg(long)]
+    pub engram_stream: bool,
+
+    /// Lock-free GPU VRAM Hot-Row Cache budget in MiB for Qwen4 Engram / PLE table (`0` = disabled, default `256` MiB; sets `LOOPY_QWEN4_PLE_VRAM_MB`).
+    #[arg(long, value_name = "MB")]
+    pub engram_vram_mb: Option<usize>,
 }
 
 impl RuntimeOpts {
     pub fn draft_shortlist_or(&self, default: usize) -> usize {
         self.draft_shortlist.unwrap_or(default)
+    }
+
+    pub fn apply_engram_env(&self) {
+        if self.engram_stream {
+            unsafe { std::env::set_var("LOOPY_QWEN4_PLE_STREAM", "1") };
+        }
+        if let Some(mb) = self.engram_vram_mb {
+            unsafe { std::env::set_var("LOOPY_QWEN4_PLE_VRAM_MB", mb.to_string()) };
+        }
     }
 
     pub fn resolved_ple(&self) -> Option<std::path::PathBuf> {
@@ -163,6 +180,8 @@ impl Default for RuntimeOpts {
             lora: Vec::new(),
             kv_host_cache_gb: None,
             ple: None,
+            engram_stream: false,
+            engram_vram_mb: None,
             no_mtp: false,
         }
     }
@@ -376,6 +395,7 @@ impl LoadedQwen4Runtime {
     ) -> anyhow::Result<Self> {
         let t0 = Instant::now();
         let device = Device::system_default()?;
+        opts.apply_engram_env();
         let ple_path = opts.resolved_ple();
         let weights = Arc::new(Qwen4Weights::load_from_gguf_with_options(
             device,

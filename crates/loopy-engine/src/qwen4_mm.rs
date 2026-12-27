@@ -180,8 +180,107 @@ pub struct Qwen4ImageSpan {
     pub ph: u32,
     /// Post-merge width (`grid_w / 2`) for 3D Interleaved M-RoPE.
     pub pw: u32,
+    /// Deterministic 64-bit content hash of the source image/video frame pair for multimodal
+    /// Radix Prefix Cache keys and ViT embedding caching (`0` when synthetic/unspecified).
+    pub content_hash: u64,
     /// Flattened `[n_tokens, llm_dim]` F32 embeddings.
     pub embeds: Arc<Vec<f32>>,
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_bytes_64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ v).rotate_left(27).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        h = (h ^ tail).rotate_left(27).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    mix64(h)
+}
+
+/// Computes a fast deterministic 64-bit content hash for a raw image or 2-frame video pair.
+pub fn qwen4_media_content_hash(item: &Qwen4RawMedia) -> u64 {
+    let mut h = 0x517C_C1B7_2722_0A95u64;
+    let meta = ((item.grid_h as u64) << 48)
+        | ((item.grid_w as u64) << 32)
+        | ((item.ph as u64) << 16)
+        | (item.pw as u64);
+    h = mix64(h ^ meta ^ (item.n_merged as u64));
+    if let Some(pair) = item.temporal_pair.as_ref() {
+        h = mix64(h ^ 0xA5A5_5A5A_1234_5678u64 ^ ((pair.orig_h as u64) << 32) ^ (pair.orig_w as u64));
+        h = hash_bytes_64(h, &pair.rgb_t0);
+        h = hash_bytes_64(h, &pair.rgb_t1);
+    } else {
+        h = hash_bytes_64(h, &item.bytes);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Computes a content hash directly from encoded visual embeddings (fallback when `content_hash == 0`).
+pub fn qwen4_span_content_hash(span: &Qwen4ImageSpan) -> u64 {
+    if span.content_hash != 0 {
+        return span.content_hash;
+    }
+    let meta = ((span.ph as u64) << 32) | (span.pw as u64) | ((span.n_tokens as u64) << 48);
+    let raw = unsafe {
+        std::slice::from_raw_parts(
+            span.embeds.as_ptr() as *const u8,
+            span.embeds.len() * std::mem::size_of::<f32>(),
+        )
+    };
+    let h = hash_bytes_64(mix64(0x243F_6A88_85A3_08D3u64 ^ meta), raw);
+    if h == 0 { 1 } else { h }
+}
+
+/// Maps `(content_hash, local_token_idx)` to a virtual multimodal Radix Prefix Cache key token
+/// with MSB=1 (`>= 0x8000_0000`), guaranteed disjoint from Qwen4's 248,320-token vocabulary.
+#[inline]
+pub fn qwen4_virtual_vision_key(content_hash: u64, local_idx: usize) -> u32 {
+    let m = mix64(content_hash ^ (local_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    0x8000_0000u32 | ((m as u32) & 0x7FFF_FFFFu32)
+}
+
+/// Builds a content-hashed Radix Prefix Cache key from raw media items (BEFORE ViT encoding!).
+pub fn build_qwen4_prefix_cache_key_raw(prompt: &[u32], media: &[Qwen4RawMedia]) -> Vec<u32> {
+    let mut key = prompt.to_vec();
+    for m in media {
+        let h = qwen4_media_content_hash(m);
+        let end = (m.token_offset + m.n_merged).min(key.len());
+        for (local, slot) in key[m.token_offset.min(end)..end].iter_mut().enumerate() {
+            *slot = qwen4_virtual_vision_key(h, local);
+        }
+    }
+    key
+}
+
+/// Builds the EXACT same content-hashed Radix Prefix Cache key from encoded `Qwen4ImageSpan`s.
+pub fn build_qwen4_prefix_cache_key_spans(prompt: &[u32], spans: &[Qwen4ImageSpan]) -> Vec<u32> {
+    let mut key = prompt.to_vec();
+    for sp in spans {
+        let h = qwen4_span_content_hash(sp);
+        let end = (sp.token_offset + sp.n_tokens).min(key.len());
+        for (local, slot) in key[sp.token_offset.min(end)..end].iter_mut().enumerate() {
+            *slot = qwen4_virtual_vision_key(h, local);
+        }
+    }
+    key
 }
 
 /// Builds official Qwen3-VL / Qwen4 3D Interleaved M-RoPE coordinates `[prompt_len * 3]`
@@ -261,6 +360,7 @@ mod tests {
             n_tokens: 6,
             ph: 2,
             pw: 3,
+            content_hash: 0x1234,
             embeds: Arc::new(Vec::new()),
         };
         let (pos, delta) = build_qwen4_mrope_positions(11, &[span]);

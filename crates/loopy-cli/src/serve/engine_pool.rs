@@ -20,10 +20,10 @@ use loopy_engine::{
 };
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
-    BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaGlimmerEngine, CudaInkling2Engine,
-    CudaQwen4DFlash2Drafter, CudaQwen4Engine, CudaQwen4Vision, DSparkRunStats, GenerateConfig,
-    GlimmerDecideSlotInput, GlimmerImageSpan, Q4DFlashRunStats, Qwen4DecideSlotInput,
-    Qwen4ImageSpan,
+    build_qwen4_prefix_cache_key_raw, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter,
+    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4DFlash2Drafter, CudaQwen4Engine,
+    CudaQwen4Vision, DSparkRunStats, GenerateConfig, GlimmerDecideSlotInput, GlimmerImageSpan,
+    Q4DFlashRunStats, Qwen4DecideSlotInput, Qwen4ImageSpan,
 };
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
@@ -1044,8 +1044,10 @@ pub fn spawn_qwen4_hybrid_worker(
             let needs_batch_feature = pending
                 .front()
                 .is_some_and(|j| j.decision.is_some() || j.grammar.is_some());
+            let always_batch = std::env::var("LOOPY_QWEN4_ALWAYS_BATCH")
+                .is_ok_and(|v| v.trim() == "1");
             let use_batch =
-                batch_engine.is_some() && (pending.len() >= 2 || needs_batch_feature);
+                batch_engine.is_some() && (pending.len() >= 2 || needs_batch_feature || always_batch);
             if use_batch {
                 if let Some(ref mut b_eng) = batch_engine {
                     run_qwen4_batch_drain(
@@ -1448,151 +1450,53 @@ fn run_qwen4_batch_drain(
                 let _ = job.tx.send(StreamEvent::Error(err.to_string()));
                 continue;
             }
-            let first_vis_tok = job
-                .qwen4_media
-                .iter()
-                .map(|m| m.token_offset)
-                .min()
-                .unwrap_or(job.prompt_tokens.len())
-                .min(job.prompt_tokens.len());
+            let cache_key = if job.qwen4_media.is_empty() {
+                None
+            } else {
+                Some(build_qwen4_prefix_cache_key_raw(
+                    &job.prompt_tokens,
+                    &job.qwen4_media,
+                ))
+            };
+            let key_slice = cache_key.as_deref().unwrap_or(&job.prompt_tokens);
             let matched = engine
-                .match_prefix_cache_up_to(slot_idx, &job.prompt_tokens, first_vis_tok)
+                .match_prefix_cache_keyed(
+                    slot_idx,
+                    key_slice,
+                    job.prompt_tokens.len().saturating_sub(1),
+                )
                 .unwrap_or(0);
-            chat_admitted.push((slot_idx, job, guard, t_req, sampler, first_mask, matched));
+            chat_admitted.push((
+                slot_idx, job, guard, t_req, sampler, first_mask, matched, cache_key,
+            ));
             if chat_admitted.len() >= 32 {
                 break;
             }
         }
 
-        let any_chat_vis = chat_admitted
-            .iter()
-            .any(|(_, job, _, _, _, _, _)| !job.qwen4_media.is_empty());
-        let packed_chat_on = !any_chat_vis
-            && std::env::var("LOOPY_QWEN4_PACKED_PREFILL")
-                .map(|v| v.trim() != "0")
-                .unwrap_or(true)
+        let packed_chat_on = std::env::var("LOOPY_QWEN4_PACKED_PREFILL")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
             && !std::env::var("LOOPY_QWEN4_BATCH_EXACT").is_ok_and(|v| v.trim() == "1");
 
-        if chat_admitted.len() >= 2 && packed_chat_on {
-            let mut params: Vec<Q4aSampleParam> = Vec::with_capacity(chat_admitted.len());
-            for (_, job, _, _, sampler, _, _) in &mut chat_admitted {
-                let sp = build_q4a_sample_param(
-                    &job.sampling,
-                    if job.sampling.is_greedy() {
-                        0.0
-                    } else {
-                        sampler.next_uniform_f32()
-                    },
-                );
-                params.push(sp);
-            }
-            let packed_res = {
-                let mut reqs: Vec<(usize, &[u32], usize)> = Vec::with_capacity(chat_admitted.len());
-                let mut masks: Vec<Option<&[u32]>> = Vec::with_capacity(chat_admitted.len());
-                for (slot_idx, job, _, _, _, first_mask, matched) in &chat_admitted {
-                    reqs.push((*slot_idx, &job.prompt_tokens[*matched..], *matched));
-                    masks.push(first_mask.as_deref().map(Vec::as_slice));
-                }
-                engine.prefill_slots_packed_sampled(&reqs, &params, &masks, 1024)
-            };
-            match packed_res {
-                Ok(first_toks) => {
-                    for ((slot_idx, mut job, guard, t_req, sampler, _, _), first_tok) in
-                        chat_admitted.into_iter().zip(first_toks.into_iter())
-                    {
-                        let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
-                        if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
-                            let reason = if eog_ids.contains(&first_tok) {
-                                StopReason::Eos
-                            } else {
-                                StopReason::Length
-                            };
-                            metrics.record_completion(job.prompt_tokens.len(), 0, ttft_ms, 0.0);
-                            let _ = job.tx.send(StreamEvent::Done {
-                                finish_reason: reason,
-                                prompt_tokens: job.prompt_tokens.len(),
-                                completion_tokens: 0,
-                                ttft_ms,
-                                decode_tok_s: 0.0,
-                                stop_sequence: None,
-                            });
-                            let _ = engine.reset_slot(slot_idx);
-                            continue;
-                        }
-
-                        if let Some(ref mut g) = job.grammar {
-                            g.advance_token(first_tok);
-                        }
-
-                        let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
-                        let mut stop_buf = StopBuffer::new(job.stop_sequences);
-                        let piece = decoder.push(first_tok);
-                        let mut stopped: Option<String> = None;
-                        if !piece.is_empty() {
-                            let (emit, hit) = stop_buf.push(&piece);
-                            if !emit.is_empty() {
-                                let _ = job.tx.send(StreamEvent::Delta(emit));
-                            }
-                            stopped = hit;
-                        }
-
-                        if job.max_tokens <= 1 || stopped.is_some() {
-                            let stopped =
-                                finish_stream_text(&job.tx, &mut decoder, &mut stop_buf, stopped);
-                            let reason = if stopped.is_some() {
-                                StopReason::Stop
-                            } else {
-                                StopReason::Length
-                            };
-                            metrics.record_completion(job.prompt_tokens.len(), 1, ttft_ms, 0.0);
-                            let _ = job.tx.send(StreamEvent::Done {
-                                finish_reason: reason,
-                                prompt_tokens: job.prompt_tokens.len(),
-                                completion_tokens: 1,
-                                ttft_ms,
-                                decode_tok_s: 0.0,
-                                stop_sequence: stopped,
-                            });
-                            let _ = engine.reset_slot(slot_idx);
-                            continue;
-                        }
-
-                        slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
-                            tx: job.tx,
-                            prompt_tokens: job.prompt_tokens.len(),
-                            max_tokens: job.max_tokens,
-                            sampling: job.sampling,
-                            sampler,
-                            grammar: job.grammar,
-                            generated_tokens: vec![first_tok],
-                            next_tok: first_tok,
-                            emitted: 1,
-                            decoder,
-                            stop_buf,
-                            ttft_ms,
-                            decode_start: Instant::now(),
-                            _guard: guard,
-                        });
-                    }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    for (slot_idx, job, _, _, _, _, _) in chat_admitted {
-                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                        let _ = job.tx.send(StreamEvent::Error(msg.clone()));
-                        let _ = engine.reset_slot(slot_idx);
-                    }
-                }
-            }
-        } else if !chat_admitted.is_empty() {
-            let media_groups: Vec<&[Qwen4RawMedia]> = chat_admitted
+        if !chat_admitted.is_empty() {
+            // Skip ViT encoding for any media span already covered by a Multimodal Radix Prefix Cache hit!
+            let media_groups_owned: Vec<Vec<Qwen4RawMedia>> = chat_admitted
                 .iter()
-                .map(|(_, job, _, _, _, _, _)| job.qwen4_media.as_slice())
+                .map(|(_, job, _, _, _, _, matched, _)| {
+                    job.qwen4_media
+                        .iter()
+                        .filter(|m| m.token_offset + m.n_merged > *matched)
+                        .cloned()
+                        .collect()
+                })
                 .collect();
+            let media_groups: Vec<&[Qwen4RawMedia]> =
+                media_groups_owned.iter().map(Vec::as_slice).collect();
             let chat_spans = match encode_qwen4_media_batch(vision, &media_groups) {
                 Ok(v) => v,
                 Err(msg) => {
-                    for (slot_idx, job, _, _, _, _, _) in chat_admitted {
+                    for (slot_idx, job, _, _, _, _, _, _) in chat_admitted {
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         let _ = job.tx.send(StreamEvent::Error(msg.clone()));
                         let _ = engine.reset_slot(slot_idx);
@@ -1600,11 +1504,10 @@ fn run_qwen4_batch_drain(
                     continue;
                 }
             };
-            for ((slot_idx, mut job, guard, t_req, mut sampler, first_mask, matched), vis_spans) in
-                chat_admitted.into_iter().zip(chat_spans.into_iter())
-            {
-                let suffix = &job.prompt_tokens[matched..];
-                let prefill_res = if !job.sampling.is_greedy() || first_mask.is_some() {
+
+            if chat_admitted.len() >= 2 && packed_chat_on {
+                let mut params: Vec<Q4aSampleParam> = Vec::with_capacity(chat_admitted.len());
+                for (_, job, _, _, sampler, _, _, _) in &mut chat_admitted {
                     let sp = build_q4a_sample_param(
                         &job.sampling,
                         if job.sampling.is_greedy() {
@@ -1613,123 +1516,278 @@ fn run_qwen4_batch_drain(
                             sampler.next_uniform_f32()
                         },
                     );
-                    if vis_spans.is_empty() {
-                        engine.prefill_slot_sampled_at(
-                            slot_idx,
-                            suffix,
-                            matched,
-                            1024,
-                            sp,
-                            first_mask.as_deref().map(Vec::as_slice),
-                            &[],
-                        )
+                    params.push(sp);
+                }
+                let packed_res = {
+                    let mut reqs: Vec<(usize, &[u32], &[Qwen4ImageSpan], usize)> =
+                        Vec::with_capacity(chat_admitted.len());
+                    let mut masks: Vec<Option<&[u32]>> = Vec::with_capacity(chat_admitted.len());
+                    for ((slot_idx, job, _, _, _, first_mask, matched, _), spans) in
+                        chat_admitted.iter().zip(chat_spans.iter())
+                    {
+                        reqs.push((
+                            *slot_idx,
+                            &job.prompt_tokens[*matched..],
+                            spans.as_slice(),
+                            *matched,
+                        ));
+                        masks.push(first_mask.as_deref().map(Vec::as_slice));
+                    }
+                    engine.prefill_slots_packed_vision_sampled(&reqs, &params, &masks, 1024)
+                };
+                match packed_res {
+                    Ok(first_toks) => {
+                        for ((slot_idx, mut job, guard, t_req, sampler, _, _, cache_key), first_tok) in
+                            chat_admitted.into_iter().zip(first_toks.into_iter())
+                        {
+                            let plen = job.prompt_tokens.len();
+                            let vis_end = job
+                                .qwen4_media
+                                .iter()
+                                .map(|m| m.token_offset + m.n_merged)
+                                .max()
+                                .unwrap_or(0);
+                            if plen >= 64 && (vis_end == 0 || plen % 4 == 0 || plen >= vis_end + 4) {
+                                let kslice = cache_key.as_deref().unwrap_or(&job.prompt_tokens);
+                                let _ = engine.save_prefix_cache_keyed(
+                                    slot_idx,
+                                    kslice,
+                                    &job.prompt_tokens,
+                                );
+                            }
+                            let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                            if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
+                                let reason = if eog_ids.contains(&first_tok) {
+                                    StopReason::Eos
+                                } else {
+                                    StopReason::Length
+                                };
+                                metrics.record_completion(job.prompt_tokens.len(), 0, ttft_ms, 0.0);
+                                let _ = job.tx.send(StreamEvent::Done {
+                                    finish_reason: reason,
+                                    prompt_tokens: job.prompt_tokens.len(),
+                                    completion_tokens: 0,
+                                    ttft_ms,
+                                    decode_tok_s: 0.0,
+                                    stop_sequence: None,
+                                });
+                                let _ = engine.reset_slot(slot_idx);
+                                continue;
+                            }
+
+                            if let Some(ref mut g) = job.grammar {
+                                g.advance_token(first_tok);
+                            }
+
+                            let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+                            let mut stop_buf = StopBuffer::new(job.stop_sequences);
+                            let piece = decoder.push(first_tok);
+                            let mut stopped: Option<String> = None;
+                            if !piece.is_empty() {
+                                let (emit, hit) = stop_buf.push(&piece);
+                                if !emit.is_empty() {
+                                    let _ = job.tx.send(StreamEvent::Delta(emit));
+                                }
+                                stopped = hit;
+                            }
+
+                            if job.max_tokens <= 1 || stopped.is_some() {
+                                let stopped =
+                                    finish_stream_text(&job.tx, &mut decoder, &mut stop_buf, stopped);
+                                let reason = if stopped.is_some() {
+                                    StopReason::Stop
+                                } else {
+                                    StopReason::Length
+                                };
+                                metrics.record_completion(job.prompt_tokens.len(), 1, ttft_ms, 0.0);
+                                let _ = job.tx.send(StreamEvent::Done {
+                                    finish_reason: reason,
+                                    prompt_tokens: job.prompt_tokens.len(),
+                                    completion_tokens: 1,
+                                    ttft_ms,
+                                    decode_tok_s: 0.0,
+                                    stop_sequence: stopped,
+                                });
+                                let _ = engine.reset_slot(slot_idx);
+                                continue;
+                            }
+
+                            slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
+                                tx: job.tx,
+                                prompt_tokens: job.prompt_tokens.len(),
+                                max_tokens: job.max_tokens,
+                                sampling: job.sampling,
+                                sampler,
+                                grammar: job.grammar,
+                                generated_tokens: vec![first_tok],
+                                next_tok: first_tok,
+                                emitted: 1,
+                                decoder,
+                                stop_buf,
+                                ttft_ms,
+                                decode_start: Instant::now(),
+                                _guard: guard,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        for (slot_idx, job, _, _, _, _, _, _) in chat_admitted {
+                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                            let _ = job.tx.send(StreamEvent::Error(msg.clone()));
+                            let _ = engine.reset_slot(slot_idx);
+                        }
+                    }
+                }
+            } else {
+                for (
+                    (slot_idx, mut job, guard, t_req, mut sampler, first_mask, matched, cache_key),
+                    vis_spans,
+                ) in chat_admitted.into_iter().zip(chat_spans.into_iter())
+                {
+                    let suffix = &job.prompt_tokens[matched..];
+                    let prefill_res = if !job.sampling.is_greedy() || first_mask.is_some() {
+                        let sp = build_q4a_sample_param(
+                            &job.sampling,
+                            if job.sampling.is_greedy() {
+                                0.0
+                            } else {
+                                sampler.next_uniform_f32()
+                            },
+                        );
+                        if vis_spans.is_empty() {
+                            engine.prefill_slot_sampled_at(
+                                slot_idx,
+                                suffix,
+                                matched,
+                                1024,
+                                sp,
+                                first_mask.as_deref().map(Vec::as_slice),
+                                &[],
+                            )
+                        } else {
+                            engine.prefill_slot_vision_sampled_at(
+                                slot_idx,
+                                suffix,
+                                &vis_spans,
+                                matched,
+                                1024,
+                                sp,
+                                first_mask.as_deref().map(Vec::as_slice),
+                                &[],
+                            )
+                        }
+                    } else if vis_spans.is_empty() {
+                        engine.prefill_slot_at(slot_idx, suffix, matched, 1024, SamplingMode::Greedy)
                     } else {
-                        engine.prefill_slot_vision_sampled_at(
+                        engine.prefill_slot_vision_at(
                             slot_idx,
                             suffix,
                             &vis_spans,
                             matched,
                             1024,
-                            sp,
-                            first_mask.as_deref().map(Vec::as_slice),
-                            &[],
+                            SamplingMode::Greedy,
                         )
-                    }
-                } else if vis_spans.is_empty() {
-                    engine.prefill_slot_at(slot_idx, suffix, matched, 1024, SamplingMode::Greedy)
-                } else {
-                    engine.prefill_slot_vision_at(
-                        slot_idx,
-                        suffix,
-                        &vis_spans,
-                        matched,
-                        1024,
-                        SamplingMode::Greedy,
-                    )
-                };
+                    };
 
-                match prefill_res {
-                    Ok(out) => {
-                        let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
-                        let first_tok = out.next_token_id;
-
-                        if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
-                            let reason = if eog_ids.contains(&first_tok) {
-                                StopReason::Eos
-                            } else {
-                                StopReason::Length
-                            };
-                            metrics.record_completion(job.prompt_tokens.len(), 0, ttft_ms, 0.0);
-                            let _ = job.tx.send(StreamEvent::Done {
-                                finish_reason: reason,
-                                prompt_tokens: job.prompt_tokens.len(),
-                                completion_tokens: 0,
-                                ttft_ms,
-                                decode_tok_s: 0.0,
-                                stop_sequence: None,
-                            });
-                            let _ = engine.reset_slot(slot_idx);
-                            continue;
-                        }
-
-                        if let Some(ref mut g) = job.grammar {
-                            g.advance_token(first_tok);
-                        }
-
-                        let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
-                        let mut stop_buf = StopBuffer::new(job.stop_sequences);
-                        let piece = decoder.push(first_tok);
-                        let mut stopped: Option<String> = None;
-                        if !piece.is_empty() {
-                            let (emit, hit) = stop_buf.push(&piece);
-                            if !emit.is_empty() {
-                                let _ = job.tx.send(StreamEvent::Delta(emit));
+                    match prefill_res {
+                        Ok(out) => {
+                            let plen = job.prompt_tokens.len();
+                            let vis_end = job
+                                .qwen4_media
+                                .iter()
+                                .map(|m| m.token_offset + m.n_merged)
+                                .max()
+                                .unwrap_or(0);
+                            if plen >= 64 && (vis_end == 0 || plen % 4 == 0 || plen >= vis_end + 4) {
+                                let kslice = cache_key.as_deref().unwrap_or(&job.prompt_tokens);
+                                let _ = engine.save_prefix_cache_keyed(
+                                    slot_idx,
+                                    kslice,
+                                    &job.prompt_tokens,
+                                );
                             }
-                            stopped = hit;
-                        }
+                            let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                            let first_tok = out.next_token_id;
 
-                        if job.max_tokens <= 1 || stopped.is_some() {
-                            let stopped =
-                                finish_stream_text(&job.tx, &mut decoder, &mut stop_buf, stopped);
-                            let reason = if stopped.is_some() {
-                                StopReason::Stop
-                            } else {
-                                StopReason::Length
-                            };
-                            metrics.record_completion(job.prompt_tokens.len(), 1, ttft_ms, 0.0);
-                            let _ = job.tx.send(StreamEvent::Done {
-                                finish_reason: reason,
+                            if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
+                                let reason = if eog_ids.contains(&first_tok) {
+                                    StopReason::Eos
+                                } else {
+                                    StopReason::Length
+                                };
+                                metrics.record_completion(job.prompt_tokens.len(), 0, ttft_ms, 0.0);
+                                let _ = job.tx.send(StreamEvent::Done {
+                                    finish_reason: reason,
+                                    prompt_tokens: job.prompt_tokens.len(),
+                                    completion_tokens: 0,
+                                    ttft_ms,
+                                    decode_tok_s: 0.0,
+                                    stop_sequence: None,
+                                });
+                                let _ = engine.reset_slot(slot_idx);
+                                continue;
+                            }
+
+                            if let Some(ref mut g) = job.grammar {
+                                g.advance_token(first_tok);
+                            }
+
+                            let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+                            let mut stop_buf = StopBuffer::new(job.stop_sequences);
+                            let piece = decoder.push(first_tok);
+                            let mut stopped: Option<String> = None;
+                            if !piece.is_empty() {
+                                let (emit, hit) = stop_buf.push(&piece);
+                                if !emit.is_empty() {
+                                    let _ = job.tx.send(StreamEvent::Delta(emit));
+                                }
+                                stopped = hit;
+                            }
+
+                            if job.max_tokens <= 1 || stopped.is_some() {
+                                let stopped =
+                                    finish_stream_text(&job.tx, &mut decoder, &mut stop_buf, stopped);
+                                let reason = if stopped.is_some() {
+                                    StopReason::Stop
+                                } else {
+                                    StopReason::Length
+                                };
+                                metrics.record_completion(job.prompt_tokens.len(), 1, ttft_ms, 0.0);
+                                let _ = job.tx.send(StreamEvent::Done {
+                                    finish_reason: reason,
+                                    prompt_tokens: job.prompt_tokens.len(),
+                                    completion_tokens: 1,
+                                    ttft_ms,
+                                    decode_tok_s: 0.0,
+                                    stop_sequence: stopped,
+                                });
+                                let _ = engine.reset_slot(slot_idx);
+                                continue;
+                            }
+
+                            slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
+                                tx: job.tx,
                                 prompt_tokens: job.prompt_tokens.len(),
-                                completion_tokens: 1,
+                                max_tokens: job.max_tokens,
+                                sampling: job.sampling,
+                                sampler,
+                                grammar: job.grammar,
+                                generated_tokens: vec![first_tok],
+                                next_tok: first_tok,
+                                emitted: 1,
+                                decoder,
+                                stop_buf,
                                 ttft_ms,
-                                decode_tok_s: 0.0,
-                                stop_sequence: stopped,
+                                decode_start: Instant::now(),
+                                _guard: guard,
                             });
-                            let _ = engine.reset_slot(slot_idx);
-                            continue;
                         }
-
-                        slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
-                            tx: job.tx,
-                            prompt_tokens: job.prompt_tokens.len(),
-                            max_tokens: job.max_tokens,
-                            sampling: job.sampling,
-                            sampler,
-                            grammar: job.grammar,
-                            generated_tokens: vec![first_tok],
-                            next_tok: first_tok,
-                            emitted: 1,
-                            decoder,
-                            stop_buf,
-                            ttft_ms,
-                            decode_start: Instant::now(),
-                            _guard: guard,
-                        });
-                    }
-                    Err(err) => {
-                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                        let _ = job.tx.send(StreamEvent::Error(err.to_string()));
-                        let _ = engine.reset_slot(slot_idx);
+                        Err(err) => {
+                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                            let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+                            let _ = engine.reset_slot(slot_idx);
+                        }
                     }
                 }
             }
@@ -1785,233 +1843,247 @@ fn run_qwen4_batch_drain(
             continue;
         }
 
-        let step_tokens: Result<Vec<(usize, u32)>, String> = if all_greedy_unmasked {
-            engine
-                .step_batch(&active_pairs)
-                .map(|o| o.slot_tokens)
-                .map_err(|e| e.to_string())
-        } else {
-            let mask_refs: Vec<Option<&[u32]>> = mask_arcs
-                .iter()
-                .map(|m| m.as_deref().map(Vec::as_slice))
-                .collect();
-            let hists: Vec<&[u32]> = active_pairs
-                .iter()
-                .map(|&(sl, _)| match slots[sl].as_ref() {
-                    Some(ActiveQwen4SlotState::Chat { generated_tokens, .. }) => {
-                        generated_tokens.as_slice()
-                    }
-                    _ => &[][..],
-                })
-                .collect();
-            engine
-                .step_batch_sampled(&active_pairs, &sample_params, &mask_refs, &hists)
-                .map(|o| o.slot_tokens)
-                .map_err(|e| e.to_string())
-        };
+        let step_tokens: Result<Vec<(usize, Vec<u32>)>, String> =
+            if all_greedy_unmasked && (2..=6).contains(&active_pairs.len()) && engine.can_batch_mtp(&active_pairs) {
+                let k_draft = std::env::var("LOOPY_QWEN4_BATCH_MTP_K")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or_else(|| if active_pairs.len() <= 2 { 2 } else { 1 });
+                engine
+                    .step_batch_mtp(&active_pairs, k_draft)
+                    .map(|o| o.slot_tokens)
+                    .map_err(|e| e.to_string())
+            } else if all_greedy_unmasked {
+                engine
+                    .step_batch(&active_pairs)
+                    .map(|o| o.slot_tokens.into_iter().map(|(s, t)| (s, vec![t])).collect())
+                    .map_err(|e| e.to_string())
+            } else {
+                let mask_refs: Vec<Option<&[u32]>> = mask_arcs
+                    .iter()
+                    .map(|m| m.as_deref().map(Vec::as_slice))
+                    .collect();
+                let hists: Vec<&[u32]> = active_pairs
+                    .iter()
+                    .map(|&(sl, _)| match slots[sl].as_ref() {
+                        Some(ActiveQwen4SlotState::Chat { generated_tokens, .. }) => {
+                            generated_tokens.as_slice()
+                        }
+                        _ => &[][..],
+                    })
+                    .collect();
+                engine
+                    .step_batch_sampled(&active_pairs, &sample_params, &mask_refs, &hists)
+                    .map(|o| o.slot_tokens.into_iter().map(|(s, t)| (s, vec![t])).collect())
+                    .map_err(|e| e.to_string())
+            };
 
         match step_tokens {
             Ok(pairs) => {
-                for (slot_idx, tok) in pairs {
-                    match slots[slot_idx].take() {
-                        Some(ActiveQwen4SlotState::Cascade {
-                            tx,
-                            prompt_tokens_len,
-                            cached_tokens,
-                            max_tokens,
-                            next_tok: _,
-                            mut emitted,
-                            mut raw_tokens,
-                            spec,
-                            s1_result,
-                            s1_latency_ms,
-                            start_time,
-                            _guard,
-                        }) => {
-                            let done = if eog_ids.contains(&tok) {
-                                true
-                            } else {
-                                emitted += 1;
-                                raw_tokens.push(tok);
-                                emitted >= max_tokens || tx.is_closed()
-                            };
-                            if done {
-                                let total_ms = start_time.elapsed().as_secs_f64() * 1000.0;
-                                let decode_secs = ((total_ms - s1_latency_ms) / 1000.0).max(0.0);
-                                let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
-                                    ((emitted - 1) as f64) / decode_secs
+                for (slot_idx, toks) in pairs {
+                    for tok in toks {
+                        match slots[slot_idx].take() {
+                            Some(ActiveQwen4SlotState::Cascade {
+                                tx,
+                                prompt_tokens_len,
+                                cached_tokens,
+                                max_tokens,
+                                next_tok: _,
+                                mut emitted,
+                                mut raw_tokens,
+                                spec,
+                                s1_result,
+                                s1_latency_ms,
+                                start_time,
+                                _guard,
+                            }) => {
+                                let done = if eog_ids.contains(&tok) {
+                                    true
                                 } else {
-                                    0.0
+                                    emitted += 1;
+                                    raw_tokens.push(tok);
+                                    emitted >= max_tokens || tx.is_closed()
                                 };
-                                metrics.record_completion(
-                                    prompt_tokens_len,
-                                    emitted,
-                                    s1_latency_ms,
-                                    decode_tok_s,
-                                );
-                                let n_lab = spec.labels.len();
-                                let s1_idx =
-                                    (s1_result.best_label as usize).min(n_lab.saturating_sub(1));
-                                let s1_conf = s1_result.norm_probs[s1_idx];
-                                let (final_idx, parsed_ok, reasoning, rationale) =
-                                    parse_qwen4_system2_cascade_output(
-                                        tokenizer,
-                                        &raw_tokens,
-                                        &spec.labels,
-                                        s1_idx,
+                                if done {
+                                    let total_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+                                    let decode_secs = ((total_ms - s1_latency_ms) / 1000.0).max(0.0);
+                                    let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
+                                        ((emitted - 1) as f64) / decode_secs
+                                    } else {
+                                        0.0
+                                    };
+                                    metrics.record_completion(
+                                        prompt_tokens_len,
+                                        emitted,
+                                        s1_latency_ms,
+                                        decode_tok_s,
                                     );
-                                let _ = spec.reply_tx.send(Ok(DecisionResultPayload {
-                                    decision_index: final_idx,
-                                    confidence: s1_result.norm_probs[final_idx],
-                                    norm_probs: s1_result.norm_probs[..n_lab].to_vec(),
-                                    raw_probs: s1_result.raw_probs[..n_lab].to_vec(),
-                                    label_mass: s1_result.label_mass,
-                                    vocab_entropy: s1_result.vocab_entropy,
-                                    label_entropy: s1_result.label_entropy,
-                                    top_vocab_token: s1_result.top_vocab_token,
-                                    top_vocab_prob: s1_result.top_vocab_prob,
-                                    system1_index: s1_idx,
-                                    system1_confidence: s1_conf,
-                                    system2_parsed: parsed_ok,
-                                    tier: "system2_cascade",
-                                    system2_reasoning: reasoning,
-                                    system2_rationale: rationale,
-                                    prompt_tokens: prompt_tokens_len,
-                                    cached_tokens,
-                                    completion_tokens: emitted,
-                                    latency_ms: total_ms,
-                                    system1_latency_ms: s1_latency_ms,
-                                }));
-                                let _ = engine.reset_slot(slot_idx);
-                            } else {
-                                slots[slot_idx] = Some(ActiveQwen4SlotState::Cascade {
-                                    tx,
-                                    prompt_tokens_len,
-                                    cached_tokens,
-                                    max_tokens,
-                                    next_tok: tok,
-                                    emitted,
-                                    raw_tokens,
-                                    spec,
-                                    s1_result,
-                                    s1_latency_ms,
-                                    start_time,
-                                    _guard,
-                                });
-                            }
-                        }
-                        Some(ActiveQwen4SlotState::Chat {
-                            tx,
-                            prompt_tokens,
-                            max_tokens,
-                            sampling,
-                            sampler,
-                            mut grammar,
-                            mut generated_tokens,
-                            next_tok: _,
-                            mut emitted,
-                            mut decoder,
-                            mut stop_buf,
-                            ttft_ms,
-                            decode_start,
-                            _guard,
-                        }) => {
-                            if eog_ids.contains(&tok) {
-                                let stopped =
-                                    finish_stream_text(&tx, &mut decoder, &mut stop_buf, None);
-                                let decode_secs = decode_start.elapsed().as_secs_f64();
-                                let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
-                                    ((emitted - 1) as f64) / decode_secs
+                                    let n_lab = spec.labels.len();
+                                    let s1_idx =
+                                        (s1_result.best_label as usize).min(n_lab.saturating_sub(1));
+                                    let s1_conf = s1_result.norm_probs[s1_idx];
+                                    let (final_idx, parsed_ok, reasoning, rationale) =
+                                        parse_qwen4_system2_cascade_output(
+                                            tokenizer,
+                                            &raw_tokens,
+                                            &spec.labels,
+                                            s1_idx,
+                                        );
+                                    let _ = spec.reply_tx.send(Ok(DecisionResultPayload {
+                                        decision_index: final_idx,
+                                        confidence: s1_result.norm_probs[final_idx],
+                                        norm_probs: s1_result.norm_probs[..n_lab].to_vec(),
+                                        raw_probs: s1_result.raw_probs[..n_lab].to_vec(),
+                                        label_mass: s1_result.label_mass,
+                                        vocab_entropy: s1_result.vocab_entropy,
+                                        label_entropy: s1_result.label_entropy,
+                                        top_vocab_token: s1_result.top_vocab_token,
+                                        top_vocab_prob: s1_result.top_vocab_prob,
+                                        system1_index: s1_idx,
+                                        system1_confidence: s1_conf,
+                                        system2_parsed: parsed_ok,
+                                        tier: "system2_cascade",
+                                        system2_reasoning: reasoning,
+                                        system2_rationale: rationale,
+                                        prompt_tokens: prompt_tokens_len,
+                                        cached_tokens,
+                                        completion_tokens: emitted,
+                                        latency_ms: total_ms,
+                                        system1_latency_ms: s1_latency_ms,
+                                    }));
+                                    let _ = engine.reset_slot(slot_idx);
+                                    break;
                                 } else {
-                                    0.0
-                                };
-                                let reason = if stopped.is_some() {
-                                    StopReason::Stop
-                                } else {
-                                    StopReason::Eos
-                                };
-                                metrics.record_completion(
-                                    prompt_tokens,
-                                    emitted,
-                                    ttft_ms,
-                                    decode_tok_s,
-                                );
-                                let _ = tx.send(StreamEvent::Done {
-                                    finish_reason: reason,
-                                    prompt_tokens,
-                                    completion_tokens: emitted,
-                                    ttft_ms,
-                                    decode_tok_s,
-                                    stop_sequence: stopped,
-                                });
-                                let _ = engine.reset_slot(slot_idx);
-                                continue;
-                            }
-
-                            if let Some(ref mut g) = grammar {
-                                g.advance_token(tok);
-                            }
-                            emitted += 1;
-                            generated_tokens.push(tok);
-                            let piece = decoder.push(tok);
-                            let mut stopped: Option<String> = None;
-                            if !piece.is_empty() {
-                                let (emit, hit) = stop_buf.push(&piece);
-                                if !emit.is_empty() {
-                                    let _ = tx.send(StreamEvent::Delta(emit));
+                                    slots[slot_idx] = Some(ActiveQwen4SlotState::Cascade {
+                                        tx,
+                                        prompt_tokens_len,
+                                        cached_tokens,
+                                        max_tokens,
+                                        next_tok: tok,
+                                        emitted,
+                                        raw_tokens,
+                                        spec,
+                                        s1_result,
+                                        s1_latency_ms,
+                                        start_time,
+                                        _guard,
+                                    });
                                 }
-                                stopped = hit;
                             }
+                            Some(ActiveQwen4SlotState::Chat {
+                                tx,
+                                prompt_tokens,
+                                max_tokens,
+                                sampling,
+                                sampler,
+                                mut grammar,
+                                mut generated_tokens,
+                                next_tok: _,
+                                mut emitted,
+                                mut decoder,
+                                mut stop_buf,
+                                ttft_ms,
+                                decode_start,
+                                _guard,
+                            }) => {
+                                if eog_ids.contains(&tok) {
+                                    let stopped =
+                                        finish_stream_text(&tx, &mut decoder, &mut stop_buf, None);
+                                    let decode_secs = decode_start.elapsed().as_secs_f64();
+                                    let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
+                                        ((emitted - 1) as f64) / decode_secs
+                                    } else {
+                                        0.0
+                                    };
+                                    let reason = if stopped.is_some() {
+                                        StopReason::Stop
+                                    } else {
+                                        StopReason::Eos
+                                    };
+                                    metrics.record_completion(
+                                        prompt_tokens,
+                                        emitted,
+                                        ttft_ms,
+                                        decode_tok_s,
+                                    );
+                                    let _ = tx.send(StreamEvent::Done {
+                                        finish_reason: reason,
+                                        prompt_tokens,
+                                        completion_tokens: emitted,
+                                        ttft_ms,
+                                        decode_tok_s,
+                                        stop_sequence: stopped,
+                                    });
+                                    let _ = engine.reset_slot(slot_idx);
+                                    break;
+                                }
 
-                            if emitted >= max_tokens || stopped.is_some() || tx.is_closed() {
-                                let stopped =
-                                    finish_stream_text(&tx, &mut decoder, &mut stop_buf, stopped);
-                                let decode_secs = decode_start.elapsed().as_secs_f64();
-                                let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
-                                    ((emitted - 1) as f64) / decode_secs
+                                if let Some(ref mut g) = grammar {
+                                    g.advance_token(tok);
+                                }
+                                emitted += 1;
+                                generated_tokens.push(tok);
+                                let piece = decoder.push(tok);
+                                let mut stopped: Option<String> = None;
+                                if !piece.is_empty() {
+                                    let (emit, hit) = stop_buf.push(&piece);
+                                    if !emit.is_empty() {
+                                        let _ = tx.send(StreamEvent::Delta(emit));
+                                    }
+                                    stopped = hit;
+                                }
+
+                                if emitted >= max_tokens || stopped.is_some() || tx.is_closed() {
+                                    let stopped =
+                                        finish_stream_text(&tx, &mut decoder, &mut stop_buf, stopped);
+                                    let decode_secs = decode_start.elapsed().as_secs_f64();
+                                    let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
+                                        ((emitted - 1) as f64) / decode_secs
+                                    } else {
+                                        0.0
+                                    };
+                                    let reason = if stopped.is_some() {
+                                        StopReason::Stop
+                                    } else {
+                                        StopReason::Length
+                                    };
+                                    metrics.record_completion(
+                                        prompt_tokens,
+                                        emitted,
+                                        ttft_ms,
+                                        decode_tok_s,
+                                    );
+                                    let _ = tx.send(StreamEvent::Done {
+                                        finish_reason: reason,
+                                        prompt_tokens,
+                                        completion_tokens: emitted,
+                                        ttft_ms,
+                                        decode_tok_s,
+                                        stop_sequence: stopped,
+                                    });
+                                    let _ = engine.reset_slot(slot_idx);
+                                    break;
                                 } else {
-                                    0.0
-                                };
-                                let reason = if stopped.is_some() {
-                                    StopReason::Stop
-                                } else {
-                                    StopReason::Length
-                                };
-                                metrics.record_completion(
-                                    prompt_tokens,
-                                    emitted,
-                                    ttft_ms,
-                                    decode_tok_s,
-                                );
-                                let _ = tx.send(StreamEvent::Done {
-                                    finish_reason: reason,
-                                    prompt_tokens,
-                                    completion_tokens: emitted,
-                                    ttft_ms,
-                                    decode_tok_s,
-                                    stop_sequence: stopped,
-                                });
-                                let _ = engine.reset_slot(slot_idx);
-                            } else {
-                                slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
-                                    tx,
-                                    prompt_tokens,
-                                    max_tokens,
-                                    sampling,
-                                    sampler,
-                                    grammar,
-                                    generated_tokens,
-                                    next_tok: tok,
-                                    emitted,
-                                    decoder,
-                                    stop_buf,
-                                    ttft_ms,
-                                    decode_start,
-                                    _guard,
-                                });
+                                    slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
+                                        tx,
+                                        prompt_tokens,
+                                        max_tokens,
+                                        sampling,
+                                        sampler,
+                                        grammar,
+                                        generated_tokens,
+                                        next_tok: tok,
+                                        emitted,
+                                        decoder,
+                                        stop_buf,
+                                        ttft_ms,
+                                        decode_start,
+                                        _guard,
+                                    });
+                                }
                             }
+                            None => break,
                         }
-                        None => {}
                     }
                 }
             }

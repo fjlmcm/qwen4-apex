@@ -13,10 +13,11 @@ use loopy_engine::{DSparkWeights, Inkling2Weights, MetalDSparkDrafter, MetalInkl
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     dspark_policy_from_env_with, generate_dspark, generate_qwen4_dflash2,
-    generate_qwen4_dflash2_with_vision, warmup_dspark, warmup_qwen4_dflash2, CudaDSparkDrafter,
-    CudaInkling2Engine, CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions,
-    DSparkRunStats, GenerationOutput, Inkling2RepackMode, Inkling2Weights, Q4DFlashOptions,
-    Q4DFlashRunStats, Qwen4ImageSpan,
+    generate_qwen4_dflash2_with_vision, generate_qwen4_dflash2_with_vision_and_grammar,
+    warmup_dspark, warmup_qwen4_dflash2, CudaDSparkDrafter, CudaInkling2Engine,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, GenerationOutput,
+    Inkling2RepackMode, Inkling2Weights, Q4DFlashOptions, Q4DFlashRunStats, Qwen4ImageSpan,
+    SpecGrammarHook,
 };
 #[cfg(target_os = "macos")]
 use loopy_engine::GenerationOutput;
@@ -105,9 +106,21 @@ pub struct RuntimeOpts {
     #[arg(long, value_name = "[NAME=]PATH[:SCALE]")]
     pub lora: Vec<String>,
 
-    /// Tier-2 Pinned Host DRAM Radix KV Cache capacity in GiB for Muse Glimmer (`0` = disabled; falls back to `LOOPY_GLIMMER_HOST_KV_GB`).
+    /// Tier-2 Host DRAM Radix KV Prefix Cache capacity in GiB for Qwen4 & Muse Glimmer (`0` = disabled; falls back to `LOOPY_QWEN4_HOST_KV_GB` / `LOOPY_GLIMMER_HOST_KV_GB`).
     #[arg(long, value_name = "GB")]
     pub kv_host_cache_gb: Option<f32>,
+
+    /// Tier-3 NVMe cold Prefix Cache directory for Qwen4 (`--kv-cache-dir /path/to/kv`; survives restarts, falls back to `LOOPY_QWEN4_NVME_KV_DIR`).
+    #[arg(long, value_name = "DIR")]
+    pub kv_cache_dir: Option<std::path::PathBuf>,
+
+    /// Tier-3 NVMe cold Prefix Cache disk budget in GiB for Qwen4 (default `32`; falls back to `LOOPY_QWEN4_NVME_KV_GB`).
+    #[arg(long, value_name = "GB")]
+    pub kv_cache_nvme_gb: Option<f32>,
+
+    /// Interleaved Chunked Prefill token budget per scheduler tick for Qwen4 concurrent serving (default `512`, `0` disables; falls back to `LOOPY_QWEN4_CHUNK_PREFILL`).
+    #[arg(long, value_name = "TOKENS")]
+    pub chunk_prefill: Option<usize>,
 
     /// Optional standalone Qwen4 PLE / engram table GGUF override (e.g., Unsloth `engram-Q8_0.gguf_file` or `engram-BF16.gguf_file`; falls back to `LOOPY_QWEN4_PLE`).
     #[arg(long, value_name = "PATH")]
@@ -129,6 +142,16 @@ pub struct RuntimeOpts {
 impl RuntimeOpts {
     pub fn draft_shortlist_or(&self, default: usize) -> usize {
         self.draft_shortlist.unwrap_or(default)
+    }
+
+    pub fn resolved_chunk_prefill(&self) -> usize {
+        if let Some(n) = self.chunk_prefill {
+            return n;
+        }
+        std::env::var("LOOPY_QWEN4_CHUNK_PREFILL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512)
     }
 
     pub fn apply_engram_env(&self) {
@@ -199,6 +222,9 @@ impl Default for RuntimeOpts {
             mega_pool: false,
             lora: Vec::new(),
             kv_host_cache_gb: None,
+            kv_cache_dir: None,
+            kv_cache_nvme_gb: None,
+            chunk_prefill: None,
             ple: None,
             engram_stream: false,
             engram_vram_mb: None,
@@ -619,6 +645,47 @@ where
                     on_tokens,
                 )?
             };
+            *last_dflash = Some(stats);
+            return Ok(out);
+        }
+    }
+    if vision_spans.is_empty() {
+        Ok(engine.generate_with_callback(prompt_tokens, cfg, on_tokens)?)
+    } else {
+        Ok(engine.generate_with_vision_callback(prompt_tokens, vision_spans, cfg, on_tokens)?)
+    }
+}
+
+/// Multimodal + Joint FSM Structured-Output Grammar variant of `qwen4_generate_with_vision`.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_generate_with_vision_and_grammar<F>(
+    engine: &mut CudaQwen4Engine,
+    dflash: &mut Option<CudaQwen4DFlash2Drafter>,
+    last_dflash: &mut Option<Q4DFlashRunStats>,
+    prompt_tokens: &[u32],
+    vision_spans: &[Qwen4ImageSpan],
+    cfg: &GenerateConfig,
+    grammar: Option<&mut dyn SpecGrammarHook>,
+    on_tokens: F,
+) -> anyhow::Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
+    *last_dflash = None;
+    if matches!(cfg.spec_mode, SpecMode::Auto | SpecMode::Mtp { .. }) {
+        if let Some(drafter) = dflash.as_mut() {
+            let mut stats = Q4DFlashRunStats::default();
+            let out = generate_qwen4_dflash2_with_vision_and_grammar(
+                engine,
+                drafter,
+                prompt_tokens,
+                vision_spans,
+                cfg,
+                &mut stats,
+                grammar,
+                on_tokens,
+            )?;
             *last_dflash = Some(stats);
             return Ok(out);
         }

@@ -24,16 +24,22 @@ use loopy_engine::{
     CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4Audio, CudaQwen4DFlash2Drafter,
     CudaQwen4Engine, CudaQwen4Vision, DSparkRunStats, GenerateConfig, GlimmerDecideSlotInput,
     GlimmerImageSpan, Q4DFlashRunStats, Qwen4DecideSlotInput, Qwen4ImageSpan,
+    QWEN4_BATCH_DFLASH_MAX_SLOTS, QWEN4_BATCH_SPEC_MAX_CHECKPOINTS,
 };
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 
 #[cfg(not(target_os = "macos"))]
-use crate::common::{inkling2_generate, qwen4_generate_with_vision, RuntimeOpts};
+use crate::common::{
+    inkling2_generate, qwen4_generate_with_vision, qwen4_generate_with_vision_and_grammar,
+    RuntimeOpts,
+};
 use crate::common::{prepare_prefix_cache_safe, LoadedRuntime};
 use crate::sys::peak_rss_bytes;
 
+#[cfg(not(target_os = "macos"))]
+use super::json_grammar::JsonGrammarSpecHook;
 use super::json_grammar::JsonGrammarSession;
 use super::parser::StopBuffer;
 
@@ -127,7 +133,10 @@ pub struct InferenceJob {
     pub tx: UnboundedSender<StreamEvent>,
 }
 
-/// Live operational telemetry exposed via `/v1/status` and `/metrics`.
+const TTFT_BUCKETS_SEC: [f64; 10] = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+const TPOT_BUCKETS_SEC: [f64; 9] = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5];
+
+/// Live operational telemetry exposed via `/v1/status` and `/metrics` (Prometheus histograms & gauges).
 pub struct ServerMetrics {
     pub active_requests: AtomicUsize,
     pub queued_requests: AtomicUsize,
@@ -137,12 +146,41 @@ pub struct ServerMetrics {
     pub total_completion_tokens: AtomicU64,
     pub total_ttft_us: AtomicU64,
     pub ttft_samples: AtomicU64,
+    pub ttft_buckets: [AtomicU64; 11],
+    pub total_tpot_us: AtomicU64,
+    pub tpot_samples: AtomicU64,
+    pub tpot_buckets: [AtomicU64; 10],
     pub total_decode_mtps: AtomicU64,
     pub decode_samples: AtomicU64,
     pub host_kv_used_pages: AtomicU64,
     pub host_kv_max_pages: AtomicU64,
     pub host_kv_evicted_pages: AtomicU64,
     pub host_kv_promoted_pages: AtomicU64,
+    // 3-Tier Qwen4 Prefix Cache telemetry
+    pub pc_vram_entries: AtomicU64,
+    pub pc_host_entries: AtomicU64,
+    pub pc_nvme_entries: AtomicU64,
+    pub pc_vram_hits: AtomicU64,
+    pub pc_host_hits: AtomicU64,
+    pub pc_nvme_hits: AtomicU64,
+    pub pc_misses: AtomicU64,
+    pub pc_saved_tokens: AtomicU64,
+    pub nvme_kv_bytes: AtomicU64,
+    pub nvme_kv_evictions: AtomicU64,
+    pub nvme_kv_promotions: AtomicU64,
+    // Speculative decoding telemetry
+    pub spec_dflash2_drafted: AtomicU64,
+    pub spec_dflash2_accepted: AtomicU64,
+    pub spec_bdflash2_drafted: AtomicU64,
+    pub spec_bdflash2_accepted: AtomicU64,
+    pub spec_bmtp_drafted: AtomicU64,
+    pub spec_bmtp_accepted: AtomicU64,
+    pub adaptive_mtp_bypasses: AtomicU64,
+    // Chunked prefill & structured output telemetry
+    pub prefill_chunks_total: AtomicU64,
+    pub active_prefilling_slots: AtomicUsize,
+    pub structured_requests_total: AtomicU64,
+    pub grammar_jump_tokens_total: AtomicU64,
     pub ready: AtomicBool,
     pub started_at: Instant,
 }
@@ -158,12 +196,38 @@ impl ServerMetrics {
             total_completion_tokens: AtomicU64::new(0),
             total_ttft_us: AtomicU64::new(0),
             ttft_samples: AtomicU64::new(0),
+            ttft_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            total_tpot_us: AtomicU64::new(0),
+            tpot_samples: AtomicU64::new(0),
+            tpot_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             total_decode_mtps: AtomicU64::new(0),
             decode_samples: AtomicU64::new(0),
             host_kv_used_pages: AtomicU64::new(0),
             host_kv_max_pages: AtomicU64::new(0),
             host_kv_evicted_pages: AtomicU64::new(0),
             host_kv_promoted_pages: AtomicU64::new(0),
+            pc_vram_entries: AtomicU64::new(0),
+            pc_host_entries: AtomicU64::new(0),
+            pc_nvme_entries: AtomicU64::new(0),
+            pc_vram_hits: AtomicU64::new(0),
+            pc_host_hits: AtomicU64::new(0),
+            pc_nvme_hits: AtomicU64::new(0),
+            pc_misses: AtomicU64::new(0),
+            pc_saved_tokens: AtomicU64::new(0),
+            nvme_kv_bytes: AtomicU64::new(0),
+            nvme_kv_evictions: AtomicU64::new(0),
+            nvme_kv_promotions: AtomicU64::new(0),
+            spec_dflash2_drafted: AtomicU64::new(0),
+            spec_dflash2_accepted: AtomicU64::new(0),
+            spec_bdflash2_drafted: AtomicU64::new(0),
+            spec_bdflash2_accepted: AtomicU64::new(0),
+            spec_bmtp_drafted: AtomicU64::new(0),
+            spec_bmtp_accepted: AtomicU64::new(0),
+            adaptive_mtp_bypasses: AtomicU64::new(0),
+            prefill_chunks_total: AtomicU64::new(0),
+            active_prefilling_slots: AtomicUsize::new(0),
+            structured_requests_total: AtomicU64::new(0),
+            grammar_jump_tokens_total: AtomicU64::new(0),
             ready: AtomicBool::new(true),
             started_at: Instant::now(),
         }
@@ -175,6 +239,47 @@ impl ServerMetrics {
         self.host_kv_max_pages.store(max_p as u64, Ordering::Relaxed);
         self.host_kv_evicted_pages.store(evicted, Ordering::Relaxed);
         self.host_kv_promoted_pages.store(promoted, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_qwen4_prefix_cache(
+        &self,
+        vram_entries: usize,
+        host_entries: usize,
+        nvme_entries: usize,
+        vram_hits: u64,
+        host_hits: u64,
+        nvme_hits: u64,
+        misses: u64,
+        saved_tokens: u64,
+        host_used_pages: u32,
+        host_max_pages: u32,
+        host_evictions: u64,
+        host_promotions: u64,
+        nvme_used_bytes: u64,
+        nvme_evictions: u64,
+        nvme_promotions: u64,
+    ) {
+        self.pc_vram_entries.store(vram_entries as u64, Ordering::Relaxed);
+        self.pc_host_entries.store(host_entries as u64, Ordering::Relaxed);
+        self.pc_nvme_entries.store(nvme_entries as u64, Ordering::Relaxed);
+        self.pc_vram_hits.store(vram_hits, Ordering::Relaxed);
+        self.pc_host_hits.store(host_hits, Ordering::Relaxed);
+        self.pc_nvme_hits.store(nvme_hits, Ordering::Relaxed);
+        self.pc_misses.store(misses, Ordering::Relaxed);
+        self.pc_saved_tokens.store(saved_tokens, Ordering::Relaxed);
+        self.update_host_kv(host_used_pages, host_max_pages, host_evictions, host_promotions);
+        self.nvme_kv_bytes.store(nvme_used_bytes, Ordering::Relaxed);
+        self.nvme_kv_evictions.store(nvme_evictions, Ordering::Relaxed);
+        self.nvme_kv_promotions.store(nvme_promotions, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn update_batch_mtp_telemetry(&self, drafted: u64, accepted: u64, bypasses: u64) {
+        self.spec_bmtp_drafted.store(drafted, Ordering::Relaxed);
+        self.spec_bmtp_accepted.store(accepted, Ordering::Relaxed);
+        self.adaptive_mtp_bypasses.store(bypasses, Ordering::Relaxed);
     }
 
     pub fn record_completion(
@@ -192,11 +297,28 @@ impl ServerMetrics {
             self.total_ttft_us
                 .fetch_add((ttft_ms * 1000.0) as u64, Ordering::Relaxed);
             self.ttft_samples.fetch_add(1, Ordering::Relaxed);
+            let ttft_s = ttft_ms / 1000.0;
+            for (i, &le) in TTFT_BUCKETS_SEC.iter().enumerate() {
+                if ttft_s <= le {
+                    self.ttft_buckets[i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.ttft_buckets[TTFT_BUCKETS_SEC.len()].fetch_add(1, Ordering::Relaxed);
         }
         if decode_tok_s.is_finite() && decode_tok_s > 0.0 {
             self.total_decode_mtps
                 .fetch_add((decode_tok_s * 1000.0) as u64, Ordering::Relaxed);
             self.decode_samples.fetch_add(1, Ordering::Relaxed);
+            let tpot_s = 1.0 / decode_tok_s;
+            self.total_tpot_us
+                .fetch_add((tpot_s * 1_000_000.0) as u64, Ordering::Relaxed);
+            self.tpot_samples.fetch_add(1, Ordering::Relaxed);
+            for (i, &le) in TPOT_BUCKETS_SEC.iter().enumerate() {
+                if tpot_s <= le {
+                    self.tpot_buckets[i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.tpot_buckets[TPOT_BUCKETS_SEC.len()].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -221,9 +343,18 @@ impl ServerMetrics {
     }
 
     pub fn render_prometheus(&self, model: &str, backend: &str, max_batch: usize) -> String {
+        use std::fmt::Write as _;
         let m = escape_prom_label(model);
         let b = escape_prom_label(backend);
-        format!(
+        let df_d = self.spec_dflash2_drafted.load(Ordering::Relaxed);
+        let df_a = self.spec_dflash2_accepted.load(Ordering::Relaxed);
+        let bdf_d = self.spec_bdflash2_drafted.load(Ordering::Relaxed);
+        let bdf_a = self.spec_bdflash2_accepted.load(Ordering::Relaxed);
+        let mtp_d = self.spec_bmtp_drafted.load(Ordering::Relaxed);
+        let mtp_a = self.spec_bmtp_accepted.load(Ordering::Relaxed);
+        let rate = |a: u64, d: u64| if d > 0 { a as f64 / d as f64 } else { 0.0 };
+
+        let mut out = format!(
             "# HELP loopy_requests_total Total inference requests accepted.\n\
              # TYPE loopy_requests_total counter\n\
              loopy_requests_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
@@ -254,18 +385,73 @@ impl ServerMetrics {
              # HELP loopy_peak_rss_bytes Process peak resident set size in bytes.\n\
              # TYPE loopy_peak_rss_bytes gauge\n\
              loopy_peak_rss_bytes {}\n\
-             # HELP loopy_host_kv_used_pages Tier-2 Pinned Host DRAM Radix KV Cache pages currently occupied.\n\
+             # HELP loopy_host_kv_used_pages Tier-2 Host DRAM Radix KV Cache pages currently occupied.\n\
              # TYPE loopy_host_kv_used_pages gauge\n\
              loopy_host_kv_used_pages{{model=\"{m}\",backend=\"{b}\"}} {}\n\
-             # HELP loopy_host_kv_max_pages Tier-2 Pinned Host DRAM Radix KV Cache total page capacity.\n\
+             # HELP loopy_host_kv_max_pages Tier-2 Host DRAM Radix KV Cache total page capacity.\n\
              # TYPE loopy_host_kv_max_pages gauge\n\
              loopy_host_kv_max_pages{{model=\"{m}\",backend=\"{b}\"}} {}\n\
-             # HELP loopy_host_kv_evicted_pages_total Total VRAM Radix KV pages spilled to Tier-2 Pinned Host DRAM.\n\
+             # HELP loopy_host_kv_evicted_pages_total Total VRAM Radix KV pages spilled to Tier-2 Host DRAM.\n\
              # TYPE loopy_host_kv_evicted_pages_total counter\n\
              loopy_host_kv_evicted_pages_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
-             # HELP loopy_host_kv_promoted_pages_total Total Tier-2 Pinned Host DRAM Radix KV pages DMA-promoted back to VRAM.\n\
+             # HELP loopy_host_kv_promoted_pages_total Total Tier-2 Host DRAM Radix KV pages DMA-promoted back to VRAM.\n\
              # TYPE loopy_host_kv_promoted_pages_total counter\n\
              loopy_host_kv_promoted_pages_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_prefix_cache_hits_total Prefix cache hits broken down by storage tier.\n\
+             # TYPE loopy_prefix_cache_hits_total counter\n\
+             loopy_prefix_cache_hits_total{{model=\"{m}\",backend=\"{b}\",tier=\"vram\"}} {}\n\
+             loopy_prefix_cache_hits_total{{model=\"{m}\",backend=\"{b}\",tier=\"host\"}} {}\n\
+             loopy_prefix_cache_hits_total{{model=\"{m}\",backend=\"{b}\",tier=\"nvme\"}} {}\n\
+             # HELP loopy_prefix_cache_misses_total Prefix cache misses.\n\
+             # TYPE loopy_prefix_cache_misses_total counter\n\
+             loopy_prefix_cache_misses_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_prefix_cache_saved_tokens_total Total prefill tokens skipped via prefix cache hits.\n\
+             # TYPE loopy_prefix_cache_saved_tokens_total counter\n\
+             loopy_prefix_cache_saved_tokens_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_prefix_cache_entries Active cached prefix snapshots per tier.\n\
+             # TYPE loopy_prefix_cache_entries gauge\n\
+             loopy_prefix_cache_entries{{model=\"{m}\",backend=\"{b}\",tier=\"vram\"}} {}\n\
+             loopy_prefix_cache_entries{{model=\"{m}\",backend=\"{b}\",tier=\"host\"}} {}\n\
+             loopy_prefix_cache_entries{{model=\"{m}\",backend=\"{b}\",tier=\"nvme\"}} {}\n\
+             # HELP loopy_nvme_kv_bytes Disk bytes currently occupied by Tier-3 NVMe KV snapshots.\n\
+             # TYPE loopy_nvme_kv_bytes gauge\n\
+             loopy_nvme_kv_bytes{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_nvme_kv_evictions_total Total snapshots spilled to Tier-3 NVMe cold cache.\n\
+             # TYPE loopy_nvme_kv_evictions_total counter\n\
+             loopy_nvme_kv_evictions_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_nvme_kv_promotions_total Total snapshots promoted from Tier-3 NVMe cold cache.\n\
+             # TYPE loopy_nvme_kv_promotions_total counter\n\
+             loopy_nvme_kv_promotions_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_spec_draft_tokens_total Total speculative draft tokens proposed.\n\
+             # TYPE loopy_spec_draft_tokens_total counter\n\
+             loopy_spec_draft_tokens_total{{model=\"{m}\",backend=\"{b}\",mode=\"dflash2\"}} {df_d}\n\
+             loopy_spec_draft_tokens_total{{model=\"{m}\",backend=\"{b}\",mode=\"batch_dflash2\"}} {bdf_d}\n\
+             loopy_spec_draft_tokens_total{{model=\"{m}\",backend=\"{b}\",mode=\"batch_mtp\"}} {mtp_d}\n\
+             # HELP loopy_spec_accepted_tokens_total Total speculative draft tokens accepted.\n\
+             # TYPE loopy_spec_accepted_tokens_total counter\n\
+             loopy_spec_accepted_tokens_total{{model=\"{m}\",backend=\"{b}\",mode=\"dflash2\"}} {df_a}\n\
+             loopy_spec_accepted_tokens_total{{model=\"{m}\",backend=\"{b}\",mode=\"batch_dflash2\"}} {bdf_a}\n\
+             loopy_spec_accepted_tokens_total{{model=\"{m}\",backend=\"{b}\",mode=\"batch_mtp\"}} {mtp_a}\n\
+             # HELP loopy_spec_acceptance_rate Speculative draft token acceptance ratio.\n\
+             # TYPE loopy_spec_acceptance_rate gauge\n\
+             loopy_spec_acceptance_rate{{model=\"{m}\",backend=\"{b}\",mode=\"dflash2\"}} {:.4}\n\
+             loopy_spec_acceptance_rate{{model=\"{m}\",backend=\"{b}\",mode=\"batch_dflash2\"}} {:.4}\n\
+             loopy_spec_acceptance_rate{{model=\"{m}\",backend=\"{b}\",mode=\"batch_mtp\"}} {:.4}\n\
+             # HELP loopy_adaptive_mtp_bypasses_total Decode steps where Adaptive Batch MTP bypassed to CUDA-graphed step_batch.\n\
+             # TYPE loopy_adaptive_mtp_bypasses_total counter\n\
+             loopy_adaptive_mtp_bypasses_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_prefill_chunks_total Total interleaved prefill chunks executed.\n\
+             # TYPE loopy_prefill_chunks_total counter\n\
+             loopy_prefill_chunks_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_active_prefilling_slots Slots currently undergoing interleaved chunked prefill.\n\
+             # TYPE loopy_active_prefilling_slots gauge\n\
+             loopy_active_prefilling_slots{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_structured_requests_total Total JSON Schema / grammar-constrained requests served.\n\
+             # TYPE loopy_structured_requests_total counter\n\
+             loopy_structured_requests_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_grammar_jump_tokens_total Total deterministic FSM jump-forward tokens accepted.\n\
+             # TYPE loopy_grammar_jump_tokens_total counter\n\
+             loopy_grammar_jump_tokens_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
              # HELP loopy_uptime_seconds Server uptime in seconds.\n\
              # TYPE loopy_uptime_seconds gauge\n\
              loopy_uptime_seconds {}\n",
@@ -282,8 +468,72 @@ impl ServerMetrics {
             self.host_kv_max_pages.load(Ordering::Relaxed),
             self.host_kv_evicted_pages.load(Ordering::Relaxed),
             self.host_kv_promoted_pages.load(Ordering::Relaxed),
+            self.pc_vram_hits.load(Ordering::Relaxed),
+            self.pc_host_hits.load(Ordering::Relaxed),
+            self.pc_nvme_hits.load(Ordering::Relaxed),
+            self.pc_misses.load(Ordering::Relaxed),
+            self.pc_saved_tokens.load(Ordering::Relaxed),
+            self.pc_vram_entries.load(Ordering::Relaxed),
+            self.pc_host_entries.load(Ordering::Relaxed),
+            self.pc_nvme_entries.load(Ordering::Relaxed),
+            self.nvme_kv_bytes.load(Ordering::Relaxed),
+            self.nvme_kv_evictions.load(Ordering::Relaxed),
+            self.nvme_kv_promotions.load(Ordering::Relaxed),
+            rate(df_a, df_d),
+            rate(bdf_a, bdf_d),
+            rate(mtp_a, mtp_d),
+            self.adaptive_mtp_bypasses.load(Ordering::Relaxed),
+            self.prefill_chunks_total.load(Ordering::Relaxed),
+            self.active_prefilling_slots.load(Ordering::Relaxed),
+            self.structured_requests_total.load(Ordering::Relaxed),
+            self.grammar_jump_tokens_total.load(Ordering::Relaxed),
             self.uptime_secs(),
-        )
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP loopy_ttft_seconds Time to first token distribution in seconds.\n\
+             # TYPE loopy_ttft_seconds histogram"
+        );
+        for (i, &le) in TTFT_BUCKETS_SEC.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "loopy_ttft_seconds_bucket{{model=\"{m}\",backend=\"{b}\",le=\"{le}\"}} {}",
+                self.ttft_buckets[i].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "loopy_ttft_seconds_bucket{{model=\"{m}\",backend=\"{b}\",le=\"+Inf\"}} {}\n\
+             loopy_ttft_seconds_sum{{model=\"{m}\",backend=\"{b}\"}} {:.6}\n\
+             loopy_ttft_seconds_count{{model=\"{m}\",backend=\"{b}\"}} {}",
+            self.ttft_buckets[TTFT_BUCKETS_SEC.len()].load(Ordering::Relaxed),
+            self.total_ttft_us.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.ttft_samples.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP loopy_tpot_seconds Time per output token distribution in seconds.\n\
+             # TYPE loopy_tpot_seconds histogram"
+        );
+        for (i, &le) in TPOT_BUCKETS_SEC.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "loopy_tpot_seconds_bucket{{model=\"{m}\",backend=\"{b}\",le=\"{le}\"}} {}",
+                self.tpot_buckets[i].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "loopy_tpot_seconds_bucket{{model=\"{m}\",backend=\"{b}\",le=\"+Inf\"}} {}\n\
+             loopy_tpot_seconds_sum{{model=\"{m}\",backend=\"{b}\"}} {:.6}\n\
+             loopy_tpot_seconds_count{{model=\"{m}\",backend=\"{b}\"}} {}",
+            self.tpot_buckets[TPOT_BUCKETS_SEC.len()].load(Ordering::Relaxed),
+            self.total_tpot_us.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.tpot_samples.load(Ordering::Relaxed),
+        );
+        out
     }
 }
 
@@ -889,6 +1139,15 @@ struct ActiveQwen4Slot<'a> {
 
 #[cfg(not(target_os = "macos"))]
 enum ActiveQwen4SlotState<'a> {
+    Prefilling {
+        job: InferenceJob,
+        guard: ActiveMetricGuard,
+        t_req: Instant,
+        sampler: Sampler,
+        vis_spans: Vec<Qwen4ImageSpan>,
+        cache_key: Option<Vec<u32>>,
+        cursor: usize,
+    },
     Chat {
         tx: UnboundedSender<StreamEvent>,
         prompt_tokens: usize,
@@ -1073,9 +1332,11 @@ pub fn spawn_qwen4_hybrid_worker(
                 }
             }
 
-            let needs_batch_feature = pending
-                .front()
-                .is_some_and(|j| j.decision.is_some() || j.grammar.is_some());
+            // Keep C=1 JSON-Schema / grammar requests on the ultra-fast CudaQwen4Engine + DFlash2
+            // Joint FSM speculative fast path whenever DFlash2 is loaded!
+            let needs_batch_feature = pending.front().is_some_and(|j| {
+                j.decision.is_some() || (j.grammar.is_some() && dflash.is_none())
+            });
             let always_batch = std::env::var("LOOPY_QWEN4_ALWAYS_BATCH")
                 .is_ok_and(|v| v.trim() == "1");
             let use_batch =
@@ -1084,12 +1345,14 @@ pub fn spawn_qwen4_hybrid_worker(
                 if let Some(ref mut b_eng) = batch_engine {
                     run_qwen4_batch_drain(
                         b_eng,
+                        &mut dflash,
                         &mut vision,
                         &mut audio,
                         &mut pending,
                         &rx,
                         &tokenizer,
                         &eog_ids,
+                        &runtime_opts,
                         &metrics,
                     );
                 }
@@ -1190,41 +1453,99 @@ fn run_qwen4_single_job(
     let mut stop_buf = StopBuffer::new(job.stop_sequences.clone());
     let mut stopped_early: Option<String> = None;
     let mut emitted_tokens = 0usize;
+    let mut grammar = job.grammar;
+    if grammar.is_some() {
+        metrics
+            .structured_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    let mut jump_tokens_saved = 0usize;
 
-    let res = qwen4_generate_with_vision(
-        engine,
-        dflash,
-        last_dflash,
-        &job.prompt_tokens,
-        &vision_spans,
-        &cfg,
-        |toks| {
-            if job.tx.is_closed() || stopped_early.is_some() {
-                return false;
-            }
-            for &tok in toks {
-                if eog_ids.contains(&tok) {
-                    continue;
+    let res = if let Some(ref mut g_sess) = grammar {
+        let mut hook = JsonGrammarSpecHook::new(g_sess);
+        let r = qwen4_generate_with_vision_and_grammar(
+            engine,
+            dflash,
+            last_dflash,
+            &job.prompt_tokens,
+            &vision_spans,
+            &cfg,
+            Some(&mut hook),
+            |toks| {
+                if job.tx.is_closed() || stopped_early.is_some() {
+                    return false;
                 }
-                emitted_tokens += 1;
-                let piece = decoder.push(tok);
-                if !piece.is_empty() {
-                    let (emit, hit) = stop_buf.push(&piece);
-                    if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
-                        return false;
+                for &tok in toks {
+                    if eog_ids.contains(&tok) {
+                        continue;
                     }
-                    if let Some(matched) = hit {
-                        stopped_early = Some(matched);
-                        return false;
+                    emitted_tokens += 1;
+                    let piece = decoder.push(tok);
+                    if !piece.is_empty() {
+                        let (emit, hit) = stop_buf.push(&piece);
+                        if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
+                            return false;
+                        }
+                        if let Some(matched) = hit {
+                            stopped_early = Some(matched);
+                            return false;
+                        }
                     }
                 }
-            }
-            !job.tx.is_closed()
-        },
-    );
+                !job.tx.is_closed()
+            },
+        );
+        jump_tokens_saved = hook.jump_tokens;
+        r
+    } else {
+        qwen4_generate_with_vision(
+            engine,
+            dflash,
+            last_dflash,
+            &job.prompt_tokens,
+            &vision_spans,
+            &cfg,
+            |toks| {
+                if job.tx.is_closed() || stopped_early.is_some() {
+                    return false;
+                }
+                for &tok in toks {
+                    if eog_ids.contains(&tok) {
+                        continue;
+                    }
+                    emitted_tokens += 1;
+                    let piece = decoder.push(tok);
+                    if !piece.is_empty() {
+                        let (emit, hit) = stop_buf.push(&piece);
+                        if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
+                            return false;
+                        }
+                        if let Some(matched) = hit {
+                            stopped_early = Some(matched);
+                            return false;
+                        }
+                    }
+                }
+                !job.tx.is_closed()
+            },
+        )
+    };
+    if jump_tokens_saved > 0 {
+        metrics
+            .grammar_jump_tokens_total
+            .fetch_add(jump_tokens_saved as u64, Ordering::Relaxed);
+    }
 
     match res {
         Ok(out) => {
+            if out.spec_stats.drafted > 0 {
+                metrics
+                    .spec_dflash2_drafted
+                    .fetch_add(out.spec_stats.drafted as u64, Ordering::Relaxed);
+                metrics
+                    .spec_dflash2_accepted
+                    .fetch_add(out.spec_stats.accepted as u64, Ordering::Relaxed);
+            }
             if stopped_early.is_none() && !job.tx.is_closed() {
                 let tail = decoder.finish();
                 if !tail.is_empty() {
@@ -1272,17 +1593,47 @@ fn run_qwen4_single_job(
 #[allow(clippy::too_many_arguments)]
 fn run_qwen4_batch_drain(
     engine: &mut BatchQwen4Engine,
+    dflash: &mut Option<CudaQwen4DFlash2Drafter>,
     vision: &mut Option<CudaQwen4Vision>,
     audio: &mut Option<CudaQwen4Audio>,
     pending: &mut VecDeque<InferenceJob>,
     rx: &mpsc::Receiver<InferenceJob>,
     tokenizer: &Tokenizer,
     eog_ids: &[u32],
+    runtime_opts: &RuntimeOpts,
     metrics: &Arc<ServerMetrics>,
 ) {
     let max_batch = engine.max_batch();
     let max_ctx = engine.max_ctx();
+    let chunk_prefill_budget = runtime_opts.resolved_chunk_prefill();
+    let batch_dflash_on = dflash.is_some()
+        && std::env::var("LOOPY_QWEN4_BATCH_DFLASH")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
     let mut slots: Vec<Option<ActiveQwen4SlotState<'_>>> = (0..max_batch).map(|_| None).collect();
+
+    let sync_qwen4_telemetry = |eng: &BatchQwen4Engine, m: &ServerMetrics| {
+        let pc = eng.prefix_cache_telemetry();
+        m.update_qwen4_prefix_cache(
+            pc.vram_entries,
+            pc.host_entries,
+            pc.nvme_entries,
+            pc.vram_hits,
+            pc.host_hits,
+            pc.nvme_hits,
+            pc.misses,
+            pc.saved_prefill_tokens,
+            pc.host_used_pages,
+            pc.host_max_pages,
+            pc.host_evictions,
+            pc.host_promotions,
+            pc.nvme_used_bytes,
+            pc.nvme_evictions,
+            pc.nvme_promotions,
+        );
+        let (md, ma, _, mb) = eng.batch_mtp_telemetry();
+        m.update_batch_mtp_telemetry(md, ma, mb);
+    };
 
     loop {
         while let Ok(job) = rx.try_recv() {
@@ -1516,6 +1867,10 @@ fn run_qwen4_batch_drain(
             .unwrap_or(true)
             && !std::env::var("LOOPY_QWEN4_BATCH_EXACT").is_ok_and(|v| v.trim() == "1");
 
+        let any_active_decoding = slots
+            .iter()
+            .any(|s| matches!(s, Some(ActiveQwen4SlotState::Chat { .. } | ActiveQwen4SlotState::Cascade { .. })));
+
         if !chat_admitted.is_empty() {
             // Skip ViT encoding for any media span already covered by a Multimodal Radix Prefix Cache hit!
             let media_groups_owned: Vec<Vec<Qwen4RawMedia>> = chat_admitted
@@ -1537,46 +1892,535 @@ fn run_qwen4_batch_drain(
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         let _ = job.tx.send(StreamEvent::Error(msg.clone()));
                         let _ = engine.reset_slot(slot_idx);
+                        if let Some(ref mut df) = dflash {
+                            df.reset_batch_slot(slot_idx);
+                        }
                     }
                     continue;
                 }
             };
 
-            if chat_admitted.len() >= 2 && packed_chat_on {
-                let mut params: Vec<Q4aSampleParam> = Vec::with_capacity(chat_admitted.len());
-                for (_, job, _, _, sampler, _, _, _) in &mut chat_admitted {
-                    let sp = build_q4a_sample_param(
-                        &job.sampling,
-                        if job.sampling.is_greedy() {
-                            0.0
-                        } else {
-                            sampler.next_uniform_f32()
-                        },
-                    );
-                    params.push(sp);
+            // Route long prompts (or any prompt when Batch DFlash2 / interleaved chunked prefill is
+            // active alongside decoding users!) through `ActiveQwen4SlotState::Prefilling` so
+            // Phase B2 advances <= `chunk_prefill_budget` tokens per tick interleaved with Phase C!
+            let mut immediate_admitted = Vec::new();
+            for ((slot_idx, job, guard, t_req, sampler, first_mask, matched, cache_key), vis_spans) in
+                chat_admitted.into_iter().zip(chat_spans.into_iter())
+            {
+                if job.grammar.is_some() {
+                    metrics
+                        .structured_requests_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-                let packed_res = {
-                    let mut reqs: Vec<(usize, &[u32], &[Qwen4ImageSpan], usize)> =
-                        Vec::with_capacity(chat_admitted.len());
-                    let mut masks: Vec<Option<&[u32]>> = Vec::with_capacity(chat_admitted.len());
-                    for ((slot_idx, job, _, _, _, first_mask, matched, _), spans) in
-                        chat_admitted.iter().zip(chat_spans.iter())
-                    {
-                        reqs.push((
-                            *slot_idx,
-                            &job.prompt_tokens[*matched..],
-                            spans.as_slice(),
-                            *matched,
-                        ));
-                        masks.push(first_mask.as_deref().map(Vec::as_slice));
+                if let Some(ref mut df) = dflash {
+                    df.reset_batch_slot(slot_idx);
+                }
+                let rem_len = job.prompt_tokens.len().saturating_sub(matched);
+                let use_chunked = chunk_prefill_budget > 0
+                    && ((any_active_decoding && rem_len > chunk_prefill_budget)
+                        || rem_len > chunk_prefill_budget * 2
+                        || (batch_dflash_on && slot_idx < QWEN4_BATCH_DFLASH_MAX_SLOTS && matched == 0));
+                if use_chunked {
+                    slots[slot_idx] = Some(ActiveQwen4SlotState::Prefilling {
+                        job,
+                        guard,
+                        t_req,
+                        sampler,
+                        vis_spans,
+                        cache_key,
+                        cursor: matched,
+                    });
+                } else {
+                    immediate_admitted.push((
+                        (slot_idx, job, guard, t_req, sampler, first_mask, matched, cache_key),
+                        vis_spans,
+                    ));
+                }
+            }
+
+            if !immediate_admitted.is_empty() {
+                let (mut chat_admitted, chat_spans): (Vec<_>, Vec<_>) =
+                    immediate_admitted.into_iter().unzip();
+                if chat_admitted.len() >= 2 && packed_chat_on {
+                    let mut params: Vec<Q4aSampleParam> = Vec::with_capacity(chat_admitted.len());
+                    for (_, job, _, _, sampler, _, _, _) in &mut chat_admitted {
+                        let sp = build_q4a_sample_param(
+                            &job.sampling,
+                            if job.sampling.is_greedy() {
+                                0.0
+                            } else {
+                                sampler.next_uniform_f32()
+                            },
+                        );
+                        params.push(sp);
                     }
-                    engine.prefill_slots_packed_vision_sampled(&reqs, &params, &masks, 1024)
-                };
-                match packed_res {
-                    Ok(first_toks) => {
-                        for ((slot_idx, mut job, guard, t_req, sampler, _, _, cache_key), first_tok) in
-                            chat_admitted.into_iter().zip(first_toks.into_iter())
+                    let packed_res = {
+                        let mut reqs: Vec<(usize, &[u32], &[Qwen4ImageSpan], usize)> =
+                            Vec::with_capacity(chat_admitted.len());
+                        let mut masks: Vec<Option<&[u32]>> =
+                            Vec::with_capacity(chat_admitted.len());
+                        for ((slot_idx, job, _, _, _, first_mask, matched, _), spans) in
+                            chat_admitted.iter().zip(chat_spans.iter())
                         {
+                            reqs.push((
+                                *slot_idx,
+                                &job.prompt_tokens[*matched..],
+                                spans.as_slice(),
+                                *matched,
+                            ));
+                            masks.push(first_mask.as_deref().map(Vec::as_slice));
+                        }
+                        engine.prefill_slots_packed_vision_sampled(&reqs, &params, &masks, 1024)
+                    };
+                    match packed_res {
+                        Ok(first_toks) => {
+                            for (
+                                (slot_idx, mut job, guard, t_req, sampler, _, _, cache_key),
+                                first_tok,
+                            ) in chat_admitted.into_iter().zip(first_toks.into_iter())
+                            {
+                                let plen = job.prompt_tokens.len();
+                                let vis_end = job
+                                    .qwen4_media
+                                    .iter()
+                                    .map(|m| m.token_offset + m.n_merged)
+                                    .max()
+                                    .unwrap_or(0);
+                                if plen >= 64
+                                    && (vis_end == 0 || plen % 4 == 0 || plen >= vis_end + 4)
+                                {
+                                    let kslice =
+                                        cache_key.as_deref().unwrap_or(&job.prompt_tokens);
+                                    let _ = engine.save_prefix_cache_keyed(
+                                        slot_idx,
+                                        kslice,
+                                        &job.prompt_tokens,
+                                    );
+                                }
+                                let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                                if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
+                                    let reason = if eog_ids.contains(&first_tok) {
+                                        StopReason::Eos
+                                    } else {
+                                        StopReason::Length
+                                    };
+                                    metrics.record_completion(
+                                        job.prompt_tokens.len(),
+                                        0,
+                                        ttft_ms,
+                                        0.0,
+                                    );
+                                    let _ = job.tx.send(StreamEvent::Done {
+                                        finish_reason: reason,
+                                        prompt_tokens: job.prompt_tokens.len(),
+                                        completion_tokens: 0,
+                                        ttft_ms,
+                                        decode_tok_s: 0.0,
+                                        stop_sequence: None,
+                                    });
+                                    let _ = engine.reset_slot(slot_idx);
+                                    continue;
+                                }
+
+                                if let Some(ref mut g) = job.grammar {
+                                    g.advance_token(first_tok);
+                                }
+
+                                let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+                                let mut stop_buf = StopBuffer::new(job.stop_sequences);
+                                let piece = decoder.push(first_tok);
+                                let mut stopped: Option<String> = None;
+                                if !piece.is_empty() {
+                                    let (emit, hit) = stop_buf.push(&piece);
+                                    if !emit.is_empty() {
+                                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                                    }
+                                    stopped = hit;
+                                }
+
+                                if job.max_tokens <= 1 || stopped.is_some() {
+                                    let stopped = finish_stream_text(
+                                        &job.tx,
+                                        &mut decoder,
+                                        &mut stop_buf,
+                                        stopped,
+                                    );
+                                    let reason = if stopped.is_some() {
+                                        StopReason::Stop
+                                    } else {
+                                        StopReason::Length
+                                    };
+                                    metrics.record_completion(
+                                        job.prompt_tokens.len(),
+                                        1,
+                                        ttft_ms,
+                                        0.0,
+                                    );
+                                    let _ = job.tx.send(StreamEvent::Done {
+                                        finish_reason: reason,
+                                        prompt_tokens: job.prompt_tokens.len(),
+                                        completion_tokens: 1,
+                                        ttft_ms,
+                                        decode_tok_s: 0.0,
+                                        stop_sequence: stopped,
+                                    });
+                                    let _ = engine.reset_slot(slot_idx);
+                                    continue;
+                                }
+
+                                slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
+                                    tx: job.tx,
+                                    prompt_tokens: job.prompt_tokens.len(),
+                                    max_tokens: job.max_tokens,
+                                    sampling: job.sampling,
+                                    sampler,
+                                    grammar: job.grammar,
+                                    generated_tokens: vec![first_tok],
+                                    next_tok: first_tok,
+                                    emitted: 1,
+                                    decoder,
+                                    stop_buf,
+                                    ttft_ms,
+                                    decode_start: Instant::now(),
+                                    _guard: guard,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for (slot_idx, job, _, _, _, _, _, _) in chat_admitted {
+                                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                let _ = job.tx.send(StreamEvent::Error(msg.clone()));
+                                let _ = engine.reset_slot(slot_idx);
+                            }
+                        }
+                    }
+                } else {
+                    for (
+                        (
+                            slot_idx,
+                            mut job,
+                            guard,
+                            t_req,
+                            mut sampler,
+                            first_mask,
+                            matched,
+                            cache_key,
+                        ),
+                        vis_spans,
+                    ) in chat_admitted.into_iter().zip(chat_spans.into_iter())
+                    {
+                        let suffix = &job.prompt_tokens[matched..];
+                        let prefill_res = if !job.sampling.is_greedy() || first_mask.is_some() {
+                            let sp = build_q4a_sample_param(
+                                &job.sampling,
+                                if job.sampling.is_greedy() {
+                                    0.0
+                                } else {
+                                    sampler.next_uniform_f32()
+                                },
+                            );
+                            if vis_spans.is_empty() {
+                                engine.prefill_slot_sampled_at(
+                                    slot_idx,
+                                    suffix,
+                                    matched,
+                                    1024,
+                                    sp,
+                                    first_mask.as_deref().map(Vec::as_slice),
+                                    &[],
+                                )
+                            } else {
+                                engine.prefill_slot_vision_sampled_at(
+                                    slot_idx,
+                                    suffix,
+                                    &vis_spans,
+                                    matched,
+                                    1024,
+                                    sp,
+                                    first_mask.as_deref().map(Vec::as_slice),
+                                    &[],
+                                )
+                            }
+                        } else if vis_spans.is_empty() {
+                            engine.prefill_slot_at(
+                                slot_idx,
+                                suffix,
+                                matched,
+                                1024,
+                                SamplingMode::Greedy,
+                            )
+                        } else {
+                            engine.prefill_slot_vision_at(
+                                slot_idx,
+                                suffix,
+                                &vis_spans,
+                                matched,
+                                1024,
+                                SamplingMode::Greedy,
+                            )
+                        };
+
+                        match prefill_res {
+                            Ok(out) => {
+                                let plen = job.prompt_tokens.len();
+                                let vis_end = job
+                                    .qwen4_media
+                                    .iter()
+                                    .map(|m| m.token_offset + m.n_merged)
+                                    .max()
+                                    .unwrap_or(0);
+                                if plen >= 64
+                                    && (vis_end == 0 || plen % 4 == 0 || plen >= vis_end + 4)
+                                {
+                                    let kslice =
+                                        cache_key.as_deref().unwrap_or(&job.prompt_tokens);
+                                    let _ = engine.save_prefix_cache_keyed(
+                                        slot_idx,
+                                        kslice,
+                                        &job.prompt_tokens,
+                                    );
+                                }
+                                let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                                let first_tok = out.next_token_id;
+
+                                if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
+                                    let reason = if eog_ids.contains(&first_tok) {
+                                        StopReason::Eos
+                                    } else {
+                                        StopReason::Length
+                                    };
+                                    metrics.record_completion(
+                                        job.prompt_tokens.len(),
+                                        0,
+                                        ttft_ms,
+                                        0.0,
+                                    );
+                                    let _ = job.tx.send(StreamEvent::Done {
+                                        finish_reason: reason,
+                                        prompt_tokens: job.prompt_tokens.len(),
+                                        completion_tokens: 0,
+                                        ttft_ms,
+                                        decode_tok_s: 0.0,
+                                        stop_sequence: None,
+                                    });
+                                    let _ = engine.reset_slot(slot_idx);
+                                    continue;
+                                }
+
+                                if let Some(ref mut g) = job.grammar {
+                                    g.advance_token(first_tok);
+                                }
+
+                                let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+                                let mut stop_buf = StopBuffer::new(job.stop_sequences);
+                                let piece = decoder.push(first_tok);
+                                let mut stopped: Option<String> = None;
+                                if !piece.is_empty() {
+                                    let (emit, hit) = stop_buf.push(&piece);
+                                    if !emit.is_empty() {
+                                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                                    }
+                                    stopped = hit;
+                                }
+
+                                if job.max_tokens <= 1 || stopped.is_some() {
+                                    let stopped = finish_stream_text(
+                                        &job.tx,
+                                        &mut decoder,
+                                        &mut stop_buf,
+                                        stopped,
+                                    );
+                                    let reason = if stopped.is_some() {
+                                        StopReason::Stop
+                                    } else {
+                                        StopReason::Length
+                                    };
+                                    metrics.record_completion(
+                                        job.prompt_tokens.len(),
+                                        1,
+                                        ttft_ms,
+                                        0.0,
+                                    );
+                                    let _ = job.tx.send(StreamEvent::Done {
+                                        finish_reason: reason,
+                                        prompt_tokens: job.prompt_tokens.len(),
+                                        completion_tokens: 1,
+                                        ttft_ms,
+                                        decode_tok_s: 0.0,
+                                        stop_sequence: stopped,
+                                    });
+                                    let _ = engine.reset_slot(slot_idx);
+                                    continue;
+                                }
+
+                                slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
+                                    tx: job.tx,
+                                    prompt_tokens: job.prompt_tokens.len(),
+                                    max_tokens: job.max_tokens,
+                                    sampling: job.sampling,
+                                    sampler,
+                                    grammar: job.grammar,
+                                    generated_tokens: vec![first_tok],
+                                    next_tok: first_tok,
+                                    emitted: 1,
+                                    decoder,
+                                    stop_buf,
+                                    ttft_ms,
+                                    decode_start: Instant::now(),
+                                    _guard: guard,
+                                });
+                            }
+                            Err(err) => {
+                                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+                                let _ = engine.reset_slot(slot_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Phase B2: Interleaved Chunked Prefill Step (`<= chunk_prefill_budget` tokens/tick) ----
+        let prefill_indices: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s, Some(ActiveQwen4SlotState::Prefilling { .. })).then_some(i))
+            .collect();
+        metrics
+            .active_prefilling_slots
+            .store(prefill_indices.len(), Ordering::Relaxed);
+        if !prefill_indices.is_empty() {
+            let eff_budget = chunk_prefill_budget.max(64);
+            let mut budget_rem = eff_budget;
+            let mut chunk_items: Vec<(usize, usize, usize, bool, Q4aSampleParam, Option<Arc<Vec<u32>>>)> =
+                Vec::new();
+            for &slot_idx in &prefill_indices {
+                if budget_rem == 0 {
+                    break;
+                }
+                if let Some(ActiveQwen4SlotState::Prefilling {
+                    job,
+                    sampler,
+                    cursor,
+                    ..
+                }) = slots[slot_idx].as_mut()
+                {
+                    if job.tx.is_closed() {
+                        slots[slot_idx] = None;
+                        let _ = engine.reset_slot(slot_idx);
+                        if let Some(ref mut df) = dflash {
+                            df.reset_batch_slot(slot_idx);
+                        }
+                        continue;
+                    }
+                    let rem = job.prompt_tokens.len().saturating_sub(*cursor);
+                    if rem == 0 {
+                        continue;
+                    }
+                    let take = rem.min(budget_rem);
+                    let is_final = *cursor + take == job.prompt_tokens.len();
+                    let sp = if is_final {
+                        build_q4a_sample_param(
+                            &job.sampling,
+                            if job.sampling.is_greedy() {
+                                0.0
+                            } else {
+                                sampler.next_uniform_f32()
+                            },
+                        )
+                    } else {
+                        Q4aSampleParam::default()
+                    };
+                    let m_arc = if is_final {
+                        job.grammar.as_ref().and_then(|g| g.current_mask())
+                    } else {
+                        None
+                    };
+                    chunk_items.push((slot_idx, *cursor, take, is_final, sp, m_arc));
+                    budget_rem = budget_rem.saturating_sub(take);
+                }
+            }
+
+            if !chunk_items.is_empty() {
+                let chunk_res = {
+                    let mut reqs: Vec<(usize, &[u32], &[Qwen4ImageSpan], usize, bool)> =
+                        Vec::with_capacity(chunk_items.len());
+                    let mut params: Vec<Q4aSampleParam> = Vec::with_capacity(chunk_items.len());
+                    let mut masks: Vec<Option<&[u32]>> = Vec::with_capacity(chunk_items.len());
+                    for (slot_idx, start_pos, take, is_final, sp, m_arc) in &chunk_items {
+                        if let Some(ActiveQwen4SlotState::Prefilling { job, vis_spans, .. }) =
+                            slots[*slot_idx].as_ref()
+                        {
+                            reqs.push((
+                                *slot_idx,
+                                &job.prompt_tokens[*start_pos..*start_pos + *take],
+                                vis_spans.as_slice(),
+                                *start_pos,
+                                *is_final,
+                            ));
+                            params.push(*sp);
+                            masks.push(m_arc.as_deref().map(Vec::as_slice));
+                        }
+                    }
+                    engine.prefill_slots_chunk_step(&reqs, &params, &masks)
+                };
+                metrics.prefill_chunks_total.fetch_add(1, Ordering::Relaxed);
+                match chunk_res {
+                    Ok(chunk_outs) => {
+                        // Prime Batch DFlash2 per-slot KV ring directly from this chunk's captured taps!
+                        if batch_dflash_on {
+                            if let (Some(ref mut df), Ok(taps)) =
+                                (dflash.as_mut(), engine.dflash_tap_ptrs())
+                            {
+                                for ((slot_idx, start_pos, _, _, _, _), &(_, _, tap_off, take)) in
+                                    chunk_items.iter().zip(chunk_outs.iter())
+                                {
+                                    if *slot_idx < QWEN4_BATCH_DFLASH_MAX_SLOTS {
+                                        if let Some(ActiveQwen4SlotState::Prefilling { job, .. }) =
+                                            slots[*slot_idx].as_ref()
+                                        {
+                                            df.note_tokens(
+                                                &job.prompt_tokens[*start_pos..*start_pos + take],
+                                            );
+                                        }
+                                        let _ = df.inject_batch_slot(
+                                            engine.stream(),
+                                            *slot_idx,
+                                            &taps,
+                                            tap_off,
+                                            *start_pos,
+                                            take,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        for ((slot_idx, start_pos, take, is_final, _, _), (_, first_tok_opt, _, _)) in
+                            chunk_items.into_iter().zip(chunk_outs.into_iter())
+                        {
+                            if !is_final {
+                                if let Some(ActiveQwen4SlotState::Prefilling { cursor, .. }) =
+                                    slots[slot_idx].as_mut()
+                                {
+                                    *cursor = start_pos + take;
+                                }
+                                continue;
+                            }
+                            let Some(ActiveQwen4SlotState::Prefilling {
+                                mut job,
+                                guard,
+                                t_req,
+                                sampler,
+                                cache_key,
+                                ..
+                            }) = slots[slot_idx].take()
+                            else {
+                                continue;
+                            };
+                            let first_tok = first_tok_opt.unwrap_or(0);
                             let plen = job.prompt_tokens.len();
                             let vis_end = job
                                 .qwen4_media
@@ -1609,13 +2453,17 @@ fn run_qwen4_batch_drain(
                                     stop_sequence: None,
                                 });
                                 let _ = engine.reset_slot(slot_idx);
+                                if let Some(ref mut df) = dflash {
+                                    df.reset_batch_slot(slot_idx);
+                                }
                                 continue;
                             }
-
                             if let Some(ref mut g) = job.grammar {
                                 g.advance_token(first_tok);
                             }
-
+                            if let Some(ref mut df) = dflash {
+                                df.note_tokens(&[first_tok]);
+                            }
                             let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
                             let mut stop_buf = StopBuffer::new(job.stop_sequences);
                             let piece = decoder.push(first_tok);
@@ -1627,10 +2475,13 @@ fn run_qwen4_batch_drain(
                                 }
                                 stopped = hit;
                             }
-
                             if job.max_tokens <= 1 || stopped.is_some() {
-                                let stopped =
-                                    finish_stream_text(&job.tx, &mut decoder, &mut stop_buf, stopped);
+                                let stopped = finish_stream_text(
+                                    &job.tx,
+                                    &mut decoder,
+                                    &mut stop_buf,
+                                    stopped,
+                                );
                                 let reason = if stopped.is_some() {
                                     StopReason::Stop
                                 } else {
@@ -1646,9 +2497,11 @@ fn run_qwen4_batch_drain(
                                     stop_sequence: stopped,
                                 });
                                 let _ = engine.reset_slot(slot_idx);
+                                if let Some(ref mut df) = dflash {
+                                    df.reset_batch_slot(slot_idx);
+                                }
                                 continue;
                             }
-
                             slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
                                 tx: job.tx,
                                 prompt_tokens: job.prompt_tokens.len(),
@@ -1669,175 +2522,34 @@ fn run_qwen4_batch_drain(
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        for (slot_idx, job, _, _, _, _, _, _) in chat_admitted {
-                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                            let _ = job.tx.send(StreamEvent::Error(msg.clone()));
+                        for (slot_idx, _, _, _, _, _) in chunk_items {
+                            if let Some(ActiveQwen4SlotState::Prefilling { job, .. }) =
+                                slots[slot_idx].take()
+                            {
+                                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                let _ = job.tx.send(StreamEvent::Error(msg.clone()));
+                            }
                             let _ = engine.reset_slot(slot_idx);
-                        }
-                    }
-                }
-            } else {
-                for (
-                    (slot_idx, mut job, guard, t_req, mut sampler, first_mask, matched, cache_key),
-                    vis_spans,
-                ) in chat_admitted.into_iter().zip(chat_spans.into_iter())
-                {
-                    let suffix = &job.prompt_tokens[matched..];
-                    let prefill_res = if !job.sampling.is_greedy() || first_mask.is_some() {
-                        let sp = build_q4a_sample_param(
-                            &job.sampling,
-                            if job.sampling.is_greedy() {
-                                0.0
-                            } else {
-                                sampler.next_uniform_f32()
-                            },
-                        );
-                        if vis_spans.is_empty() {
-                            engine.prefill_slot_sampled_at(
-                                slot_idx,
-                                suffix,
-                                matched,
-                                1024,
-                                sp,
-                                first_mask.as_deref().map(Vec::as_slice),
-                                &[],
-                            )
-                        } else {
-                            engine.prefill_slot_vision_sampled_at(
-                                slot_idx,
-                                suffix,
-                                &vis_spans,
-                                matched,
-                                1024,
-                                sp,
-                                first_mask.as_deref().map(Vec::as_slice),
-                                &[],
-                            )
-                        }
-                    } else if vis_spans.is_empty() {
-                        engine.prefill_slot_at(slot_idx, suffix, matched, 1024, SamplingMode::Greedy)
-                    } else {
-                        engine.prefill_slot_vision_at(
-                            slot_idx,
-                            suffix,
-                            &vis_spans,
-                            matched,
-                            1024,
-                            SamplingMode::Greedy,
-                        )
-                    };
-
-                    match prefill_res {
-                        Ok(out) => {
-                            let plen = job.prompt_tokens.len();
-                            let vis_end = job
-                                .qwen4_media
-                                .iter()
-                                .map(|m| m.token_offset + m.n_merged)
-                                .max()
-                                .unwrap_or(0);
-                            if plen >= 64 && (vis_end == 0 || plen % 4 == 0 || plen >= vis_end + 4) {
-                                let kslice = cache_key.as_deref().unwrap_or(&job.prompt_tokens);
-                                let _ = engine.save_prefix_cache_keyed(
-                                    slot_idx,
-                                    kslice,
-                                    &job.prompt_tokens,
-                                );
+                            if let Some(ref mut df) = dflash {
+                                df.reset_batch_slot(slot_idx);
                             }
-                            let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
-                            let first_tok = out.next_token_id;
-
-                            if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
-                                let reason = if eog_ids.contains(&first_tok) {
-                                    StopReason::Eos
-                                } else {
-                                    StopReason::Length
-                                };
-                                metrics.record_completion(job.prompt_tokens.len(), 0, ttft_ms, 0.0);
-                                let _ = job.tx.send(StreamEvent::Done {
-                                    finish_reason: reason,
-                                    prompt_tokens: job.prompt_tokens.len(),
-                                    completion_tokens: 0,
-                                    ttft_ms,
-                                    decode_tok_s: 0.0,
-                                    stop_sequence: None,
-                                });
-                                let _ = engine.reset_slot(slot_idx);
-                                continue;
-                            }
-
-                            if let Some(ref mut g) = job.grammar {
-                                g.advance_token(first_tok);
-                            }
-
-                            let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
-                            let mut stop_buf = StopBuffer::new(job.stop_sequences);
-                            let piece = decoder.push(first_tok);
-                            let mut stopped: Option<String> = None;
-                            if !piece.is_empty() {
-                                let (emit, hit) = stop_buf.push(&piece);
-                                if !emit.is_empty() {
-                                    let _ = job.tx.send(StreamEvent::Delta(emit));
-                                }
-                                stopped = hit;
-                            }
-
-                            if job.max_tokens <= 1 || stopped.is_some() {
-                                let stopped =
-                                    finish_stream_text(&job.tx, &mut decoder, &mut stop_buf, stopped);
-                                let reason = if stopped.is_some() {
-                                    StopReason::Stop
-                                } else {
-                                    StopReason::Length
-                                };
-                                metrics.record_completion(job.prompt_tokens.len(), 1, ttft_ms, 0.0);
-                                let _ = job.tx.send(StreamEvent::Done {
-                                    finish_reason: reason,
-                                    prompt_tokens: job.prompt_tokens.len(),
-                                    completion_tokens: 1,
-                                    ttft_ms,
-                                    decode_tok_s: 0.0,
-                                    stop_sequence: stopped,
-                                });
-                                let _ = engine.reset_slot(slot_idx);
-                                continue;
-                            }
-
-                            slots[slot_idx] = Some(ActiveQwen4SlotState::Chat {
-                                tx: job.tx,
-                                prompt_tokens: job.prompt_tokens.len(),
-                                max_tokens: job.max_tokens,
-                                sampling: job.sampling,
-                                sampler,
-                                grammar: job.grammar,
-                                generated_tokens: vec![first_tok],
-                                next_tok: first_tok,
-                                emitted: 1,
-                                decoder,
-                                stop_buf,
-                                ttft_ms,
-                                decode_start: Instant::now(),
-                                _guard: guard,
-                            });
-                        }
-                        Err(err) => {
-                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                            let _ = job.tx.send(StreamEvent::Error(err.to_string()));
-                            let _ = engine.reset_slot(slot_idx);
                         }
                     }
                 }
             }
         }
 
-        // ---- Phase C: Single CUDA-Graph-captured batched decode step across all active slots ----
+        // ---- Phase C: Speculative (Batch DFlash2 / Adaptive Batch MTP) or CUDA-Graphed Batch Decode ----
         let mut active_pairs: Vec<(usize, u32)> = Vec::with_capacity(max_batch);
         let mut sample_params: Vec<Q4aSampleParam> = Vec::with_capacity(max_batch);
         let mut mask_arcs: Vec<Option<Arc<Vec<u32>>>> = Vec::with_capacity(max_batch);
+        let mut all_greedy = true;
         let mut all_greedy_unmasked = true;
+        let mut all_chat_dflash_ready = batch_dflash_on;
 
         for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
             match slot_opt {
+                Some(ActiveQwen4SlotState::Prefilling { .. }) => {}
                 Some(ActiveQwen4SlotState::Chat {
                     tx,
                     next_tok,
@@ -1849,11 +2561,25 @@ fn run_qwen4_batch_drain(
                     if tx.is_closed() {
                         *slot_opt = None;
                         let _ = engine.reset_slot(slot_idx);
+                        if let Some(ref mut df) = dflash {
+                            df.reset_batch_slot(slot_idx);
+                        }
                         continue;
                     }
                     let mask_arc = grammar.as_ref().and_then(|g| g.current_mask());
-                    if !sampling.is_greedy() || mask_arc.is_some() {
+                    if !sampling.is_greedy() {
+                        all_greedy = false;
                         all_greedy_unmasked = false;
+                        all_chat_dflash_ready = false;
+                    } else if mask_arc.is_some() {
+                        all_greedy_unmasked = false;
+                    }
+                    if slot_idx >= QWEN4_BATCH_DFLASH_MAX_SLOTS
+                        || dflash
+                            .as_ref()
+                            .is_none_or(|df| df.batch_slot_ctx_len(slot_idx) == 0)
+                    {
+                        all_chat_dflash_ready = false;
                     }
                     let rng_u = if sampling.is_greedy() {
                         0.0
@@ -1865,6 +2591,7 @@ fn run_qwen4_batch_drain(
                     mask_arcs.push(mask_arc);
                 }
                 Some(ActiveQwen4SlotState::Cascade { next_tok, .. }) => {
+                    all_chat_dflash_ready = false;
                     active_pairs.push((slot_idx, *next_tok));
                     sample_params.push(Q4aSampleParam::default());
                     mask_arcs.push(None);
@@ -1873,27 +2600,137 @@ fn run_qwen4_batch_drain(
             }
         }
 
+        let any_prefilling = slots
+            .iter()
+            .any(|s| matches!(s, Some(ActiveQwen4SlotState::Prefilling { .. })));
         if active_pairs.is_empty() {
-            if pending.is_empty() {
+            sync_qwen4_telemetry(engine, metrics);
+            if pending.is_empty() && !any_prefilling {
                 break;
             }
             continue;
         }
 
-        let step_tokens: Result<Vec<(usize, Vec<u32>)>, String> =
-            if all_greedy_unmasked && (2..=6).contains(&active_pairs.len()) && engine.can_batch_mtp(&active_pairs) {
-                let k_draft = std::env::var("LOOPY_QWEN4_BATCH_MTP_K")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .unwrap_or_else(|| if active_pairs.len() <= 2 { 2 } else { 1 });
-                engine
-                    .step_batch_mtp(&active_pairs, k_draft)
-                    .map(|o| o.slot_tokens)
-                    .map_err(|e| e.to_string())
+        let n_act = active_pairs.len();
+        let can_batch_dflash = all_chat_dflash_ready
+            && all_greedy
+            && (2..=QWEN4_BATCH_DFLASH_MAX_SLOTS).contains(&n_act);
+
+        let step_tokens: Result<Vec<(usize, Vec<u32>)>, String> = if can_batch_dflash {
+            // Keep n_ver = C * (k + 1) <= 16 so ALL C=2..=4 stay on the bit-exact decode GEMV
+            // + fast argmax path (C=2 k<=7, C=3 k<=4, C=4 k<=3) without crossing the n_tok>16 cliff!
+            let max_k = (16 / n_act)
+                .saturating_sub(1)
+                .min(QWEN4_BATCH_SPEC_MAX_CHECKPOINTS / n_act)
+                .min(7);
+            let mut slot_drafts: Vec<(usize, u32, Vec<u32>)> = Vec::with_capacity(n_act);
+            let mut slot_mask_chains: Vec<Vec<Option<Arc<Vec<u32>>>>> = Vec::with_capacity(n_act);
+            let mut any_mask_chain = false;
+            let mut draft_ok = true;
+            if let Some(ref mut df) = dflash {
+                for &(sl, tok0) in &active_pairs {
+                    let mut raw_drafts = if let Some(Some(ActiveQwen4SlotState::Chat {
+                        grammar: Some(ref g),
+                        ..
+                    })) = slots.get(sl)
+                    {
+                        let forced = g.forced_draft_tokens(max_k);
+                        if !forced.is_empty() {
+                            forced
+                        } else {
+                            match df.draft_batch_slot(engine.stream(), sl, tok0, max_k) {
+                                Ok(d) => d,
+                                Err(_) => {
+                                    draft_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        match df.draft_batch_slot(engine.stream(), sl, tok0, max_k) {
+                            Ok(d) => d,
+                            Err(_) => {
+                                draft_ok = false;
+                                break;
+                            }
+                        }
+                    };
+                    if let Some(Some(ActiveQwen4SlotState::Chat {
+                        grammar: Some(ref g),
+                        ..
+                    })) = slots.get(sl)
+                    {
+                        let (vlen, mchain) = g.prepare_speculative_chain(&raw_drafts);
+                        raw_drafts.truncate(vlen);
+                        if mchain.iter().any(Option::is_some) {
+                            any_mask_chain = true;
+                        }
+                        slot_mask_chains.push(mchain);
+                    } else {
+                        slot_mask_chains.push(Vec::new());
+                    }
+                    slot_drafts.push((sl, tok0, raw_drafts));
+                }
+            } else {
+                draft_ok = false;
+            }
+            let min_k = slot_drafts.iter().map(|s| s.2.len()).min().unwrap_or(0);
+            if draft_ok && min_k >= 1 {
+                for s in &mut slot_drafts {
+                    s.2.truncate(min_k);
+                }
+                let mask_refs_owned: Vec<Vec<Option<&[u32]>>> = if any_mask_chain {
+                    slot_mask_chains
+                        .iter()
+                        .map(|v| {
+                            (0..=min_k)
+                                .map(|j| v.get(j).and_then(|o| o.as_deref().map(Vec::as_slice)))
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mask_arg = any_mask_chain.then_some(mask_refs_owned.as_slice());
+                match engine.step_batch_spec_verify(&slot_drafts, mask_arg) {
+                    Ok(out) => {
+                        metrics
+                            .spec_bdflash2_drafted
+                            .fetch_add(out.total_drafted as u64, Ordering::Relaxed);
+                        metrics
+                            .spec_bdflash2_accepted
+                            .fetch_add(out.total_accepted as u64, Ordering::Relaxed);
+                        if let (Some(ref mut df), Ok(taps)) =
+                            (dflash.as_mut(), engine.dflash_tap_ptrs())
+                        {
+                            for (((sl, toks), &(_, vstart)), &(_, tap_off)) in out
+                                .slot_tokens
+                                .iter()
+                                .zip(out.slot_verify_starts.iter())
+                                .zip(out.slot_tap_offsets.iter())
+                            {
+                                df.note_tokens(toks);
+                                let _ = df.inject_batch_slot(
+                                    engine.stream(),
+                                    *sl,
+                                    &taps,
+                                    tap_off,
+                                    vstart,
+                                    toks.len(),
+                                );
+                            }
+                        }
+                        Ok(out.slot_tokens)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             } else if all_greedy_unmasked {
                 engine
                     .step_batch(&active_pairs)
-                    .map(|o| o.slot_tokens.into_iter().map(|(s, t)| (s, vec![t])).collect())
+                    .map(|o| {
+                        engine.record_plain_batch_step(n_act, o.wall_ms);
+                        o.slot_tokens.into_iter().map(|(s, t)| (s, vec![t])).collect()
+                    })
                     .map_err(|e| e.to_string())
             } else {
                 let mask_refs: Vec<Option<&[u32]>> = mask_arcs
@@ -1913,7 +2750,57 @@ fn run_qwen4_batch_drain(
                     .step_batch_sampled(&active_pairs, &sample_params, &mask_refs, &hists)
                     .map(|o| o.slot_tokens.into_iter().map(|(s, t)| (s, vec![t])).collect())
                     .map_err(|e| e.to_string())
-            };
+            }
+        } else if all_greedy_unmasked
+            && (2..=6).contains(&n_act)
+            && engine.should_use_adaptive_batch_mtp(&active_pairs)
+        {
+            let k_draft = std::env::var("LOOPY_QWEN4_BATCH_MTP_K")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or_else(|| if n_act <= 2 { 2 } else { 1 });
+            match engine.step_batch_mtp(&active_pairs, k_draft) {
+                Ok(o) => {
+                    let emitted_tot: usize = o.slot_tokens.iter().map(|(_, v)| v.len()).sum();
+                    engine.record_mtp_batch_step(
+                        n_act,
+                        emitted_tot,
+                        o.total_drafted,
+                        o.total_accepted,
+                        o.wall_ms,
+                    );
+                    Ok(o.slot_tokens)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else if all_greedy_unmasked {
+            match engine.step_batch(&active_pairs) {
+                Ok(o) => {
+                    engine.record_plain_batch_step(n_act, o.wall_ms);
+                    Ok(o.slot_tokens.into_iter().map(|(s, t)| (s, vec![t])).collect())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            let mask_refs: Vec<Option<&[u32]>> = mask_arcs
+                .iter()
+                .map(|m| m.as_deref().map(Vec::as_slice))
+                .collect();
+            let hists: Vec<&[u32]> = active_pairs
+                .iter()
+                .map(|&(sl, _)| match slots[sl].as_ref() {
+                    Some(ActiveQwen4SlotState::Chat { generated_tokens, .. }) => {
+                        generated_tokens.as_slice()
+                    }
+                    _ => &[][..],
+                })
+                .collect();
+            engine
+                .step_batch_sampled(&active_pairs, &sample_params, &mask_refs, &hists)
+                .map(|o| o.slot_tokens.into_iter().map(|(s, t)| (s, vec![t])).collect())
+                .map_err(|e| e.to_string())
+        };
+        sync_qwen4_telemetry(engine, metrics);
 
         match step_tokens {
             Ok(pairs) => {
@@ -2119,6 +3006,7 @@ fn run_qwen4_batch_drain(
                                     });
                                 }
                             }
+                            Some(ActiveQwen4SlotState::Prefilling { .. }) => break,
                             None => break,
                         }
                     }
@@ -2127,10 +3015,21 @@ fn run_qwen4_batch_drain(
             Err(err) => {
                 for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
                     match slot_opt.take() {
+                        Some(ActiveQwen4SlotState::Prefilling { job, .. }) => {
+                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                            let _ = job.tx.send(StreamEvent::Error(err.clone()));
+                            let _ = engine.reset_slot(slot_idx);
+                            if let Some(ref mut df) = dflash {
+                                df.reset_batch_slot(slot_idx);
+                            }
+                        }
                         Some(ActiveQwen4SlotState::Chat { tx, .. }) => {
                             metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             let _ = tx.send(StreamEvent::Error(err.clone()));
                             let _ = engine.reset_slot(slot_idx);
+                            if let Some(ref mut df) = dflash {
+                                df.reset_batch_slot(slot_idx);
+                            }
                         }
                         Some(ActiveQwen4SlotState::Cascade { spec, .. }) => {
                             metrics.total_errors.fetch_add(1, Ordering::Relaxed);

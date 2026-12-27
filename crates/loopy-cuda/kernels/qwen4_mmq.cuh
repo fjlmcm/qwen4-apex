@@ -54,7 +54,7 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t
 // Each call handles one lane16 in 0..15; 16 calls cover the full chunk. Output element positions
 // mirror the global dequant kernels above, so numerics match the cuBLAS prefill path exactly.
 __device__ __forceinline__ void dequant_chunk_lane(
-    const WDesc& w, size_t row_g, uint32_t n_cols, uint32_t kb, uint32_t lane16, __half* dst
+    const WDesc& w, size_t row_g, uint32_t expert_id, uint32_t n_cols, uint32_t kb, uint32_t lane16, __half* dst
 ) {
     if (w.qtype == LOOPY_QTYPE_Q4_K) {
         const size_t nb = n_cols / 256u;
@@ -131,6 +131,50 @@ __device__ __forceinline__ void dequant_chunk_lane(
             h3.h2 = __hmul2(lop3_unpack_q4_pair_bias(word >> 12), d2);
             *reinterpret_cast<uint4*>(dst + wl * 8u) = make_uint4(h0.u32, h1.u32, h2.u32, h3.u32);
         }
+    } else if (w.qtype == LOOPY_QTYPE_NVFP4) {
+        const size_t subs_per_row = n_cols >> 4;
+        const size_t src_sub = row_g * subs_per_row + static_cast<size_t>(kb) * 16u + lane16;
+        const uint2 q = __ldg(&reinterpret_cast<const uint2*>(w.p0)[src_sub]);
+        const uint8_t sb = __ldg(&reinterpret_cast<const uint8_t*>(w.p1)[src_sub]);
+        const uint32_t c = sb & 0x7Fu;
+        float d_sub = 0.0f;
+        if (c != 0u && c != 0x7Fu) {
+            const uint32_t e = (c >> 3) & 0xFu;
+            const uint32_t m = c & 7u;
+            d_sub = (e == 0u) ? (static_cast<float>(m) * 1.953125e-3f)
+                              : __uint_as_float(((e + 120u) << 23) | (m << 20));
+        }
+        if (w.p2 != nullptr) {
+            d_sub *= __ldg(&reinterpret_cast<const float*>(w.p2)[expert_id]);
+        }
+        const __half2 d2 = __half2half2(__float2half_rn(d_sub));
+        auto unpack_scaled = [&](uint32_t byte8) -> uint32_t {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+            uint32_t h;
+            asm("{\n\t.reg .b8 b;\n\tcvt.u8.u32 b, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, b;\n\t}"
+                : "=r"(h) : "r"(byte8));
+#else
+            const uint32_t sel = (byte8 & 7u) | (byte8 & 0x70u);
+            const uint32_t hb = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+            const uint32_t h = ((hb & 0xFFu) << 8)
+                | ((hb & 0xFF00u) << 16)
+                | ((byte8 & 0x08u) << 12)
+                | ((byte8 & 0x80u) << 24);
+#endif
+            Half2U32 hu;
+            hu.u32 = h;
+            hu.h2 = __hmul2(hu.h2, d2);
+            return hu.u32;
+        };
+        const uint32_t e0 = lane16 * 16u;
+        *reinterpret_cast<uint4*>(dst + e0) = make_uint4(
+            unpack_scaled(q.x & 0xFFu), unpack_scaled((q.x >> 8) & 0xFFu),
+            unpack_scaled((q.x >> 16) & 0xFFu), unpack_scaled((q.x >> 24) & 0xFFu)
+        );
+        *reinterpret_cast<uint4*>(dst + e0 + 8u) = make_uint4(
+            unpack_scaled(q.y & 0xFFu), unpack_scaled((q.y >> 8) & 0xFFu),
+            unpack_scaled((q.y >> 16) & 0xFFu), unpack_scaled((q.y >> 24) & 0xFFu)
+        );
     }
 }
 
@@ -445,7 +489,7 @@ __global__ void __launch_bounds__(THREADS) qwen4_mmq_kernel(
             const WDesc& wd = (MODE == MODE_MOE_GU && lr >= BM / 2u) ? w1 : w0;
             const uint32_t r = (MODE == MODE_MOE_GU) ? (r0 + (lr & (BM / 2u - 1u))) : (r0 + lr);
             if (r < n_rows) {
-                dequant_chunk_lane(wd, expert_row_base + r, n_cols, kb, l16, dst);
+                dequant_chunk_lane(wd, expert_row_base + r, expert, n_cols, kb, l16, dst);
             } else {
                 *reinterpret_cast<uint4*>(dst + l16 * 16u) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(dst + l16 * 16u + 8u) = make_uint4(0u, 0u, 0u, 0u);
@@ -624,7 +668,8 @@ inline bool launch(
 }
 
 inline bool host_qtype_supported(int qt) {
-    return qt == LOOPY_QTYPE_Q4_K || qt == LOOPY_QTYPE_Q6_K || qt == LOOPY_QTYPE_Q8_0 || qt == LOOPY_QTYPE_Q4_0;
+    return qt == LOOPY_QTYPE_Q4_K || qt == LOOPY_QTYPE_Q6_K || qt == LOOPY_QTYPE_Q8_0
+        || qt == LOOPY_QTYPE_Q4_0 || qt == LOOPY_QTYPE_NVFP4;
 }
 
 // out[t, r] = W[r, :] . x_f16[t, :] for quantized W. Returns false if this shape/type is unsupported.

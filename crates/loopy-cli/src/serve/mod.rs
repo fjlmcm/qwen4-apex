@@ -632,7 +632,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         q_kv_bits,
                         force_compact,
                     )?;
-                    let dflash = match args.assistant.as_deref() {
+                    let mut dflash = match args.assistant.as_deref() {
                         Some(ap) if DFlash2Config::is_dflash2_path(ap) => {
                             let mut dopts = Q4DFlashOptions::from_env();
                             if let Some(sl) = args.runtime_opts.draft_shortlist {
@@ -658,12 +658,21 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         dflash.is_some() || single_engine.has_mtp(),
                     )?;
                     let batch_engine = if req_parallel > 1 {
-                        let b_opts = Qwen4BatchOptions::resolve(
+                        let mut b_opts = Qwen4BatchOptions::resolve(
                             weights.device(),
                             args.ctx_size,
                             args.runtime_opts.kv_bits,
                             args.runtime_opts.mega_pool,
                         )?;
+                        if let Some(gb) = args.runtime_opts.kv_host_cache_gb {
+                            b_opts.host_kv_cache_gb = gb.max(0.0);
+                        }
+                        if let Some(ref dir) = args.runtime_opts.kv_cache_dir {
+                            b_opts.nvme_kv_dir = Some(dir.clone());
+                        }
+                        if let Some(gb) = args.runtime_opts.kv_cache_nvme_gb {
+                            b_opts.nvme_kv_gb = gb.max(0.5);
+                        }
                         let mut be = BatchQwen4Engine::from_weights_with_options(
                             Arc::clone(&weights),
                             BatchEngineConfig {
@@ -674,6 +683,18 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                             },
                             b_opts,
                         )?;
+                        let batch_dflash_on = std::env::var("LOOPY_QWEN4_BATCH_DFLASH")
+                            .map(|v| v.trim() != "0")
+                            .unwrap_or(true);
+                        if batch_dflash_on {
+                            if let Some(ref mut df) = dflash {
+                                if let Err(e) = be.enable_dflash_taps(&df.config().capture_layer_ids())
+                                    .and_then(|_| df.ensure_batch_slots(loopy_engine::QWEN4_BATCH_DFLASH_MAX_SLOTS))
+                                {
+                                    eprintln!("[qwen4-apex] batch dflash2 disabled (insufficient VRAM headroom): {e}");
+                                }
+                            }
+                        }
                         be.warmup()?;
                         Some(be)
                     } else {
@@ -687,8 +708,26 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         tokenizer.eog_token_ids(),
                     )));
                     if let Some(ref be) = batch_engine {
+                        let pc = be.prefix_cache_telemetry();
+                        metrics.update_qwen4_prefix_cache(
+                            pc.vram_entries,
+                            pc.host_entries,
+                            pc.nvme_entries,
+                            pc.vram_hits,
+                            pc.host_hits,
+                            pc.nvme_hits,
+                            pc.misses,
+                            pc.saved_prefill_tokens,
+                            pc.host_used_pages,
+                            pc.host_max_pages,
+                            pc.host_evictions,
+                            pc.host_promotions,
+                            pc.nvme_used_bytes,
+                            pc.nvme_evictions,
+                            pc.nvme_promotions,
+                        );
                         eprintln!(
-                            "[qwen4-apex] hybrid runtime ready: tp={}, kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, dflash2={}, vision={}, audio={}",
+                            "[qwen4-apex] hybrid runtime ready: tp={}, kv_bits={}, gdn_bf16={}, physical_kv_tokens={} ({} pages), max_batch={}, ctx_size={}, chunk_prefill={}, host_kv_pages={}, nvme_entries={}, dflash2={}, vision={}, audio={}",
                             weights.tp_size(),
                             be.kv_bits().label(),
                             be.gdn_bf16(),
@@ -696,6 +735,9 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                             be.total_pages(),
                             eff_batch,
                             args.ctx_size,
+                            args.runtime_opts.resolved_chunk_prefill(),
+                            pc.host_max_pages,
+                            pc.nvme_entries,
                             dflash.is_some(),
                             has_vis,
                             has_aud
@@ -1346,7 +1388,17 @@ mod tests {
         assert!(status_resp.contains("200 OK") && status_resp.contains("\"total_requests\":"), "{status_resp}");
 
         let metrics_resp = send_http(addr, "GET", "/metrics", None).await;
-        assert!(metrics_resp.contains("200 OK") && metrics_resp.contains("loopy_requests_total"), "{metrics_resp}");
+        assert!(
+            metrics_resp.contains("200 OK")
+                && metrics_resp.contains("loopy_requests_total")
+                && metrics_resp.contains("loopy_ttft_seconds_bucket")
+                && metrics_resp.contains("loopy_tpot_seconds_bucket")
+                && metrics_resp.contains("loopy_prefix_cache_hits_total")
+                && metrics_resp.contains("loopy_spec_acceptance_rate")
+                && metrics_resp.contains("loopy_prefill_chunks_total")
+                && metrics_resp.contains("loopy_grammar_jump_tokens_total"),
+            "{metrics_resp}"
+        );
 
         server.abort();
     }

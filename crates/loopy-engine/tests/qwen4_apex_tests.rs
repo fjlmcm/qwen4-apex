@@ -186,6 +186,9 @@ fn test_qwen4_apex_batch_c32_paged_kv_gdn_bf16_and_gpu_l2_sampling() {
         max_ctx: 1024,
         gdn_bf16: false,
         prefix_cache_entries: 4,
+        host_kv_cache_gb: 0.0,
+        nvme_kv_dir: None,
+        nvme_kv_gb: 1.0,
     };
     let mut batch_fp16 = BatchQwen4Engine::from_weights_with_options(
         Arc::clone(&weights),
@@ -215,6 +218,9 @@ fn test_qwen4_apex_batch_c32_paged_kv_gdn_bf16_and_gpu_l2_sampling() {
         max_ctx: 1024,
         gdn_bf16: true,
         prefix_cache_entries: 4,
+        host_kv_cache_gb: 0.0,
+        nvme_kv_dir: None,
+        nvme_kv_gb: 1.0,
     };
     let mut batch_bf16 = BatchQwen4Engine::from_weights_with_options(
         Arc::clone(&weights),
@@ -336,6 +342,9 @@ fn test_qwen4_apex_temp_gt_0_lossless_spec_and_decide_prefix_cache() {
         max_ctx: 512,
         gdn_bf16: false,
         prefix_cache_entries: 4,
+        host_kv_cache_gb: 0.0,
+        nvme_kv_dir: None,
+        nvme_kv_gb: 1.0,
     };
     let mut batch = BatchQwen4Engine::from_weights_with_options(
         Arc::clone(&weights),
@@ -446,6 +455,9 @@ fn test_qwen4_apex_wave4_packed_prefill_parity_fp32_and_bf16_gdn() {
             max_ctx: 512,
             gdn_bf16,
             prefix_cache_entries: 4,
+            host_kv_cache_gb: 0.0,
+            nvme_kv_dir: None,
+            nvme_kv_gb: 1.0,
         };
         let mut eng_serial = BatchQwen4Engine::from_weights_with_options(
             Arc::clone(&weights),
@@ -950,6 +962,9 @@ fn test_7_qwen4_mrope_vision_and_multimodal_decide_parity() {
             max_ctx: 256,
             gdn_bf16: false,
             prefix_cache_entries: 8,
+            host_kv_cache_gb: 0.0,
+            nvme_kv_dir: None,
+            nvme_kv_gb: 1.0,
         },
     )
     .expect("batch engine");
@@ -1185,6 +1200,9 @@ fn test_8_wave_b_wy_tc_gdn_and_batch_mtp_parity() {
             max_ctx: 256,
             gdn_bf16: false,
             prefix_cache_entries: 4,
+            host_kv_cache_gb: 0.0,
+            nvme_kv_dir: None,
+            nvme_kv_gb: 1.0,
         },
     )
     .expect("batch fp32");
@@ -1201,6 +1219,9 @@ fn test_8_wave_b_wy_tc_gdn_and_batch_mtp_parity() {
             max_ctx: 256,
             gdn_bf16: true,
             prefix_cache_entries: 4,
+            host_kv_cache_gb: 0.0,
+            nvme_kv_dir: None,
+            nvme_kv_gb: 1.0,
         },
     )
     .expect("batch bf16");
@@ -1362,6 +1383,9 @@ fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
         max_ctx: 256,
         gdn_bf16: false,
         prefix_cache_entries: 4,
+        host_kv_cache_gb: 0.0,
+        nvme_kv_dir: None,
+        nvme_kv_gb: 1.0,
     };
     let mut b1 = BatchQwen4Engine::from_weights_with_options(
         Arc::clone(&w_tp1),
@@ -1568,7 +1592,14 @@ fn test_10_qwen4_nvfp4_routed_moe_and_f8_ple_parity() {
     let pf = eng.prefill(&prompt, SamplingMode::Logits).expect("gpu pf");
     let pf_diff = max_abs_diff(cpu_pf_logits, pf.logits.as_ref().unwrap());
     eprintln!("[test_10] NVFP4 + .scale + F8_E4M3 PLE prefill max_abs_diff = {pf_diff:.6}");
-    assert!(pf_diff < 5e-2, "NVFP4 prefill diverged vs CPU: {pf_diff}");
+    // On Blackwell sm_120a, native `mxf4nvf4` Tensor Core quantizes prefill activations to 4-bit E2M1
+    // (slightly wider tolerance vs F32 activations, while decode n_tok=1 stays < 1e-3!).
+    let pf_tol = if std::env::var("LOOPY_QWEN4_NVFP4_TC").is_ok_and(|v| v.trim() == "0") {
+        5e-2
+    } else {
+        2.5e-1
+    };
+    assert!(pf_diff < pf_tol, "NVFP4 prefill diverged vs CPU: {pf_diff} (tol={pf_tol})");
     assert_eq!(greedy_argmax(cpu_pf_logits), pf.next_token_id);
 
     // 2. Decode 8 tokens via n_tok=1 (exercises qwen4_moe_1tok_down_reduce_kernel NVFP4!) vs exact CPU reference!
@@ -1603,4 +1634,220 @@ fn test_10_qwen4_nvfp4_routed_moe_and_f8_ple_parity() {
     eprintln!(
         "[test_10] NVFP4 + .scale + F8_E4M3 PLE PASSED (prefill={pf_diff:.6}, 8-step-decode={max_dec_diff:.6}, MTP 12/12 bit-exact)!"
     );
+}
+
+#[test]
+fn test_11_qwen4_deep_water_frontiers_parity() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let spec = qwen4_shaped_mini_spec();
+    let bytes = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("build mini qwen4"));
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("weights"));
+
+    // 1. 3-Tier Prefix Cache (`VRAM -> Host DRAM -> NVMe` + cold restart reload!) bit-exact parity!
+    let nvme_dir = std::env::temp_dir().join(format!(
+        "q4_test11_nvme_kv_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&nvme_dir);
+    std::fs::create_dir_all(&nvme_dir).expect("mkdir nvme");
+
+    let p_a: Vec<u32> = (0..40u32).map(|i| 5 + ((i * 7 + 3) % 200)).collect();
+    let p_b: Vec<u32> = (0..40u32).map(|i| 9 + ((i * 13 + 11) % 200)).collect();
+    let mut q_a = p_a.clone();
+    q_a.extend_from_slice(&[201, 202, 203, 204]);
+
+    let tiered_opts = Qwen4BatchOptions {
+        kv_bits: Qwen4KvBits::Fp8,
+        mega_pool: false,
+        max_ctx: 256,
+        gdn_bf16: false,
+        prefix_cache_entries: 1, // Tier-1 holds ONLY 1 entry -> p_b forces p_a to spill to Tier-2 Host DRAM!
+        host_kv_cache_gb: 0.25,
+        nvme_kv_dir: Some(nvme_dir.clone()),
+        nvme_kv_gb: 1.0,
+    };
+    let mut eng = BatchQwen4Engine::from_weights_with_options(
+        Arc::clone(&weights),
+        BatchEngineConfig {
+            max_batch: 4,
+            initial_full_kv_capacity: 256,
+            ..BatchEngineConfig::default()
+        },
+        tiered_opts.clone(),
+    )
+    .expect("tiered eng");
+
+    // Cold reference for q_a (no cache hit).
+    let ref_q_a = eng
+        .prefill_slot(0, &q_a, 64, SamplingMode::Greedy)
+        .expect("ref q_a")
+        .next_token_id;
+    eng.reset_slot(0).unwrap();
+
+    // Save p_a in Tier-1 VRAM, then save p_b -> evicts p_a to Tier-2 Host DRAM!
+    let _ = eng.prefill_slot(0, &p_a, 64, SamplingMode::Greedy).expect("pf p_a");
+    eng.save_prefix_cache(0, &p_a).expect("save p_a");
+    let _ = eng.prefill_slot(1, &p_b, 64, SamplingMode::Greedy).expect("pf p_b");
+    eng.save_prefix_cache(1, &p_b).expect("save p_b");
+    let t_after_evict = eng.prefix_cache_telemetry();
+    assert_eq!(t_after_evict.vram_entries, 1);
+    assert_eq!(t_after_evict.host_entries, 1, "p_a must spill into Tier-2 Host DRAM!");
+    assert_eq!(t_after_evict.host_evictions, 1);
+
+    // Match q_a -> MUST hit Tier-2 Host DRAM and promote back into VRAM with 100% exact output!
+    eng.reset_slot(2).unwrap();
+    let matched_host = eng.match_prefix_cache_up_to(2, &q_a, q_a.len() - 1).expect("match host");
+    assert_eq!(matched_host, p_a.len());
+    let tok_host = eng
+        .prefill_slot_at(2, &q_a[matched_host..], matched_host, 64, SamplingMode::Greedy)
+        .expect("suffix host")
+        .next_token_id;
+    assert_eq!(tok_host, ref_q_a, "Tier-2 Host DRAM promotion must match cold prefill bit-for-bit!");
+    let t_after_host = eng.prefix_cache_telemetry();
+    assert_eq!(t_after_host.host_hits, 1);
+    assert_eq!(t_after_host.host_promotions, 1);
+
+    // Now test direct Tier-1 -> Tier-3 NVMe spill (`host_kv_cache_gb = 0.0`) AND cold restart reload!
+    let nvme_only_opts = Qwen4BatchOptions {
+        host_kv_cache_gb: 0.0,
+        ..tiered_opts.clone()
+    };
+    {
+        let mut eng_w = BatchQwen4Engine::from_weights_with_options(
+            Arc::clone(&weights),
+            BatchEngineConfig {
+                max_batch: 4,
+                initial_full_kv_capacity: 256,
+                ..BatchEngineConfig::default()
+            },
+            nvme_only_opts.clone(),
+        )
+        .expect("nvme writer");
+        let _ = eng_w.prefill_slot(0, &p_a, 64, SamplingMode::Greedy).unwrap();
+        eng_w.save_prefix_cache(0, &p_a).unwrap();
+        let _ = eng_w.prefill_slot(1, &p_b, 64, SamplingMode::Greedy).unwrap();
+        eng_w.save_prefix_cache(1, &p_b).unwrap();
+        assert_eq!(eng_w.prefix_cache_telemetry().nvme_evictions, 1, "p_a must spill to Tier-3 NVMe!");
+    }
+    // Brand-new engine instance simulating server restart reading `<nvme_dir>/*.q4kv`!
+    {
+        let mut eng_r = BatchQwen4Engine::from_weights_with_options(
+            Arc::clone(&weights),
+            BatchEngineConfig {
+                max_batch: 4,
+                initial_full_kv_capacity: 256,
+                ..BatchEngineConfig::default()
+            },
+            nvme_only_opts,
+        )
+        .expect("nvme reader");
+        assert_eq!(eng_r.prefix_cache_telemetry().nvme_entries, 1, "restart must index NVMe snapshot!");
+        let matched_nvme = eng_r.match_prefix_cache_up_to(0, &q_a, q_a.len() - 1).expect("match nvme");
+        assert_eq!(matched_nvme, p_a.len());
+        let tok_nvme = eng_r
+            .prefill_slot_at(0, &q_a[matched_nvme..], matched_nvme, 64, SamplingMode::Greedy)
+            .expect("suffix nvme")
+            .next_token_id;
+        assert_eq!(tok_nvme, ref_q_a, "Tier-3 NVMe cold reload must match cold prefill bit-for-bit!");
+        assert_eq!(eng_r.prefix_cache_telemetry().nvme_hits, 1);
+        assert_eq!(eng_r.prefix_cache_telemetry().nvme_promotions, 1);
+    }
+    let _ = std::fs::remove_dir_all(&nvme_dir);
+
+    // 2. Interleaved `prefill_slots_chunk_step` (chunk=12) + `step_batch_spec_verify` (`C=2, k=3`) bit-exact parity!
+    let mut b = BatchQwen4Engine::from_weights_with_options(
+        Arc::clone(&weights),
+        BatchEngineConfig {
+            max_batch: 4,
+            initial_full_kv_capacity: 256,
+            ..BatchEngineConfig::default()
+        },
+        Qwen4BatchOptions {
+            kv_bits: Qwen4KvBits::Fp16,
+            mega_pool: false,
+            max_ctx: 256,
+            gdn_bf16: false,
+            prefix_cache_entries: 0,
+            host_kv_cache_gb: 0.0,
+            nvme_kv_dir: None,
+            nvme_kv_gb: 1.0,
+        },
+    )
+    .expect("chunk/spec eng");
+
+    // Reference: single-shot prefill + plain step_batch for 10 tokens across 2 slots.
+    let mut ref_toks = vec![Vec::new(); 2];
+    for (s, p) in [&p_a, &p_b].iter().enumerate() {
+        let pf = b.prefill_slot(s, p, 64, SamplingMode::Greedy).unwrap();
+        ref_toks[s].push(pf.next_token_id);
+    }
+    for _ in 0..9 {
+        let act = vec![(0, *ref_toks[0].last().unwrap()), (1, *ref_toks[1].last().unwrap())];
+        let o = b.step_batch(&act).unwrap();
+        for (s, t) in o.slot_tokens {
+            ref_toks[s].push(t);
+        }
+    }
+
+    // Interleaved chunked prefill (12 tokens/chunk) across slots 0 & 1!
+    b.reset_slot(0).unwrap();
+    b.reset_slot(1).unwrap();
+    let mut curs = [0usize, 0usize];
+    let mut chunk_toks = vec![Vec::new(); 2];
+    while curs[0] < p_a.len() || curs[1] < p_b.len() {
+        let mut reqs = Vec::new();
+        let mut params = Vec::new();
+        let mut masks: Vec<Option<&[u32]>> = Vec::new();
+        for (s, p) in [&p_a, &p_b].iter().enumerate() {
+            if curs[s] < p.len() {
+                let take = (p.len() - curs[s]).min(12);
+                let fin = curs[s] + take == p.len();
+                reqs.push((s, &p[curs[s]..curs[s] + take], &[][..], curs[s], fin));
+                params.push(Q4aSampleParam::default());
+                masks.push(None);
+                curs[s] += take;
+            }
+        }
+        let outs = b.prefill_slots_chunk_step(&reqs, &params, &masks).expect("chunk step");
+        for (s, tok_opt, _, _) in outs {
+            if let Some(t) = tok_opt {
+                chunk_toks[s].push(t);
+            }
+        }
+    }
+    assert_eq!(chunk_toks[0][0], ref_toks[0][0], "chunked prefill slot 0 first token mismatch!");
+    assert_eq!(chunk_toks[1][0], ref_toks[1][0], "chunked prefill slot 1 first token mismatch!");
+
+    // Generalized `step_batch_spec_verify` (`C=2, k=3`, mixing correct & wrong drafts to test rollback!).
+    let mut step = 0usize;
+    while chunk_toks[0].len() < 10 || chunk_toks[1].len() < 10 {
+        let i0 = chunk_toks[0].len();
+        let i1 = chunk_toks[1].len();
+        // Mix exact drafts on slot 0 (full/partial accept) and bogus drafts on slot 1 (full rollback!).
+        let d0 = vec![
+            ref_toks[0].get(i0).copied().unwrap_or(1),
+            if step % 2 == 0 { ref_toks[0].get(i0 + 1).copied().unwrap_or(1) } else { 77 },
+            ref_toks[0].get(i0 + 2).copied().unwrap_or(1),
+        ];
+        let d1 = vec![
+            if step % 2 == 1 { ref_toks[1].get(i1).copied().unwrap_or(1) } else { 88 },
+            99,
+            100,
+        ];
+        let act = vec![
+            (0, *chunk_toks[0].last().unwrap(), d0),
+            (1, *chunk_toks[1].last().unwrap(), d1),
+        ];
+        let out = b.step_batch_spec_verify(&act, None).expect("spec verify");
+        for (s, toks) in out.slot_tokens {
+            chunk_toks[s].extend(toks);
+        }
+        step += 1;
+    }
+    assert_eq!(&chunk_toks[0][..10], &ref_toks[0][..10], "step_batch_spec_verify slot 0 diverged!");
+    assert_eq!(&chunk_toks[1][..10], &ref_toks[1][..10], "step_batch_spec_verify slot 1 diverged!");
+    eprintln!("[test_11] 3-Tier KV (VRAM->Host->NVMe) + Interleaved Chunked Prefill + Batch Spec Verify PASSED 100% bit-exact!");
 }

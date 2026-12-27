@@ -1952,7 +1952,7 @@ pub struct CudaQwen4Engine {
     dflash_taps: Option<Vec<Arc<CudaBuffer>>>,
     dflash_tap_layers: Vec<usize>,
     spec_sample: Option<Qwen4SpecSampleScratch>,
-    verify_sampled_graphs: HashMap<(usize, bool, u8, u32), CudaGraphExec>,
+    verify_sampled_graphs: HashMap<(usize, bool, u8, u32, bool), CudaGraphExec>,
     /// 3D Interleaved M-RoPE (`sections = [11, 11, 10]`) prompt coordinate table `[prompt_len * 3] i32`.
     mrope_pos_3d: Option<Arc<CudaBuffer>>,
     mrope_pos_cap: usize,
@@ -10399,12 +10399,44 @@ impl CudaQwen4Engine {
     /// lossless rejection sampling in GPU L2 (zero PCIe logit copy!).
     /// Supports `SpecDraftDist::SparseQ` (DFlash2 top-16), `SpecDraftDist::FullLogits` (MTP blk.40),
     /// and `SpecDraftDist::OneHot` (suffix / fallback).
+    /// Runs speculative verify (both `temp == 0` greedy AND `temp > 0` lossless `p/q`!) with
+    /// optional per-position JSON-Schema/Grammar bitmasks (`None` positions permit full vocab,
+    /// enabling seamless `<think>...</think>` -> constrained JSON transitions in 1 GPU pass!).
+    pub(crate) fn forward_verify_masked_pq_with_replay(
+        &mut self,
+        window: &[u32],
+        sampling: &SamplingParams,
+        sampler: &mut Sampler,
+        logit_masks: Option<&[Option<&[u32]>]>,
+        draft_dist: SpecDraftDist,
+    ) -> Result<(usize, u32, f64)> {
+        self.forward_verify_sampled_pq_impl(window, sampling, sampler, logit_masks, draft_dist)
+    }
+
     pub(crate) fn forward_verify_sampled_pq_with_replay(
         &mut self,
         window: &[u32],
         sampling: &SamplingParams,
         sampler: &mut Sampler,
         logit_masks: Option<&[&[u32]]>,
+        draft_dist: SpecDraftDist,
+    ) -> Result<(usize, u32, f64)> {
+        let opt_buf: Vec<Option<&[u32]>>;
+        let opt_slice = if let Some(ms) = logit_masks {
+            opt_buf = ms.iter().map(|&m| Some(m)).collect();
+            Some(opt_buf.as_slice())
+        } else {
+            None
+        };
+        self.forward_verify_sampled_pq_impl(window, sampling, sampler, opt_slice, draft_dist)
+    }
+
+    fn forward_verify_sampled_pq_impl(
+        &mut self,
+        window: &[u32],
+        sampling: &SamplingParams,
+        sampler: &mut Sampler,
+        logit_masks: Option<&[Option<&[u32]>]>,
         draft_dist: SpecDraftDist,
     ) -> Result<(usize, u32, f64)> {
         let n_tok = window.len();
@@ -10471,7 +10503,7 @@ impl CudaQwen4Engine {
             &self.scratch.host_tok_ids,
             n_tok * 4,
         )?;
-        if !self.ple_on_gpu() || logit_masks.is_some() {
+        if !self.ple_on_gpu() {
             self.upload_ple_for_range(start_pos, n_tok)?;
         }
 
@@ -10485,7 +10517,9 @@ impl CudaQwen4Engine {
         }
         let mask_words = cfg.vocab_size.div_ceil(32);
         let ss = self.spec_sample.as_mut().unwrap();
-        let mask_ptr = if let Some(masks) = logit_masks {
+        let has_mask = logit_masks.is_some_and(|ms| ms.iter().any(Option::is_some));
+        let mask_ptr = if has_mask {
+            let masks = logit_masks.unwrap();
             let mp = ss.ensure_masks(&self.device, mask_words)?;
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -10493,12 +10527,16 @@ impl CudaQwen4Engine {
                     n_tok * mask_words,
                 )
             };
-            for (t, m) in masks.iter().take(n_tok).enumerate() {
+            for t in 0..n_tok {
                 let row = &mut dst[t * mask_words..(t + 1) * mask_words];
-                let cw = m.len().min(mask_words);
-                row[..cw].copy_from_slice(&m[..cw]);
-                if cw < mask_words {
-                    row[cw..].fill(0);
+                if let Some(m) = masks.get(t).copied().flatten() {
+                    let cw = m.len().min(mask_words);
+                    row[..cw].copy_from_slice(&m[..cw]);
+                    if cw < mask_words {
+                        row[cw..].fill(0);
+                    }
+                } else {
+                    row.fill(u32::MAX);
                 }
             }
             ss.logit_masks_dev
@@ -10569,9 +10607,9 @@ impl CudaQwen4Engine {
         self.set_l2_persist_window(self.ssm_arena_a.dev_ptr(), self.ssm_arena_a.len() as u64)?;
         self.scratch.ev_start.record(&self.stream)?;
 
-        let can_graph = logit_masks.is_none() && self.ple_on_gpu();
+        let can_graph = self.ple_on_gpu();
         if can_graph {
-            let key = (n_tok, use_sparse, mode_tag, q_ck);
+            let key = (n_tok, use_sparse, mode_tag, q_ck, has_mask);
             if !self.verify_sampled_graphs.contains_key(&key) {
                 GraphCapture::begin(&self.stream)?;
                 let res = (|| -> Result<()> {
@@ -10628,8 +10666,8 @@ impl CudaQwen4Engine {
                         param_ptr,
                         u_acc_ptr,
                         u_draw_ptr,
-                        0,
-                        0,
+                        if has_mask { mask_ptr } else { 0 },
+                        if has_mask { mask_words as u32 } else { 0 },
                         0,
                         acc_flags_ptr,
                         draw_toks_ptr,

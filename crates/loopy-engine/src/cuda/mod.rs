@@ -48,12 +48,19 @@ pub use inkling2_weights::{
 pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
 pub use qwen4::{CudaQwen4Engine, UnifiedMtpStepResult};
 pub use qwen4_batch::{
-    BatchQwen4Engine, Qwen4BatchOptions, Qwen4DecideSlotInput, QWEN4_MAX_BATCH_SEQS,
+    BatchMtpMode, BatchMtpStepOutput, BatchQwen4Engine, BatchSpecVerifyOutput, Qwen4BatchOptions,
+    Qwen4DecideSlotInput, QWEN4_BATCH_MTP_MAX_K, QWEN4_BATCH_MTP_MAX_SLOTS,
+    QWEN4_BATCH_SPEC_MAX_CHECKPOINTS, QWEN4_MAX_BATCH_SEQS,
 };
-pub use qwen4_paged_kv::{Qwen4KvBits, Qwen4PagedQsaPool, Qwen4PrefixCache, Qwen4PrefixSnapshot};
+pub use qwen4_paged_kv::{
+    Qwen4KvBits, Qwen4PagedQsaPool, Qwen4PrefixCache, Qwen4PrefixCacheTelemetry,
+    Qwen4PrefixHitTier, Qwen4PrefixSnapshot,
+};
 pub use qwen4_dflash::{
-    generate_qwen4_dflash2, generate_qwen4_dflash2_with_vision, warmup_qwen4_dflash2,
-    CudaQwen4DFlash2Drafter, Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats,
+    generate_qwen4_dflash2, generate_qwen4_dflash2_with_vision,
+    generate_qwen4_dflash2_with_vision_and_grammar, warmup_qwen4_dflash2, CudaQwen4DFlash2Drafter,
+    Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, SpecGrammarHook,
+    QWEN4_BATCH_DFLASH_MAX_SLOTS,
 };
 pub use qwen4_audio::CudaQwen4Audio;
 pub use qwen4_tp::{Qwen4TpPeer, Qwen4TpPeerLayer, Qwen4TpScratch};

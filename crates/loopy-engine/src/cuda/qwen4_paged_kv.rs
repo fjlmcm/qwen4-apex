@@ -9,6 +9,9 @@
 //!   - Paged `NF4_64` (`--kv-bits 4`) + 16-tok ring + FP16 k_pool: `5.94 KiB/tok` (`-77.4%`, fits **1M** in ~28.5 GiB on 32G RTX 5090!)
 
 use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loopy_core::Qwen4Config;
@@ -409,6 +412,137 @@ impl Qwen4PagedQsaPool {
     }
 
     #[inline]
+    pub fn page_payload_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .flatten()
+            .map(|l| {
+                2 * (l.kv_data_page_bytes + l.kv_scale_page_bytes) + l.kpool_page_bytes
+            })
+            .sum()
+    }
+
+    /// Downloads all trunk QSA layer buffers for `pages` into a contiguous host buffer
+    /// of size `pages.len() * self.page_payload_bytes()`.
+    pub fn download_pages_to_host(
+        &self,
+        stream: &CudaStream,
+        pages: &[u32],
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let per_page = self.page_payload_bytes();
+        let need = pages.len() * per_page;
+        if dst.len() < need {
+            return Err(EngineError::InvalidArgument(format!(
+                "download_pages_to_host: dst {} < need {need}",
+                dst.len()
+            )));
+        }
+        let mut cursor = 0usize;
+        for &pg in pages {
+            let p = pg as usize;
+            for l in self.layers.iter().flatten() {
+                let d_b = l.kv_data_page_bytes;
+                l.k_data
+                    .download_range_sync(stream, p * d_b, &mut dst[cursor..cursor + d_b])?;
+                cursor += d_b;
+                l.v_data
+                    .download_range_sync(stream, p * d_b, &mut dst[cursor..cursor + d_b])?;
+                cursor += d_b;
+                let s_b = l.kv_scale_page_bytes;
+                if s_b > 0 {
+                    if let Some(ks) = &l.k_scales {
+                        ks.download_range_sync(stream, p * s_b, &mut dst[cursor..cursor + s_b])?;
+                    }
+                    cursor += s_b;
+                    if let Some(vs) = &l.v_scales {
+                        vs.download_range_sync(stream, p * s_b, &mut dst[cursor..cursor + s_b])?;
+                    }
+                    cursor += s_b;
+                }
+                let kp_b = l.kpool_page_bytes;
+                if kp_b > 0 {
+                    if let Some(kp) = &l.k_pool_pages {
+                        kp.download_range_sync(stream, p * kp_b, &mut dst[cursor..cursor + kp_b])?;
+                    }
+                    cursor += kp_b;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocates `n_pages` fresh VRAM pages and uploads a contiguous QSA payload back into VRAM.
+    /// Leaves the pool untouched on error (never leaks pages).
+    pub fn upload_pages_from_host(
+        &mut self,
+        stream: &CudaStream,
+        src: &[u8],
+        n_pages: usize,
+    ) -> Result<Vec<u32>> {
+        let per_page = self.page_payload_bytes();
+        let need = n_pages * per_page;
+        if src.len() < need {
+            return Err(EngineError::InvalidArgument(format!(
+                "upload_pages_from_host: src {} < need {need}",
+                src.len()
+            )));
+        }
+        if self.free_pages.len() < n_pages {
+            return Err(EngineError::InvalidArgument(format!(
+                "upload_pages_from_host: need {n_pages} free pages, only {} available",
+                self.free_pages.len()
+            )));
+        }
+        let mut allocated = Vec::with_capacity(n_pages);
+        for _ in 0..n_pages {
+            allocated.push(self.alloc_page()?);
+        }
+        let mut cursor = 0usize;
+        let upload_res = (|| -> Result<()> {
+            for &pg in &allocated {
+                let p = pg as usize;
+                for l in self.layers.iter().flatten() {
+                    let d_b = l.kv_data_page_bytes;
+                    l.k_data
+                        .upload_range_async(stream, p * d_b, &src[cursor..cursor + d_b])?;
+                    cursor += d_b;
+                    l.v_data
+                        .upload_range_async(stream, p * d_b, &src[cursor..cursor + d_b])?;
+                    cursor += d_b;
+                    let s_b = l.kv_scale_page_bytes;
+                    if s_b > 0 {
+                        if let Some(ks) = &l.k_scales {
+                            ks.upload_range_async(stream, p * s_b, &src[cursor..cursor + s_b])?;
+                        }
+                        cursor += s_b;
+                        if let Some(vs) = &l.v_scales {
+                            vs.upload_range_async(stream, p * s_b, &src[cursor..cursor + s_b])?;
+                        }
+                        cursor += s_b;
+                    }
+                    let kp_b = l.kpool_page_bytes;
+                    if kp_b > 0 {
+                        if let Some(kp) = &l.k_pool_pages {
+                            kp.upload_range_async(stream, p * kp_b, &src[cursor..cursor + kp_b])?;
+                        }
+                        cursor += kp_b;
+                    }
+                }
+            }
+            stream.synchronize()?;
+            Ok(())
+        })();
+        if let Err(err) = upload_res {
+            for pg in allocated {
+                self.dec_ref(pg);
+            }
+            return Err(err);
+        }
+        Ok(allocated)
+    }
+
+    #[inline]
     pub fn free_page_count(&self) -> usize {
         self.free_pages.len()
     }
@@ -576,29 +710,404 @@ pub struct Qwen4PrefixSnapshot {
     pub ple_convs: Vec<Vec<u8>>,
 }
 
-/// LRU Prefix Cache for Qwen4-35B-A3B: matches exact system-prompt / multi-turn prefixes,
-/// sharing 10-layer QSA pages via CoW (0 bytes copied!) and restoring 30-layer GDN state in <1.5 ms!
+/// Which tier satisfied a Qwen4 prefix cache lookup.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Qwen4PrefixHitTier {
+    Vram,
+    HostDram,
+    Nvme,
+}
+
+/// Live operational telemetry for Qwen4's 3-Tier (`VRAM -> Host DRAM -> NVMe`) Prefix Cache.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Qwen4PrefixCacheTelemetry {
+    pub vram_entries: usize,
+    pub host_entries: usize,
+    pub nvme_entries: usize,
+    pub vram_hits: u64,
+    pub host_hits: u64,
+    pub nvme_hits: u64,
+    pub misses: u64,
+    pub saved_prefill_tokens: u64,
+    pub host_used_pages: u32,
+    pub host_max_pages: u32,
+    pub host_evictions: u64,
+    pub host_promotions: u64,
+    pub nvme_used_bytes: u64,
+    pub nvme_evictions: u64,
+    pub nvme_promotions: u64,
+}
+
+/// Tier-2 Host DRAM offloaded snapshot (QSA KV pages downloaded to host memory + GDN/PLE state).
+pub struct Qwen4HostPrefixSnapshot {
+    pub tokens: Vec<u32>,
+    pub real_tokens: Vec<u32>,
+    pub mrope_delta: i32,
+    pub n_pages: usize,
+    /// Contiguous QSA page payload (`n_pages * page_payload_bytes`), DMA-promoted back to VRAM on hit.
+    pub qsa_blob: Vec<u8>,
+    pub k_raw_rings: Vec<Vec<u8>>,
+    pub gdn_convs: Vec<Vec<u8>>,
+    pub gdn_ssms: Vec<Vec<u8>>,
+    pub ple_convs: Vec<Vec<u8>>,
+}
+
+impl Qwen4HostPrefixSnapshot {
+    fn total_bytes(&self) -> usize {
+        self.qsa_blob.len()
+            + self.k_raw_rings.iter().map(Vec::len).sum::<usize>()
+            + self.gdn_convs.iter().map(Vec::len).sum::<usize>()
+            + self.gdn_ssms.iter().map(Vec::len).sum::<usize>()
+            + self.ple_convs.iter().map(Vec::len).sum::<usize>()
+            + (self.tokens.len() + self.real_tokens.len()) * 4
+    }
+}
+
+/// Lightweight in-RAM metadata index for a Tier-3 NVMe cold snapshot file (`<dir>/<hash>.q4kv`).
+struct NvmePrefixIndexEntry {
+    tokens: Vec<u32>,
+    path: PathBuf,
+    file_bytes: u64,
+    key_hash: u64,
+}
+
+const NVME_KV_MAGIC: &[u8; 8] = b"Q4KV0001";
+
+fn fnv1a_u32_slice(xs: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &x in xs {
+        for b in x.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn write_u32_le(w: &mut impl Write, v: u32, cksum: &mut u64) -> std::io::Result<()> {
+    let b = v.to_le_bytes();
+    *cksum = fnv1a_update(*cksum, &b);
+    w.write_all(&b)
+}
+
+fn write_u64_le(w: &mut impl Write, v: u64, cksum: &mut u64) -> std::io::Result<()> {
+    let b = v.to_le_bytes();
+    *cksum = fnv1a_update(*cksum, &b);
+    w.write_all(&b)
+}
+
+fn write_blob(w: &mut impl Write, data: &[u8], cksum: &mut u64) -> std::io::Result<()> {
+    write_u64_le(w, data.len() as u64, cksum)?;
+    *cksum = fnv1a_update(*cksum, data);
+    w.write_all(data)
+}
+
+fn write_vec_blobs(w: &mut impl Write, list: &[Vec<u8>], cksum: &mut u64) -> std::io::Result<()> {
+    write_u32_le(w, list.len() as u32, cksum)?;
+    for item in list {
+        write_blob(w, item, cksum)?;
+    }
+    Ok(())
+}
+
+fn read_u32_le(r: &mut impl Read, cksum: &mut u64) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    *cksum = fnv1a_update(*cksum, &b);
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_le(r: &mut impl Read, cksum: &mut u64) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    *cksum = fnv1a_update(*cksum, &b);
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_blob(r: &mut impl Read, cksum: &mut u64) -> std::io::Result<Vec<u8>> {
+    let len = read_u64_le(r, cksum)? as usize;
+    if len > 4usize << 30 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "nvme kv blob too large",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    *cksum = fnv1a_update(*cksum, &buf);
+    Ok(buf)
+}
+
+fn read_vec_blobs(r: &mut impl Read, cksum: &mut u64) -> std::io::Result<Vec<Vec<u8>>> {
+    let n = read_u32_le(r, cksum)? as usize;
+    if n > 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "nvme kv blob list too long",
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(read_blob(r, cksum)?);
+    }
+    Ok(out)
+}
+
+fn write_nvme_snapshot(
+    dir: &Path,
+    fingerprint: u64,
+    snap: &Qwen4HostPrefixSnapshot,
+) -> std::io::Result<(PathBuf, u64, u64)> {
+    fs::create_dir_all(dir)?;
+    let key_hash = fnv1a_u32_slice(&snap.tokens);
+    let final_path = dir.join(format!("{key_hash:016x}_{}.q4kv", snap.tokens.len()));
+    let tmp_path = dir.join(format!("{key_hash:016x}_{}.q4kv.tmp", snap.tokens.len()));
+    let mut cksum: u64 = 0xcbf2_9ce4_8422_2325;
+    {
+        let f = File::create(&tmp_path)?;
+        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, f);
+        w.write_all(NVME_KV_MAGIC)?;
+        cksum = fnv1a_update(cksum, NVME_KV_MAGIC);
+        write_u64_le(&mut w, fingerprint, &mut cksum)?;
+        write_u64_le(&mut w, key_hash, &mut cksum)?;
+        write_u32_le(&mut w, snap.mrope_delta as u32, &mut cksum)?;
+        write_u32_le(&mut w, snap.n_pages as u32, &mut cksum)?;
+        write_u32_le(&mut w, snap.tokens.len() as u32, &mut cksum)?;
+        for &t in &snap.tokens {
+            write_u32_le(&mut w, t, &mut cksum)?;
+        }
+        write_u32_le(&mut w, snap.real_tokens.len() as u32, &mut cksum)?;
+        for &t in &snap.real_tokens {
+            write_u32_le(&mut w, t, &mut cksum)?;
+        }
+        write_blob(&mut w, &snap.qsa_blob, &mut cksum)?;
+        write_vec_blobs(&mut w, &snap.k_raw_rings, &mut cksum)?;
+        write_vec_blobs(&mut w, &snap.gdn_convs, &mut cksum)?;
+        write_vec_blobs(&mut w, &snap.gdn_ssms, &mut cksum)?;
+        write_vec_blobs(&mut w, &snap.ple_convs, &mut cksum)?;
+        w.write_all(&cksum.to_le_bytes())?;
+        w.flush()?;
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    let bytes = fs::metadata(&final_path)?.len();
+    Ok((final_path, bytes, key_hash))
+}
+
+fn read_nvme_header(path: &Path, expected_fp: u64) -> Option<NvmePrefixIndexEntry> {
+    let meta = fs::metadata(path).ok()?;
+    let f = File::open(path).ok()?;
+    let mut r = BufReader::with_capacity(64 * 1024, f);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).ok()?;
+    if &magic != NVME_KV_MAGIC {
+        return None;
+    }
+    let mut cksum: u64 = 0;
+    let fp = read_u64_le(&mut r, &mut cksum).ok()?;
+    if fp != expected_fp {
+        return None;
+    }
+    let key_hash = read_u64_le(&mut r, &mut cksum).ok()?;
+    let _mrope = read_u32_le(&mut r, &mut cksum).ok()?;
+    let _npages = read_u32_le(&mut r, &mut cksum).ok()?;
+    let n_toks = read_u32_le(&mut r, &mut cksum).ok()? as usize;
+    if !(32..=2_000_000).contains(&n_toks) {
+        return None;
+    }
+    let mut tokens = Vec::with_capacity(n_toks);
+    for _ in 0..n_toks {
+        tokens.push(read_u32_le(&mut r, &mut cksum).ok()?);
+    }
+    if fnv1a_u32_slice(&tokens) != key_hash {
+        return None;
+    }
+    Some(NvmePrefixIndexEntry {
+        tokens,
+        path: path.to_path_buf(),
+        file_bytes: meta.len(),
+        key_hash,
+    })
+}
+
+fn read_nvme_snapshot(path: &Path, expected_fp: u64) -> std::io::Result<Qwen4HostPrefixSnapshot> {
+    let f = File::open(path)?;
+    let mut r = BufReader::with_capacity(4 * 1024 * 1024, f);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != NVME_KV_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad nvme kv magic",
+        ));
+    }
+    let mut cksum = fnv1a_update(0xcbf2_9ce4_8422_2325, &magic);
+    let fp = read_u64_le(&mut r, &mut cksum)?;
+    if fp != expected_fp {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "nvme kv fingerprint mismatch",
+        ));
+    }
+    let _key_hash = read_u64_le(&mut r, &mut cksum)?;
+    let mrope_delta = read_u32_le(&mut r, &mut cksum)? as i32;
+    let n_pages = read_u32_le(&mut r, &mut cksum)? as usize;
+    let n_toks = read_u32_le(&mut r, &mut cksum)? as usize;
+    let mut tokens = Vec::with_capacity(n_toks);
+    for _ in 0..n_toks {
+        tokens.push(read_u32_le(&mut r, &mut cksum)?);
+    }
+    let n_real = read_u32_le(&mut r, &mut cksum)? as usize;
+    let mut real_tokens = Vec::with_capacity(n_real);
+    for _ in 0..n_real {
+        real_tokens.push(read_u32_le(&mut r, &mut cksum)?);
+    }
+    let qsa_blob = read_blob(&mut r, &mut cksum)?;
+    let k_raw_rings = read_vec_blobs(&mut r, &mut cksum)?;
+    let gdn_convs = read_vec_blobs(&mut r, &mut cksum)?;
+    let gdn_ssms = read_vec_blobs(&mut r, &mut cksum)?;
+    let ple_convs = read_vec_blobs(&mut r, &mut cksum)?;
+    let mut stored_b = [0u8; 8];
+    r.read_exact(&mut stored_b)?;
+    let stored_ck = u64::from_le_bytes(stored_b);
+    if stored_ck != cksum {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "nvme kv checksum mismatch",
+        ));
+    }
+    Ok(Qwen4HostPrefixSnapshot {
+        tokens,
+        real_tokens,
+        mrope_delta,
+        n_pages,
+        qsa_blob,
+        k_raw_rings,
+        gdn_convs,
+        gdn_ssms,
+        ple_convs,
+    })
+}
+
+/// 3-Tier LRU Prefix Cache for Qwen4-35B-A3B:
+/// - **Tier-1 (VRAM CoW Radix)**: instant zero-copy QSA page binding + `<1.5 ms` GDN restore.
+/// - **Tier-2 (Host DRAM Spill, `--kv-host-cache-gb`)**: evicted VRAM QSA pages spill to host DRAM
+///   and DMA-promote back on hit (`10-20x` faster than re-prefill).
+/// - **Tier-3 (NVMe Cold Cache, `--kv-cache-dir`)**: evicted host snapshots persist atomically to
+///   NVMe with model/kv_bits fingerprint + FNV checksum, surviving server restarts!
 pub struct Qwen4PrefixCache {
     max_entries: usize,
     entries: VecDeque<Qwen4PrefixSnapshot>,
+    host_entries: VecDeque<Qwen4HostPrefixSnapshot>,
+    host_budget_bytes: usize,
+    host_used_bytes: usize,
+    host_used_pages: usize,
+    page_payload_bytes: usize,
+    nvme_dir: Option<PathBuf>,
+    nvme_budget_bytes: u64,
+    nvme_used_bytes: u64,
+    nvme_fingerprint: u64,
+    nvme_entries: VecDeque<NvmePrefixIndexEntry>,
     pub hits: u64,
+    pub vram_hits: u64,
+    pub host_hits: u64,
+    pub nvme_hits: u64,
     pub misses: u64,
     pub saved_prefill_tokens: u64,
+    pub host_evictions: u64,
+    pub host_promotions: u64,
+    pub nvme_evictions: u64,
+    pub nvme_promotions: u64,
 }
 
 impl Qwen4PrefixCache {
     pub fn new(max_entries: usize) -> Self {
+        Self::new_tiered(max_entries, 0, None, 0, 0, 0)
+    }
+
+    pub fn new_tiered(
+        max_entries: usize,
+        host_budget_bytes: usize,
+        nvme_dir: Option<PathBuf>,
+        nvme_budget_bytes: u64,
+        page_payload_bytes: usize,
+        nvme_fingerprint: u64,
+    ) -> Self {
+        let mut nvme_entries = VecDeque::new();
+        let mut nvme_used_bytes = 0u64;
+        if let Some(ref dir) = nvme_dir {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("q4kv") {
+                        if let Some(idx) = read_nvme_header(&p, nvme_fingerprint) {
+                            nvme_used_bytes = nvme_used_bytes.saturating_add(idx.file_bytes);
+                            nvme_entries.push_back(idx);
+                        }
+                    }
+                }
+            }
+        }
         Self {
             max_entries,
             entries: VecDeque::with_capacity(max_entries),
+            host_entries: VecDeque::new(),
+            host_budget_bytes,
+            host_used_bytes: 0,
+            host_used_pages: 0,
+            page_payload_bytes,
+            nvme_dir,
+            nvme_budget_bytes: nvme_budget_bytes.max(512 * 1024 * 1024),
+            nvme_used_bytes,
+            nvme_fingerprint,
+            nvme_entries,
             hits: 0,
+            vram_hits: 0,
+            host_hits: 0,
+            nvme_hits: 0,
             misses: 0,
             saved_prefill_tokens: 0,
+            host_evictions: 0,
+            host_promotions: 0,
+            nvme_evictions: 0,
+            nvme_promotions: 0,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.max_entries > 0
+    }
+
+    pub fn telemetry(&self) -> Qwen4PrefixCacheTelemetry {
+        let host_max_pages = if self.host_budget_bytes > 0 && self.page_payload_bytes > 0 {
+            (self.host_budget_bytes / self.page_payload_bytes) as u32
+        } else {
+            0
+        };
+        Qwen4PrefixCacheTelemetry {
+            vram_entries: self.entries.len(),
+            host_entries: self.host_entries.len(),
+            nvme_entries: self.nvme_entries.len(),
+            vram_hits: self.vram_hits,
+            host_hits: self.host_hits,
+            nvme_hits: self.nvme_hits,
+            misses: self.misses,
+            saved_prefill_tokens: self.saved_prefill_tokens,
+            host_used_pages: self.host_used_pages as u32,
+            host_max_pages,
+            host_evictions: self.host_evictions,
+            host_promotions: self.host_promotions,
+            nvme_used_bytes: self.nvme_used_bytes,
+            nvme_evictions: self.nvme_evictions,
+            nvme_promotions: self.nvme_promotions,
+        }
     }
 
     /// Finds the longest cached exact prefix strictly shorter than `prompt` (leaving >= 1 token).
@@ -633,6 +1142,233 @@ impl Qwen4PrefixCache {
         None
     }
 
+    /// Tiered lookup across Tier-1 VRAM -> Tier-2 Host DRAM -> Tier-3 NVMe.
+    /// Automatically promotes Tier-2 / Tier-3 hits into Tier-1 VRAM and returns `(vram_idx, tier)`.
+    pub fn find_longest_match_tiered(
+        &mut self,
+        pool: &mut Qwen4PagedQsaPool,
+        stream: &CudaStream,
+        prompt: &[u32],
+        max_prefix_len: usize,
+    ) -> Option<(usize, Qwen4PrefixHitTier)> {
+        if self.max_entries == 0 || prompt.len() < 32 {
+            return None;
+        }
+        // Check longest match length across ALL 3 tiers so a longer Host/NVMe prefix beats a short VRAM one!
+        let best_vram = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let n = e.tokens.len();
+                (n <= max_prefix_len && n < prompt.len() && prompt[..n] == e.tokens[..])
+                    .then_some((n, i))
+            })
+            .max_by_key(|&(n, _)| n);
+
+        let best_host = self
+            .host_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let n = e.tokens.len();
+                (n <= max_prefix_len && n < prompt.len() && prompt[..n] == e.tokens[..])
+                    .then_some((n, i))
+            })
+            .max_by_key(|&(n, _)| n);
+
+        let best_nvme = self
+            .nvme_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let n = e.tokens.len();
+                (n <= max_prefix_len && n < prompt.len() && prompt[..n] == e.tokens[..])
+                    .then_some((n, i))
+            })
+            .max_by_key(|&(n, _)| n);
+
+        let vlen = best_vram.map_or(0, |(n, _)| n);
+        let hlen = best_host.map_or(0, |(n, _)| n);
+        let nlen = best_nvme.map_or(0, |(n, _)| n);
+        if vlen == 0 && hlen == 0 && nlen == 0 {
+            return None;
+        }
+
+        if vlen >= hlen && vlen >= nlen {
+            let idx = best_vram.unwrap().1;
+            let item = self.entries.remove(idx)?;
+            self.entries.push_back(item);
+            return Some((self.entries.len() - 1, Qwen4PrefixHitTier::Vram));
+        }
+
+        if hlen >= nlen {
+            let hidx = best_host.unwrap().1;
+            let hsnap = self.host_entries.remove(hidx)?;
+            let hb = hsnap.total_bytes();
+            let hp = hsnap.n_pages;
+            self.host_used_bytes = self.host_used_bytes.saturating_sub(hb);
+            self.host_used_pages = self.host_used_pages.saturating_sub(hp);
+            match self.promote_host_snapshot_to_vram(pool, stream, hsnap) {
+                Ok(vidx) => {
+                    self.host_promotions += 1;
+                    return Some((vidx, Qwen4PrefixHitTier::HostDram));
+                }
+                Err(_) => {
+                    return best_vram.and_then(|(_, idx)| {
+                        let item = self.entries.remove(idx)?;
+                        self.entries.push_back(item);
+                        Some((self.entries.len() - 1, Qwen4PrefixHitTier::Vram))
+                    });
+                }
+            }
+        }
+
+        // Promote from Tier-3 NVMe!
+        let nidx = best_nvme.unwrap().1;
+        let path = self.nvme_entries[nidx].path.clone();
+        if let Ok(hsnap) = read_nvme_snapshot(&path, self.nvme_fingerprint) {
+            // Move index entry to MRU back.
+            if let Some(ent) = self.nvme_entries.remove(nidx) {
+                self.nvme_entries.push_back(ent);
+            }
+            if let Ok(vidx) = self.promote_host_snapshot_to_vram(pool, stream, hsnap) {
+                self.nvme_promotions += 1;
+                return Some((vidx, Qwen4PrefixHitTier::Nvme));
+            }
+        }
+        best_vram.and_then(|(_, idx)| {
+            let item = self.entries.remove(idx)?;
+            self.entries.push_back(item);
+            Some((self.entries.len() - 1, Qwen4PrefixHitTier::Vram))
+        })
+    }
+
+    fn spill_host_to_nvme(&mut self, hsnap: Qwen4HostPrefixSnapshot) {
+        let Some(ref dir) = self.nvme_dir else {
+            return;
+        };
+        let key_hash = fnv1a_u32_slice(&hsnap.tokens);
+        if self
+            .nvme_entries
+            .iter()
+            .any(|e| e.key_hash == key_hash && e.tokens == hsnap.tokens)
+        {
+            return;
+        }
+        if let Ok((path, file_bytes, kh)) = write_nvme_snapshot(dir, self.nvme_fingerprint, &hsnap) {
+            self.nvme_used_bytes = self.nvme_used_bytes.saturating_add(file_bytes);
+            self.nvme_evictions += 1;
+            self.nvme_entries.push_back(NvmePrefixIndexEntry {
+                tokens: hsnap.tokens,
+                path,
+                file_bytes,
+                key_hash: kh,
+            });
+            while self.nvme_used_bytes > self.nvme_budget_bytes && self.nvme_entries.len() > 1 {
+                if let Some(old) = self.nvme_entries.pop_front() {
+                    let _ = fs::remove_file(&old.path);
+                    self.nvme_used_bytes = self.nvme_used_bytes.saturating_sub(old.file_bytes);
+                }
+            }
+        }
+    }
+
+    fn insert_into_host(&mut self, hsnap: Qwen4HostPrefixSnapshot) {
+        if self.host_budget_bytes == 0 {
+            self.spill_host_to_nvme(hsnap);
+            return;
+        }
+        if self.host_entries.iter().any(|e| e.tokens == hsnap.tokens) {
+            return;
+        }
+        let sz = hsnap.total_bytes();
+        let np = hsnap.n_pages;
+        if sz > self.host_budget_bytes {
+            self.spill_host_to_nvme(hsnap);
+            return;
+        }
+        while self.host_used_bytes + sz > self.host_budget_bytes {
+            let Some(old) = self.host_entries.pop_front() else {
+                break;
+            };
+            self.host_used_bytes = self.host_used_bytes.saturating_sub(old.total_bytes());
+            self.host_used_pages = self.host_used_pages.saturating_sub(old.n_pages);
+            self.spill_host_to_nvme(old);
+        }
+        self.host_used_bytes += sz;
+        self.host_used_pages += np;
+        self.host_evictions += 1;
+        self.host_entries.push_back(hsnap);
+    }
+
+    fn evict_one_vram_entry(
+        &mut self,
+        pool: &mut Qwen4PagedQsaPool,
+        stream: Option<&CudaStream>,
+    ) {
+        let Some(old) = self.entries.pop_front() else {
+            return;
+        };
+        let spill_enabled = (self.host_budget_bytes > 0 || self.nvme_dir.is_some())
+            && stream.is_some()
+            && self.page_payload_bytes > 0;
+        if spill_enabled {
+            let st = stream.unwrap();
+            let n_pages = old.qsa_pages.len();
+            let mut qsa_blob = vec![0u8; n_pages * self.page_payload_bytes];
+            if pool.download_pages_to_host(st, &old.qsa_pages, &mut qsa_blob).is_ok() {
+                for pg in old.qsa_pages {
+                    pool.dec_ref(pg);
+                }
+                let hsnap = Qwen4HostPrefixSnapshot {
+                    tokens: old.tokens,
+                    real_tokens: old.real_tokens,
+                    mrope_delta: old.mrope_delta,
+                    n_pages,
+                    qsa_blob,
+                    k_raw_rings: old.k_raw_rings,
+                    gdn_convs: old.gdn_convs,
+                    gdn_ssms: old.gdn_ssms,
+                    ple_convs: old.ple_convs,
+                };
+                self.insert_into_host(hsnap);
+                return;
+            }
+        }
+        for pg in old.qsa_pages {
+            pool.dec_ref(pg);
+        }
+    }
+
+    fn promote_host_snapshot_to_vram(
+        &mut self,
+        pool: &mut Qwen4PagedQsaPool,
+        stream: &CudaStream,
+        hsnap: Qwen4HostPrefixSnapshot,
+    ) -> Result<usize> {
+        // Free Tier-1 capacity BEFORE allocating promoted VRAM pages so promotion never fails on full VRAM!
+        while self.entries.len() >= self.max_entries
+            || (pool.free_page_count() < hsnap.n_pages && !self.entries.is_empty())
+        {
+            self.evict_one_vram_entry(pool, Some(stream));
+        }
+        let pages = pool.upload_pages_from_host(stream, &hsnap.qsa_blob, hsnap.n_pages)?;
+        // Note: `upload_pages_from_host` returns pages already with refcount=1, so we DO NOT inc_ref again!
+        let snap = Qwen4PrefixSnapshot {
+            tokens: hsnap.tokens,
+            real_tokens: hsnap.real_tokens,
+            mrope_delta: hsnap.mrope_delta,
+            qsa_pages: pages,
+            k_raw_rings: hsnap.k_raw_rings,
+            gdn_convs: hsnap.gdn_convs,
+            gdn_ssms: hsnap.gdn_ssms,
+            ple_convs: hsnap.ple_convs,
+        };
+        self.entries.push_back(snap);
+        Ok(self.entries.len() - 1)
+    }
+
     pub fn get(&self, idx: usize) -> Option<&Qwen4PrefixSnapshot> {
         self.entries.get(idx)
     }
@@ -641,8 +1377,18 @@ impl Qwen4PrefixCache {
         self.entries.iter().any(|e| e.tokens == prefix)
     }
 
-    /// Inserts a snapshot, incrementing QSA page refcounts and evicting LRU if at capacity.
+    /// Inserts a snapshot, incrementing QSA page refcounts and spilling evicted LRU entries
+    /// to Tier-2 Host DRAM / Tier-3 NVMe when configured.
     pub fn insert(&mut self, pool: &mut Qwen4PagedQsaPool, snap: Qwen4PrefixSnapshot) {
+        self.insert_tiered(pool, None, snap);
+    }
+
+    pub fn insert_tiered(
+        &mut self,
+        pool: &mut Qwen4PagedQsaPool,
+        stream: Option<&CudaStream>,
+        snap: Qwen4PrefixSnapshot,
+    ) {
         if self.max_entries == 0 {
             return;
         }
@@ -650,11 +1396,7 @@ impl Qwen4PrefixCache {
             return;
         }
         while self.entries.len() >= self.max_entries {
-            if let Some(old) = self.entries.pop_front() {
-                for pg in old.qsa_pages {
-                    pool.dec_ref(pg);
-                }
-            }
+            self.evict_one_vram_entry(pool, stream);
         }
         for &pg in &snap.qsa_pages {
             pool.inc_ref(pg);
@@ -668,5 +1410,8 @@ impl Qwen4PrefixCache {
                 pool.dec_ref(pg);
             }
         }
+        self.host_entries.clear();
+        self.host_used_bytes = 0;
+        self.host_used_pages = 0;
     }
 }

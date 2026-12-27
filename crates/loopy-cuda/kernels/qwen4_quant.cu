@@ -17786,6 +17786,8 @@ __global__ void qwen4_shexp_prefill_sigmoid_add_kernel(
 #include "qwen4_mmq.cuh"
 #include "qwen4_mmq_i8.cuh"
 #include "qwen4_mmq_x16.cuh"
+#include "qwen4_mmq_nvfp4.cuh"
+#include "qwen4_mmq_fp8.cuh"
 
 static bool qwen4_try_batch_x16_dense(
     cudaStream_t stream, const void* w_qs, const void* w_scales,
@@ -17898,6 +17900,17 @@ bool qwen4_try_dense_cublas_prefill(
     }
 
     if (qtype == LOOPY_QTYPE_BF16) {
+        if (qwen4_mmq_fp8::hardware_enabled() && n_tok >= 32u && (n_cols % 64u) == 0u
+            && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
+            Qwen4CublasState* st = qwen4_acquire_cublas_locked(
+                qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols), false
+            );
+            if (st != nullptr
+                && qwen4_mmq_fp8::dense_bf16(stream, p0, n_rows, n_cols, x, n_tok, out, st->scratch)) {
+                return true;
+            }
+        }
         const size_t x_bf16_bytes = qwen4_align256(M * K * sizeof(uint16_t));
         std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
         Qwen4CublasState* st = qwen4_acquire_cublas_locked(x_bf16_bytes, false);
@@ -18292,6 +18305,22 @@ bool qwen4_try_moe_mmq_prefill(
 ) {
     if (!qwen4_mmq::enabled(2)) return false;
     if ((d & 3u) != 0u || n_tok * top_k > QWEN4_MOE_MAX_PAIRS) return false;
+    const uint32_t n_pairs = n_tok * top_k;
+    if (gate_qtype == LOOPY_QTYPE_NVFP4 && up_qtype == LOOPY_QTYPE_NVFP4 && down_qtype == LOOPY_QTYPE_NVFP4
+        && qwen4_mmq_nvfp4::hardware_enabled()) {
+        std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
+        Qwen4CublasState* st = qwen4_acquire_cublas_locked(
+            qwen4_mmq_nvfp4::scratch_bytes(n_tok, n_pairs, n_experts, d, moe_ff), false
+        );
+        if (st != nullptr && qwen4_mmq_nvfp4::moe_graph_safe(
+                stream, topk_experts, topk_weights, n_tok, top_k, n_experts, d, moe_ff, x,
+                gate_qtype, gate_p0, gate_p1, gate_p2,
+                up_qtype, up_p0, up_p1, up_p2,
+                down_qtype, down_p0, down_p1, down_p2,
+                plan, slot_out, moe_out, st->scratch)) {
+            return true;
+        }
+    }
     const qwen4_mmq::WDesc wg{gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3};
     const qwen4_mmq::WDesc wu{up_qtype, up_p0, up_p1, up_p2, up_p3};
     const qwen4_mmq::WDesc wd{down_qtype, down_p0, down_p1, down_p2, down_p3};
@@ -18300,7 +18329,6 @@ bool qwen4_try_moe_mmq_prefill(
         return false;
     }
 
-    const uint32_t n_pairs = n_tok * top_k;
     const size_t x_f16_bytes = qwen4_align256(static_cast<size_t>(n_tok) * d * sizeof(__half));
     const size_t inter_bytes = qwen4_align256(static_cast<size_t>(n_pairs) * moe_ff * sizeof(__half));
     const size_t tiles_bytes = qwen4_mmq::moe_tiles_bytes(n_pairs, n_experts);
@@ -18387,6 +18415,21 @@ bool qwen4_try_moe_mmq_graph_safe(
 ) {
     if (!qwen4_mmq::enabled(2)) return false;
     if ((d & 3u) != 0u || n_tok * top_k > QWEN4_MOE_MAX_PAIRS) return false;
+    const uint32_t n_pairs = n_tok * top_k;
+    if (gate_qtype == LOOPY_QTYPE_NVFP4 && up_qtype == LOOPY_QTYPE_NVFP4 && down_qtype == LOOPY_QTYPE_NVFP4
+        && qwen4_mmq_nvfp4::hardware_enabled()) {
+        void* sc = qwen4_get_graph_scratch(
+            stream, qwen4_mmq_nvfp4::scratch_bytes(n_tok, n_pairs, n_experts, d, moe_ff)
+        );
+        if (sc != nullptr && qwen4_mmq_nvfp4::moe_graph_safe(
+                stream, topk_experts, topk_weights, n_tok, top_k, n_experts, d, moe_ff, x,
+                gate_qtype, gate_p0, gate_p1, gate_p2,
+                up_qtype, up_p0, up_p1, up_p2,
+                down_qtype, down_p0, down_p1, down_p2,
+                plan, slot_out, moe_out, sc)) {
+            return true;
+        }
+    }
     const qwen4_mmq::WDesc wg{gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3};
     const qwen4_mmq::WDesc wu{up_qtype, up_p0, up_p1, up_p2, up_p3};
     const qwen4_mmq::WDesc wd{down_qtype, down_p0, down_p1, down_p2, down_p3};
@@ -18394,7 +18437,6 @@ bool qwen4_try_moe_mmq_graph_safe(
         || !qwen4_mmq::host_qtype_supported(wd.qtype)) {
         return false;
     }
-    const uint32_t n_pairs = n_tok * top_k;
     const size_t x_f16_bytes = qwen4_align256(static_cast<size_t>(n_tok) * d * sizeof(__half));
     const size_t inter_bytes = qwen4_align256(static_cast<size_t>(n_pairs) * moe_ff * sizeof(__half));
     const size_t tiles_bytes = qwen4_mmq::moe_tiles_bytes(n_pairs, n_experts);

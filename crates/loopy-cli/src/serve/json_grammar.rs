@@ -1767,7 +1767,7 @@ impl JsonGrammarSession {
     /// Walks a speculative draft sequence `[draft_0, draft_1, ..., draft_{k-1}]` from the current
     /// state (after `anchor` has already been committed!) and produces per-position GPU logit
     /// masks `[mask_0, mask_1, ..., mask_m]` (`1 <= m <= k + 1`), truncating the draft sequence
-    /// immediately before the first draft token that violates the grammar so parallel 30B target
+    /// immediately before the first draft token that violates the grammar so parallel target
     /// verification produces 100% exact schema-constrained outputs!
     pub fn prepare_speculative_chain(&self, drafts: &[u32]) -> (usize, Vec<Option<Arc<Vec<u32>>>>) {
         let mut masks = Vec::with_capacity(drafts.len() + 1);
@@ -1789,6 +1789,128 @@ impl JsonGrammarSession {
             }
         }
         (valid_drafts, masks)
+    }
+
+    /// Deterministic single-path FSM jump-forward: detects forced JSON structural literal runs
+    /// (e.g. `{"verdict":"`, `","score":`, `","tags":["`, `"}`) where ignoring optional JSON
+    /// whitespace only ONE unique next byte is schema-valid, and greedy-longest-match tokenizes
+    /// them via `VocabByteTrie` into up to `max_tokens` guaranteed-valid speculative draft tokens!
+    ///
+    /// Every proposed token is STILL verified by the target model with the exact full GPU logit
+    /// bitmask, so output distribution remains 100% mathematically lossless while skipping drafter
+    /// compute & slashing GPU steps on JSON field names and punctuation!
+    pub fn forced_draft_tokens(&self, max_tokens: usize) -> Vec<u32> {
+        if max_tokens == 0 || !self.is_constraining_now() || self.state.is_only_done() {
+            return Vec::new();
+        }
+        let mut sim_st = self.state.clone();
+        let mut forced_bytes: Vec<u8> = Vec::with_capacity(48);
+        // Probe candidate bytes present as root trie edges (excluding optional JSON whitespace so
+        // schema structural tokens like `"verdict":"` are detected even when leading space is allowed).
+        let root_edges = &self.trie.nodes[0].edges;
+        for _ in 0..48 {
+            if sim_st.has_done() {
+                break;
+            }
+            let mut unique_byte: Option<u8> = None;
+            let mut unique_next: Option<MultiBranchState> = None;
+            let mut multiple = false;
+            for &(b, _) in root_edges {
+                if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                    continue;
+                }
+                let nxt = self.schema.step_state(&sim_st, b);
+                if !nxt.branches.is_empty() {
+                    if unique_byte.is_some() {
+                        multiple = true;
+                        break;
+                    }
+                    unique_byte = Some(b);
+                    unique_next = Some(nxt);
+                }
+            }
+            if multiple {
+                break;
+            }
+            if let (Some(b), Some(nxt)) = (unique_byte, unique_next) {
+                forced_bytes.push(b);
+                sim_st = nxt;
+            } else {
+                break;
+            }
+        }
+        if forced_bytes.len() < 2 {
+            return Vec::new();
+        }
+
+        // Greedy longest-match tokenize `forced_bytes` through `self.trie`.
+        let mut out = Vec::with_capacity(max_tokens);
+        let mut pos = 0usize;
+        let mut sim = self.clone();
+        while pos < forced_bytes.len() && out.len() < max_tokens {
+            let mut node_idx = 0usize;
+            let mut best_tok: Option<(u32, usize)> = None;
+            for (step, &b) in forced_bytes[pos..].iter().enumerate() {
+                let edges = &self.trie.nodes[node_idx].edges;
+                let Ok(ei) = edges.binary_search_by_key(&b, |&(eb, _)| eb) else {
+                    break;
+                };
+                node_idx = edges[ei].1 as usize;
+                if let Some(&tid) = self.trie.nodes[node_idx].terminal_tokens.first() {
+                    best_tok = Some((tid, pos + step + 1));
+                }
+            }
+            let Some((tid, next_pos)) = best_tok else {
+                break;
+            };
+            if !sim.advance_token(tid) {
+                break;
+            }
+            out.push(tid);
+            pos = next_pos;
+        }
+        out
+    }
+}
+
+/// Bridges `JsonGrammarSession` to `loopy_engine::SpecGrammarHook` for Joint FSM + DFlash2
+/// speculative verification with deterministic single-path jump-forward.
+#[cfg(not(target_os = "macos"))]
+pub struct JsonGrammarSpecHook<'a> {
+    pub session: &'a mut JsonGrammarSession,
+    pub jump_tokens: usize,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl<'a> JsonGrammarSpecHook<'a> {
+    pub fn new(session: &'a mut JsonGrammarSession) -> Self {
+        Self {
+            session,
+            jump_tokens: 0,
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl loopy_engine::SpecGrammarHook for JsonGrammarSpecHook<'_> {
+    fn current_mask(&self) -> Option<Arc<Vec<u32>>> {
+        self.session.current_mask()
+    }
+
+    fn prepare_speculative_chain(&self, drafts: &[u32]) -> (usize, Vec<Option<Arc<Vec<u32>>>>) {
+        self.session.prepare_speculative_chain(drafts)
+    }
+
+    fn forced_draft_tokens(&self, max_tokens: usize) -> Vec<u32> {
+        self.session.forced_draft_tokens(max_tokens)
+    }
+
+    fn advance_token(&mut self, tok_id: u32) -> bool {
+        self.session.advance_token(tok_id)
+    }
+
+    fn record_jump_tokens(&mut self, n: usize) {
+        self.jump_tokens += n;
     }
 }
 
@@ -1960,5 +2082,63 @@ mod tests {
         for &bt in &bad_toks {
             assert_eq!(end_mask[(bt as usize) >> 5] & (1u32 << (bt & 31)), 0);
         }
+    }
+
+    #[test]
+    fn deterministic_fsm_forced_draft_tokens_jump_forward() {
+        use loopy_gguf::{build_mini_glimmer_gguf, GgufFile, MiniGlimmerSpec, MINI_GLIMMER_EOT};
+
+        let raw = build_mini_glimmer_gguf(&MiniGlimmerSpec::default());
+        let gguf = GgufFile::from_bytes(raw).expect("parse mini glimmer");
+        let tokenizer = Tokenizer::from_gguf(&gguf).expect("tokenizer");
+        let stop_ids = vec![MINI_GLIMMER_EOT, tokenizer.eos_token_id()];
+        let trie = Arc::new(VocabByteTrie::build(
+            &tokenizer,
+            tokenizer.vocab_size(),
+            &stop_ids,
+        ));
+        let schema = Arc::new(
+            CompiledJsonSchema::from_response_format_schema(&json!({
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "n": { "type": "integer" }
+                    },
+                    "required": ["ok", "n"],
+                    "additionalProperties": false
+                }
+            }))
+            .unwrap(),
+        );
+        let mut sess = JsonGrammarSession::new(Arc::clone(&schema), Arc::clone(&trie), &tokenizer, false);
+        assert!(sess.is_constraining_now());
+        // 1. At root of 2-key object `{"ok":..., "n":...}`, either key may come first, so `{"` is forced!
+        let forced = sess.forced_draft_tokens(7);
+        assert!(!forced.is_empty(), "expected forced JSON prefix tokens at root");
+        let (valid_len, masks) = sess.prepare_speculative_chain(&forced);
+        assert_eq!(valid_len, forced.len(), "every forced token must be 100% grammar-valid!");
+        assert_eq!(masks.len(), forced.len() + 1);
+        let mut text = String::new();
+        for &t in &forced {
+            text.push_str(&String::from_utf8_lossy(trie.token_bytes(t)));
+            assert!(sess.advance_token(t));
+        }
+        assert_eq!(text, "{\"", "forced literal prefix at 2-key root should be {{\"");
+
+        // 2. After committing `ok":true`, ONLY key `"n"` remains required -> `,"n":` is 100% forced!
+        for &t in &tokenizer.encode(r#"ok":true"#, false).unwrap() {
+            assert!(sess.advance_token(t));
+        }
+        let forced2 = sess.forced_draft_tokens(7);
+        assert!(!forced2.is_empty(), "expected forced ,\"n\": jump-forward tokens");
+        let (vlen2, _) = sess.prepare_speculative_chain(&forced2);
+        assert_eq!(vlen2, forced2.len());
+        let mut text2 = String::new();
+        for &t in &forced2 {
+            text2.push_str(&String::from_utf8_lossy(trie.token_bytes(t)));
+            assert!(sess.advance_token(t));
+        }
+        assert_eq!(text2, ",\"n\":", "remaining required key must jump-forward ,\"n\":");
     }
 }

@@ -255,7 +255,39 @@ pub struct Q4DFlashDebugOut {
     pub confs: Vec<f32>,
 }
 
+/// Maximum concurrent batch slots eligible for Batch DFlash2 (`C = 2..=4`).
+pub const QWEN4_BATCH_DFLASH_MAX_SLOTS: usize = 4;
+const BATCH_DFLASH_RING_CAP: usize = 1024;
+
+/// Decoupled grammar / constrained-decoding hook for Joint FSM + DFlash2 Speculative Decoding.
+pub trait SpecGrammarHook {
+    /// Returns the bitmask (`[u32; vocab.div_ceil(32)]`) active at the current state, or `None` if unconstrained.
+    fn current_mask(&self) -> Option<Arc<Vec<u32>>>;
+    /// Walks a candidate speculative draft slice from the current state, returning
+    /// `(valid_prefix_len, per_position_masks[0..=valid_prefix_len])`.
+    fn prepare_speculative_chain(&self, drafts: &[u32]) -> (usize, Vec<Option<Arc<Vec<u32>>>>);
+    /// Optional deterministic single-path forced literal tokens (e.g. JSON keys `{"verdict":"`,
+    /// `","score":`) proposed as zero-cost speculative drafts when DFlash2 diverges from the schema.
+    fn forced_draft_tokens(&self, max_tokens: usize) -> Vec<u32> {
+        let _ = max_tokens;
+        Vec::new()
+    }
+    /// Advances the FSM state by one committed token ID.
+    fn advance_token(&mut self, tok_id: u32) -> bool;
+    /// Records how many FSM-forced jump-forward tokens were accepted by the target model.
+    fn record_jump_tokens(&mut self, _n: usize) {}
+}
+
+struct BatchDFlashSlot {
+    ctx_k: Vec<Arc<CudaBuffer>>,
+    ctx_v: Vec<Arc<CudaBuffer>>,
+    n_ctx: usize,
+    ring_cap: usize,
+    draft_graph: Option<CudaGraphExec>,
+}
+
 pub struct CudaQwen4DFlash2Drafter {
+    device: CudaDevice,
     cfg: DFlash2Config,
     opts: Q4DFlashOptions,
     vocab_size: usize,
@@ -331,6 +363,7 @@ pub struct CudaQwen4DFlash2Drafter {
 
     draft_graph: Option<CudaGraphExec>,
     draft_sampled_graph: Option<CudaGraphExec>,
+    batch_slots: Vec<BatchDFlashSlot>,
 }
 
 impl CudaQwen4DFlash2Drafter {
@@ -565,7 +598,10 @@ impl CudaQwen4DFlash2Drafter {
         let taps_consumed_ev = CudaEvent::new()?;
         let inject_done_ev = CudaEvent::new()?;
 
+        let Uploader { owned, .. } = up;
+
         Ok(Self {
+            device,
             cfg,
             opts: opts.clone(),
             vocab_size,
@@ -575,7 +611,7 @@ impl CudaQwen4DFlash2Drafter {
             ring_cap,
             n_ctx: 0,
             vram_bytes,
-            _owned: up.owned,
+            _owned: owned,
             inject_stream,
             taps_ready_ev,
             taps_consumed_ev,
@@ -630,6 +666,7 @@ impl CudaQwen4DFlash2Drafter {
             sampled_cand_probs_ptr,
             draft_graph: None,
             draft_sampled_graph: None,
+            batch_slots: Vec::new(),
         })
     }
 
@@ -638,7 +675,161 @@ impl CudaQwen4DFlash2Drafter {
     }
 
     pub fn vram_bytes(&self) -> u64 {
-        self.vram_bytes
+        let batch_b: u64 = self
+            .batch_slots
+            .iter()
+            .map(|s| {
+                s.ctx_k.iter().map(|b| b.len() as u64).sum::<u64>()
+                    + s.ctx_v.iter().map(|b| b.len() as u64).sum::<u64>()
+            })
+            .sum();
+        self.vram_bytes + batch_b
+    }
+
+    /// Lazily allocates compact `ring_cap = 1024` per-slot DFlash2 KV rings (`~20 MiB/slot`)
+    /// for up to `QWEN4_BATCH_DFLASH_MAX_SLOTS` (`4`) concurrent batch slots (`C = 2..=4`).
+    pub fn ensure_batch_slots(&mut self, max_slots: usize) -> Result<()> {
+        let need = max_slots.min(QWEN4_BATCH_DFLASH_MAX_SLOTS);
+        if self.batch_slots.len() >= need {
+            return Ok(());
+        }
+        let n_layers = self.cfg.num_hidden_layers;
+        let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let ring_cap = BATCH_DFLASH_RING_CAP.max(self.cfg.effective_sliding_window().next_power_of_two()).min(2048);
+        let bytes = ring_cap * kv_dim * 2;
+        while self.batch_slots.len() < need {
+            let mut ctx_k = Vec::with_capacity(n_layers);
+            let mut ctx_v = Vec::with_capacity(n_layers);
+            for l in 0..n_layers {
+                ctx_k.push(self.device.alloc_zeroed(bytes.max(64), Some(&format!("q4df_bk_{l}")))?);
+                ctx_v.push(self.device.alloc_zeroed(bytes.max(64), Some(&format!("q4df_bv_{l}")))?);
+            }
+            self.batch_slots.push(BatchDFlashSlot {
+                ctx_k,
+                ctx_v,
+                n_ctx: 0,
+                ring_cap,
+                draft_graph: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn reset_batch_slot(&mut self, slot: usize) {
+        if let Some(bs) = self.batch_slots.get_mut(slot) {
+            bs.n_ctx = 0;
+        }
+    }
+
+    pub fn batch_slot_ctx_len(&self, slot: usize) -> usize {
+        self.batch_slots.get(slot).map_or(0, |s| s.n_ctx)
+    }
+
+    pub fn inject_batch_slot(
+        &mut self,
+        stream: &CudaStream,
+        slot: usize,
+        taps: &[u64],
+        tap_tok_off: usize,
+        pos0: usize,
+        n_tok: usize,
+    ) -> Result<()> {
+        if n_tok == 0 || slot >= self.batch_slots.len() {
+            return Ok(());
+        }
+        let n_layers = self.layers.len();
+        let saved_ring = self.ring_cap;
+        let saved_n_ctx = self.n_ctx;
+        let mut saved_k = [0u64; Q4DF_MAX_LAYERS];
+        let mut saved_v = [0u64; Q4DF_MAX_LAYERS];
+        for l in 0..n_layers {
+            saved_k[l] = self.layers[l].ctx_k;
+            saved_v[l] = self.layers[l].ctx_v;
+            self.layers[l].ctx_k = self.batch_slots[slot].ctx_k[l].dev_ptr();
+            self.layers[l].ctx_v = self.batch_slots[slot].ctx_v[l].dev_ptr();
+        }
+        self.ring_cap = self.batch_slots[slot].ring_cap;
+        self.n_ctx = self.batch_slots[slot].n_ctx;
+        let res = self.inject_on(Some(stream), taps, tap_tok_off, pos0, n_tok);
+        let new_n_ctx = self.n_ctx;
+        for l in 0..n_layers {
+            self.layers[l].ctx_k = saved_k[l];
+            self.layers[l].ctx_v = saved_v[l];
+        }
+        self.ring_cap = saved_ring;
+        self.n_ctx = saved_n_ctx;
+        res?;
+        self.batch_slots[slot].n_ctx = new_n_ctx;
+        Ok(())
+    }
+
+    pub fn draft_batch_slot(
+        &mut self,
+        stream: &CudaStream,
+        slot: usize,
+        anchor: u32,
+        max_k: usize,
+    ) -> Result<Vec<u32>> {
+        if slot >= self.batch_slots.len() || self.batch_slots[slot].n_ctx == 0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "dflash2 batch slot {slot} not primed"
+            )));
+        }
+        let n_layers = self.layers.len();
+        let saved_ring = self.ring_cap;
+        let saved_n_ctx = self.n_ctx;
+        let mut saved_k = [0u64; Q4DF_MAX_LAYERS];
+        let mut saved_v = [0u64; Q4DF_MAX_LAYERS];
+        for l in 0..n_layers {
+            saved_k[l] = self.layers[l].ctx_k;
+            saved_v[l] = self.layers[l].ctx_v;
+            self.layers[l].ctx_k = self.batch_slots[slot].ctx_k[l].dev_ptr();
+            self.layers[l].ctx_v = self.batch_slots[slot].ctx_v[l].dev_ptr();
+        }
+        self.ring_cap = self.batch_slots[slot].ring_cap;
+        self.n_ctx = self.batch_slots[slot].n_ctx;
+
+        let res = (|| -> Result<(Vec<u32>, Vec<f32>)> {
+            self.upload_ids(stream)?;
+            self.upload_draft_step(stream, anchor)?;
+            if self.opts.use_graph {
+                if self.batch_slots[slot].draft_graph.is_none() {
+                    GraphCapture::begin(stream)?;
+                    let r = self.launch_draft(stream, false);
+                    let g = GraphCapture::end_instantiate(stream);
+                    r?;
+                    self.batch_slots[slot].draft_graph = Some(g?);
+                }
+                self.batch_slots[slot]
+                    .draft_graph
+                    .as_ref()
+                    .unwrap()
+                    .launch(stream)?;
+            } else {
+                self.launch_draft(stream, false)?;
+            }
+            let st_bytes = std::mem::size_of::<DsStep>();
+            self.step_buf
+                .download_to_pinned_async(stream, &mut self.host_step, st_bytes)?;
+            stream.synchronize()?;
+            let st = self.host_step.read_pod::<DsStep>()?;
+            let k = self.cfg.dflash_config.block_size - 1;
+            Ok((st.tok[..k].to_vec(), st.conf[..k].to_vec()))
+        })();
+
+        for l in 0..n_layers {
+            self.layers[l].ctx_k = saved_k[l];
+            self.layers[l].ctx_v = saved_v[l];
+        }
+        self.ring_cap = saved_ring;
+        self.n_ctx = saved_n_ctx;
+
+        let (toks, confs) = res?;
+        let k_lim = max_k.min(toks.len());
+        let draft_cost_ms = env_f32("LOOPY_QWEN4_DFLASH_DRAFT_COST").unwrap_or(0.25);
+        let conf_pow = env_f32("LOOPY_QWEN4_DFLASH_CONF_POW").unwrap_or(1.60);
+        let keep = select_dflash_draft_count(&confs, k_lim, draft_cost_ms, conf_pow).max(1.min(k_lim));
+        Ok(toks[..keep].to_vec())
     }
 
     pub fn n_short(&self) -> usize {
@@ -1593,6 +1784,34 @@ pub fn generate_qwen4_dflash2_with_vision<F>(
     vision_spans: &[Qwen4ImageSpan],
     cfg: &GenerateConfig,
     run_stats: &mut Q4DFlashRunStats,
+    on_tokens: F,
+) -> Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
+    generate_qwen4_dflash2_with_vision_and_grammar(
+        engine,
+        drafter,
+        prompt_tokens,
+        vision_spans,
+        cfg,
+        run_stats,
+        None,
+        on_tokens,
+    )
+}
+
+/// Runs multimodal DFlash2 block drafting with optional Joint FSM Structured-Output Grammar
+/// verification + deterministic jump-forward (`temp == 0` greedy AND `temp > 0` lossless `p/q`!).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_qwen4_dflash2_with_vision_and_grammar<F>(
+    engine: &mut CudaQwen4Engine,
+    drafter: &mut CudaQwen4DFlash2Drafter,
+    prompt_tokens: &[u32],
+    vision_spans: &[Qwen4ImageSpan],
+    cfg: &GenerateConfig,
+    run_stats: &mut Q4DFlashRunStats,
+    mut grammar: Option<&mut dyn SpecGrammarHook>,
     mut on_tokens: F,
 ) -> Result<GenerationOutput>
 where
@@ -1604,8 +1823,9 @@ where
         ));
     }
     let greedy = cfg.sampling.is_greedy();
-    if (!greedy && cfg.sampling.has_penalties())
-        || matches!(cfg.spec_mode, SpecMode::Off | SpecMode::Suffix)
+    if grammar.is_none()
+        && ((!greedy && cfg.sampling.has_penalties())
+            || matches!(cfg.spec_mode, SpecMode::Off | SpecMode::Suffix))
     {
         return engine.generate_with_vision_callback(prompt_tokens, vision_spans, cfg, on_tokens);
     }
@@ -1621,14 +1841,16 @@ where
     };
     run_stats.hist = vec![0; 16];
 
+    let initial_mask = grammar.as_ref().and_then(|g| g.current_mask());
+    let need_pf_logits = !greedy || initial_mask.is_some();
     let pf_t0 = Instant::now();
     let pf = engine.prefill_with_vision_and_dflash_taps(
         prompt_tokens,
         vision_spans,
-        if greedy {
-            SamplingMode::Greedy
-        } else {
+        if need_pf_logits {
             SamplingMode::Logits
+        } else {
+            SamplingMode::Greedy
         },
         |stream, offset, chunk_len, taps| {
             let lo = offset.max(prompt_win_start);
@@ -1641,7 +1863,29 @@ where
     )?;
     drafter.set_ctx_len(prompt_tokens.len());
     let mut sampler = Sampler::new(cfg.sampling);
-    let first_tok = if greedy {
+    let first_tok = if let Some(ref mask) = initial_mask {
+        if let Some(ref logits) = pf.logits {
+            let mut masked = logits.clone();
+            for (tid, v) in masked.iter_mut().enumerate() {
+                let w = mask.get(tid >> 5).copied().unwrap_or(0);
+                if ((w >> (tid & 31)) & 1) == 0 {
+                    *v = f32::NEG_INFINITY;
+                }
+            }
+            if greedy {
+                masked
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(pf.next_token_id)
+            } else {
+                sampler.sample_with_history(&masked, &[])
+            }
+        } else {
+            pf.next_token_id
+        }
+    } else if greedy {
         pf.next_token_id
     } else if let Some(ref logits) = pf.logits {
         sampler.sample_with_history(logits, &[])
@@ -1698,6 +1942,9 @@ where
     if let Some(reason) = is_stop(first_tok) {
         return Ok(finish(generated, 0.0, spec_stats, reason));
     }
+    if let Some(ref mut g) = grammar {
+        g.advance_token(first_tok);
+    }
     generated.push(first_tok);
     if !drafter.in_shortlist(first_tok) {
         run_stats.shortlist_misses += 1;
@@ -1734,15 +1981,25 @@ where
         let remaining = cfg.max_tokens - generated.len();
         if remaining == 1 {
             drafter.wait_async_taps(engine.dflash_stream())?;
-            let next_tok = if greedy {
+            let m0 = grammar.as_ref().and_then(|g| g.current_mask());
+            let next_tok = if greedy && m0.is_none() {
                 engine.forward_window(&[cur_tok], SamplingMode::Greedy)?.token_ids[0]
             } else {
-                engine.forward_token_sampled(cur_tok, &cfg.sampling, &mut sampler, None, &[])?
+                engine.forward_token_sampled(
+                    cur_tok,
+                    &cfg.sampling,
+                    &mut sampler,
+                    m0.as_deref().map(Vec::as_slice),
+                    &[],
+                )?
             };
             run_stats.plain_steps += 1;
             if let Some(reason) = is_stop(next_tok) {
                 stop_reason = reason;
                 break;
+            }
+            if let Some(ref mut g) = grammar {
+                g.advance_token(next_tok);
             }
             generated.push(next_tok);
             let _ = on_tokens(&[next_tok]);
@@ -1752,21 +2009,35 @@ where
         let max_verify_draft = remaining.saturating_sub(1).min(15);
         let mut draft: Vec<u32> = Vec::new();
         let mut used_suffix = false;
+        let mut used_fsm_jump = false;
         let mut suf_len = 0usize;
 
-        if let Some(sd) = suffix.as_mut() {
-            let mut suf_buf = vec![0u32; max_verify_draft];
-            let n_suf = sd.propose(&mut suf_buf);
-            if n_suf >= suffix_min.min(max_verify_draft) && n_suf > 0 {
-                draft = suf_buf[..n_suf].to_vec();
-                used_suffix = true;
-                suf_len = n_suf;
-                run_stats.suffix_steps += 1;
+        // Deterministic FSM single-path jump-forward: when the JSON schema forces a unique
+        // literal sequence (e.g. `{"verdict":"`, `","score":`), propose it directly at ZERO
+        // drafter cost and verify it in ONE GPU pass!
+        if let Some(ref g) = grammar {
+            let forced = g.forced_draft_tokens(max_verify_draft.min(7));
+            if !forced.is_empty() {
+                draft = forced;
+                used_fsm_jump = true;
+            }
+        }
+
+        if !used_fsm_jump {
+            if let Some(sd) = suffix.as_mut() {
+                let mut suf_buf = vec![0u32; max_verify_draft];
+                let n_suf = sd.propose(&mut suf_buf);
+                if n_suf >= suffix_min.min(max_verify_draft) && n_suf > 0 {
+                    draft = suf_buf[..n_suf].to_vec();
+                    used_suffix = true;
+                    suf_len = n_suf;
+                    run_stats.suffix_steps += 1;
+                }
             }
         }
 
         let mut used_pq_sparse = false;
-        if !used_suffix {
+        if !used_suffix && !used_fsm_jump {
             let k_lim = max_k_cfg.min(max_verify_draft);
             if k_lim > 0 {
                 let td = Instant::now();
@@ -1791,25 +2062,68 @@ where
             }
         }
 
+        // Joint FSM + DFlash2 Grammar Chain Verification: truncate drafts right before the first
+        // grammar-violating token and build per-position GPU logit masks `[0..=valid_drafts]`.
+        let mut grammar_masks: Option<Vec<Option<Arc<Vec<u32>>>>> = None;
+        if let Some(ref g) = grammar {
+            let (valid_len, masks) = g.prepare_speculative_chain(&draft);
+            draft.truncate(valid_len);
+            if valid_len == 0 {
+                used_pq_sparse = false;
+                used_fsm_jump = false;
+            }
+            if masks.iter().any(Option::is_some) {
+                grammar_masks = Some(masks);
+            }
+        }
+
         let mut window = Vec::with_capacity(1 + draft.len());
         window.push(cur_tok);
         window.extend_from_slice(&draft);
         drafter.wait_async_taps(engine.dflash_stream())?;
         let verify_start = engine.seq_len();
         let tv = Instant::now();
-        let (accepted, bonus_tok) = if greedy || draft.is_empty() {
-            if !greedy && draft.is_empty() {
-                let tok =
-                    engine.forward_token_sampled(cur_tok, &cfg.sampling, &mut sampler, None, &[])?;
-                (0usize, tok)
+        let (accepted, bonus_tok, used_plain_step) = if draft.is_empty() {
+            let m0 = grammar_masks
+                .as_ref()
+                .and_then(|ms| ms.first())
+                .and_then(|o| o.as_deref().map(Vec::as_slice));
+            let tok = if greedy && m0.is_none() {
+                engine.forward_window(&[cur_tok], SamplingMode::Greedy)?.token_ids[0]
             } else {
-                let out = engine.forward_verify_with_replay(&window, SamplingMode::Greedy)?;
-                let mut acc = 0usize;
-                while acc < draft.len() && draft[acc] == out.token_ids[acc] {
-                    acc += 1;
+                engine.forward_token_sampled(cur_tok, &cfg.sampling, &mut sampler, m0, &[])?
+            };
+            (0usize, tok, true)
+        } else if let Some(ref gmasks) = grammar_masks {
+            let mask_refs: Vec<Option<&[u32]>> = gmasks
+                .iter()
+                .map(|o| o.as_deref().map(Vec::as_slice))
+                .collect();
+            let dist = if !greedy && used_pq_sparse {
+                let (cids, cprobs, ck) = drafter.sampled_cand_ptrs();
+                SpecDraftDist::SparseQ {
+                    cand_ids_dev: cids,
+                    cand_probs_dev: cprobs,
+                    k: ck,
                 }
-                (acc, out.token_ids[acc])
+            } else {
+                SpecDraftDist::OneHot
+            };
+            let (acc, tok, _gpu_ms) = engine.forward_verify_masked_pq_with_replay(
+                &window,
+                &cfg.sampling,
+                &mut sampler,
+                Some(&mask_refs),
+                dist,
+            )?;
+            (acc, tok, false)
+        } else if greedy {
+            let out = engine.forward_verify_with_replay(&window, SamplingMode::Greedy)?;
+            let mut acc = 0usize;
+            while acc < draft.len() && draft[acc] == out.token_ids[acc] {
+                acc += 1;
             }
+            (acc, out.token_ids[acc], false)
         } else {
             let dist = if used_pq_sparse {
                 let (cids, cprobs, ck) = drafter.sampled_cand_ptrs();
@@ -1828,9 +2142,15 @@ where
                 None,
                 dist,
             )?;
-            (acc, tok)
+            (acc, tok, false)
         };
         run_stats.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+
+        if used_fsm_jump && accepted > 0 {
+            if let Some(ref mut g) = grammar {
+                g.record_jump_tokens(accepted);
+            }
+        }
 
         if draft.is_empty() {
             run_stats.plain_steps += 1;
@@ -1886,15 +2206,22 @@ where
         }
         run_stats.inject_ms += ti.elapsed().as_secs_f64() * 1000.0;
 
-        engine.commit_verify_replay(
-            verify_start,
-            window.len(),
-            n_keep,
-            &draft[..accepted],
-            false,
-        )?;
+        if !used_plain_step {
+            engine.commit_verify_replay(
+                verify_start,
+                window.len(),
+                n_keep,
+                &draft[..accepted],
+                false,
+            )?;
+        }
 
         if !step_emitted.is_empty() {
+            if let Some(ref mut g) = grammar {
+                for &t in &step_emitted {
+                    g.advance_token(t);
+                }
+            }
             drafter.note_tokens(&step_emitted);
             if let Some(sd) = suffix.as_mut() {
                 sd.push_slice(&step_emitted);

@@ -102,9 +102,9 @@ impl CudaQwen4Vision {
             )));
         }
         let head_dim = hidden / n_heads;
-        if head_dim != 72 {
+        if head_dim != 72 && head_dim != 64 {
             return Err(EngineError::Unsupported(format!(
-                "unsupported Qwen4 vision head_dim={head_dim} (expected 72)"
+                "unsupported Qwen vision head_dim={head_dim} (expected 64 or 72)"
             )));
         }
         let patch_size = mmproj

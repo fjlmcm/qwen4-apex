@@ -9,6 +9,8 @@ pub mod inkling2_dspark;
 pub mod inkling2_prefill;
 pub mod inkling2_weights;
 pub mod kv_cache;
+pub mod qwen35_decision;
+pub mod qwen35_weights;
 pub mod qwen4;
 pub mod qwen4_audio;
 pub mod qwen4_batch;
@@ -46,6 +48,10 @@ pub use inkling2_weights::{
     Inkling2LayerWeights, Inkling2LoopWeights, Inkling2RepackMode, Inkling2Weights,
 };
 pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
+pub use qwen35_decision::{
+    CudaQwen35DecisionEngine, Qwen35DecisionInput, Qwen35DecisionOutput, Qwen35DecisionTaskKind,
+};
+pub use qwen35_weights::{Qwen35DecisionWeights, Qwen35ScalarHeadWeights};
 pub use qwen4::{CudaQwen4Engine, UnifiedMtpStepResult};
 pub use qwen4_batch::{
     BatchMtpMode, BatchMtpStepOutput, BatchQwen4Engine, BatchSpecVerifyOutput, Qwen4BatchOptions,

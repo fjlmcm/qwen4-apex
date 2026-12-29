@@ -1,8 +1,9 @@
 # Qwen4-Apex
 
-**`24 GB – 96 GB` NVIDIA GPU 向け Qwen4-35B-A3B ゼロ Python・カスタム再構築（リライト）CUDA + Rust オムニマルチモーダル推論＆ネイティブ意思決定エンジン**
+**`24 GB – 96 GB` NVIDIA GPU 向け ゼロ Python・カスタム再構築（リライト）CUDA + Rust オムニマルチモーダル推論＆統合デュアルブレイン意思決定エンジン（`Qwen4-35B-A3B` + ネイティブ `SenseNova-Decision-4B`）**
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Dual-Brain](https://img.shields.io/badge/Dual--Brain-Qwen4--35B%20%2B%20SenseNova--4B%20%C2%B7%208%E3%83%98%E3%83%83%E3%83%89%20%C2%B7%2012%E3%83%97%E3%83%AA%E3%82%BB%E3%83%83%E3%83%88-ec4899.svg)](#統合デュアルブレイン意思決定エンジンv040)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 12.8](https://img.shields.io/badge/CUDA%2012.8-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Omni](https://img.shields.io/badge/Omni-Vision%20%C2%B7%20Video%20%C2%B7%20Audio%20(AuT--648M)-06b6d4.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
@@ -11,14 +12,15 @@
 
 [English](README.md) | [简体中文](README_zh.md) | **日本語**
 
-**`qwen4-apex`** は、[`loopy`](https://github.com/itsthecsguy/loopy) を基盤に深くリファクタリング＆カスタム再構築（リライト）した、スタンドアロン・ゼロ Python の **CUDA + Rust** オムニマルチモーダル推論＆本番サービングエンジンです。**Qwen4-35B-A3B**（Gated DeltaNet + 疎 Lightning-Indexer QSA + Engram PLE MoE + 27 層 ViT + 32 層 AuT-648M 音声エンコーダ）を、**単一 24 GB RTX 4090**・**デュアル 24 GB ゼロ NCCL `TP=2`**・**32 GB RTX 5090**・**48 GB RTX 4090 / Ada**・**80 GB A800 / H800**・**96 GB RTX PRO 6000** まで一貫して高速稼働させます。単一バイナリで OpenAI（画像・MP4/GIF 動画・`input_audio` 対応）、Anthropic、**FSM + DFlash2 + Jump-Forward 構造化 JSON**、**交錯分割プリフィル**、**3 層 VRAM→Host→NVMe KV キャッシュ**、**Prometheus TTFT/TPOT ヒストグラム**、およびネイティブ `0-Decode` オムニ意思決定（`POST /v1/decide`）を提供します。
+**`qwen4-apex`** は、[`loopy`](https://github.com/itsthecsguy/loopy) を基盤に深くリファクタリング＆カスタム再構築（リライト）した、スタンドアロン・ゼロ Python の **CUDA + Rust** オムニマルチモーダル推論＆**統合デュアルブレイン意思決定エンジン**です。**単一バイナリで 2 つの頭脳を単一 GPU 上に同時稼働（単独稼働も可）**できます：**深層脳 `Qwen4-35B-A3B`**（Gated DeltaNet + 疎 QSA + Engram MoE + 27 層 ViT + 32 層 AuT-648M 音声 + `<think>` 監査・FSM+DFlash2 厳密 JSON 抽出）とネイティブ**高速意思決定脳 `SenseNova-Decision-4B`**（KV キャッシュゼロ・GDN 永続状態ゼロの Packed Ragged `Qwen3.5` CUDA エンジン + `head_dim=64` CUDA ViT + 255 クラス `cls.output` / `bbox` / `temporal`、単独 **`5.50 GiB`**）。OpenAI（`/v1/chat/completions`・`/v1/moderations`）、Anthropic（`/v1/messages`）、Cohere/Jina（`/v1/rerank`）、および統合決定 API（`POST /v1/decisions` / `/v1/systemone`・`POST /v1/decide`）を **8 ヘッドプリミティブ**・**12 業界標準プリセット**・`--presets-dir` YAML/JSON ホットロードと共に提供します。
 
 ---
 
-## 主な成果一覧（`v0.3.0` · 全 4 世代アーキテクチャ・7 構成実機検証済、`24 GB – 96 GB`）
+## 主な成果一覧（`v0.4.0` · 全 4 世代アーキテクチャ・7 構成実機検証済、`24 GB – 96 GB`）
 
 | 機能 | 実機ベンチマーク結果 | 主要カーネル・エンジン最適化 |
 | :--- | :--- | :--- |
+| **🆕 `v0.4.0` 統合デュアルブレイン意思決定エンジン（1 エンジン · 2 つの頭脳：`Qwen4-35B` + `SenseNova-4B`）** | **単独高速脳 `SenseNova-Decision-4B-Q8_0 + mmproj-F16`（4090 48G、`5.50 GiB`、`kv=0`）**：テキスト `C=1` **`127.5K/h`（`28.0 ms`、公式比 `1.46×`）**、`C=64` **`202.3K/h`（`56.2/s`、`2.30×`）**；公式 `parcels.jpg` **`bbox` IoU `98.61%`** & **`55.6K heads/h`**（`C=16`）；`/v1/moderations`・`/v1/rerank` 100% 合格。<br>**単一 GPU デュアルブレイン共存（`Qwen4-35B UD-Q6 + DF2 + SenseNova-4B + ViT`、`39.87 GiB`）**：安全ツール呼出 **`73.0 ms`**（4B のみ）、プロンプト注入攻撃は `4B (75ms) → 35B <think> (1.02s)` へ自動昇格し監査根拠を出力、**1 リクエスト 3 ヘッド（`4B choice+bbox + 35B FSM JSON`）を `547.8 ms`** で完了！ | カスタム再構築ステートレス Packed Ragged `qwen35_decision.cu`（SiLU ゲート GDN RMSNorm + 双方向 GQA-4 `hd=256` + 部分 3D IMRoPE）+ `head_dim=64` Tensor-Core ViT + 8 ヘッド（`DecisionHead` Trait）+ 12 業界プリセット + 条件 DAG（`when`）+ YAML ホットロード + SHA-256 監査ヘッダ |
 | **Blackwell `sm_120a` ネイティブ NVFP4 (`mxf4nvf4` TC) + 単一 `24 GB` 対応（`repack_nvfp4`）** | **RTX 5090 (32 GB, NVFP4 `20.25 GiB`)**：DFlash2 平均 **`749.8 tok/s`**（**最大 `845.2`**）；`mxf4nvf4` TC プリフィル **`10,943` (2K, `+11.0%`) / `10,969 tok/s` (4K, `+10.4%`)**、`C=16` **`1,108.4` (`+8.1%`)**、`C=32` **`1,948.5`**（劣化なし）；NVFP4 + FP8 ViT + DF2 + 32K KV で **`27.4 GiB`**（`--engram-stream` で RAM `1.16 GiB`）。<br>**単一 RTX 4090 (24 GB, NVFP4 `--no-mtp`)**：ピン留め **`526.7 tok/s`**（最大 **`589.8`**）、ストリーム **`445.5 tok/s`**、**`23.23 GiB` VRAM / `0.98 GiB` ホスト RAM**、`5/5` QA 合格！ | カスタム再構築 `sm_120a` 3段 `cp.async` `mxf4nvf4` FP4×FP4 TC MoE（`qwen4_mmq_nvfp4.cuh`、`n_tok >= 64`）+ `sm_89/90/120a` FP8×FP8 TC 密 GEMM（`qwen4_mmq_fp8.cuh`）+ 公式 `repack_nvfp4`（28.5秒、`cos=0.9955`） |
 | **ゼロ NCCL P2P `TP=2 / EP=2`（`--tp 2`、`2× 24 GB` で `UD-Q6_K_XL`）** | **`2× RTX 4090 24 GB`（`--tp 2 --no-mtp`、`UD-Q6_K_XL + DFlash2 + FP8 ViT + 32K FP8 KV`、GPU0 `22.2G` / GPU1 `13.2G`）**：`C=1` **`426.2 tok/s`**（最大 **`531.6`**）· 720p OCR **`484.9 tok/s`** · `C=4` **`386.1`** · `C=8` **`621.0`** · `C=16` **`765.4 tok/s`**！ | ゼロ NCCL CUDA P2P AllReduce + Expert-Parallel MoE 分散（GPU0 `0..128` / GPU1 `128..256`）により 24 GB×2 枚で準ロスレス品質＆高並列を実現 |
 | **交錯分割プリフィル + 適応 Batch MTP + Batch DFlash2 (`C=2..4`)** | **交錯分割プリフィル（`--chunk-prefill 512`、4090 48G）**：5,797-tok 長文バースト時の最大ストリーム停止 **Max ITL を `7.39×` 削減（`780.8 → 105.7 ms`）**。<br>**適応 Batch MTP（`auto`、A800 `Q4_K_M`）**：24 draft 試行後に **`176` 回自動回避**し、負 ROI（`0.843×/0.868×`）を **`0.989×/0.995×`** へ回復（4090 48G は `+23.4%` `C=2` 維持）。<br>**Batch DFlash2（`C=2..4`、`--no-mtp` 対応、`+120 MiB`）**：5090 NVFP4 `C=2` **`609.3 tok/s` (`+25.1%`、`2/2` 完全一致)**、`C=4` **`705.8` (`4/4` 完全一致、採択率 `82.2%`)**；A800 `C=2` **`+10.6%`**！ | `Prefilling` 交錯ウェーブスケジューラ + リアルタイム `tok/s` 適応 MTP 制御 + 16 スロットゼロ再計算 GDN/PLE チェックポイント（`n_ver <= 16`） |
@@ -69,7 +71,25 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
 ./loopy-linux-x64 serve Qwen4-35B-A3B-NVFP4.gguf \
   --ple engram-Q8_0.gguf_file --engram-stream --no-mtp --assistant ./dflash2 \
   --kv-bits 8 --parallel 1 --ctx-size 16384 --host 0.0.0.0 --port 8000
+
+# v0.4.0 単一 GPU デュアルブレイン（Qwen4-35B + SenseNova-4B 共存、48G カードで 39.87 GiB）:
+./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
+  --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
+  --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
+  --decision-mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
+  --presets-dir ./my_presets --decision-profile decisive \
+  --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 ```
+
+---
+
+## 統合デュアルブレイン意思決定エンジン（`v0.4.0`）
+
+![Qwen4-Apex v0.4.0 統合デュアルブレイン意思決定エンジン](docs/assets/dual_brain_decision_ja.svg)
+
+- **1 エンジン · 2 つの頭脳**：**SenseNova-Decision-4B** 単独（`5.50 GiB`）、**Qwen4-35B-A3B** 単独、または**単一プロセス・単一 GPU 共存**（RTX 4090 48G で `39.87 GiB`）を切り替え可能。`routing: "cascade_auto"` により通常判定は 4B が `28–75 ms` で処理し、低確信・高リスク案件のみ 35B `<think>` 監査および FSM+DFlash2 JSON 抽出へ自動昇格します。
+- **8 ヘッドプリミティブ + 拡張可能 `DecisionHead` Trait + 条件 DAG（`when`）**：`choice`、`boolean`/`noul`、`score`、`multi_label`、`pairwise`（対称位置バイアス除去）、`rank`、`bbox`（公式比 IoU `98.61%`）、`temporal_grounding`、`extract`（35B 厳密 JSON Schema）。
+- **12 業界標準プリセット + YAML/JSON ホットロード + SHA-256 監査ヘッダ**：Trust & Safety（`safety.mlcommons.v1` / `safety.openai_compat.v1` / `safety.cn_content.v1`）、Guardrails（`guardrail.owasp_llm.v1` / `guardrail.agent_action.v1`）、Judge & RAG（`judge.rubric_5pt.v1` / `judge.pairwise_arena.v1` / `rag.rerank.v1` / `rag.faithfulness.v1`）、Vision/Video（`vision.gui_ground.v1` / `vision.defect_inspect.v1` / `video.event_clip.v1`）。ドロップイン互換 `/v1/decisions`（`/v1/systemone`）、`/v1/moderations`、`/v1/rerank` 対応（[`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)）。
 
 ### 方法 C — Docker / GitHub Container Registry（`ffmpeg` 同梱）
 
@@ -92,6 +112,7 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 | **単一 `24 GB` GPU で 35B-A3B を実用速度で動かしたい** | **`単一 RTX 4090 (24 GB)`** | **`NVFP4` (`20.25 GiB`) + `--no-mtp` + `DFlash2`** — `23.2 GiB` VRAM（`--engram-stream` でホスト RAM **`< 1 GiB`**）、**`445.5–526.7 tok/s`**（最大 **`589.8`**）、`5/5` QA 合格。 |
 | **`24 GB × 2` ワークステーションで準ロスレス＋視覚＋高並列** | **`2× RTX 4090 (24 GB)`** | **`UD-Q6_K_XL` + `--tp 2 --no-mtp` + `FP8 ViT`** — ゼロ NCCL EP=2（`22.2G + 13.2G`）で `C=1` **`426–532 tok/s`**、720p OCR `485`、`C=16` **`765 tok/s`**。 |
 | **個人最速コーディング・厳密 JSON・Blackwell FP4** | **`RTX 5090 (32 GB)`** | **`NVFP4` + `DFlash2`**（**平均 `749.8`・最大 `845.2 tok/s`**、`10.97K` プリフィル、厳密 JSON **`345–418 tok/s`**、Batch DF2 `C=2` **`609 tok/s`**）または `UD-Q6 --no-mtp` / `Q4 1M`。 |
+| **企業向けデュアルブレイン意思決定ゲートウェイ（4B 高速判定＋35B `<think>` 監査＋JSON）** | **`RTX 4090 48 GB`** / **`PRO 6000 (96 GB)`** *（4B 単独は `8 GB+` 可）* | **`Qwen4-35B UD-Q6` + `--decision-model SenseNova-4B-Q8`** — 単一 48G カードに **`39.87 GiB`** で共存（安全呼出 `73ms`・攻撃自動 35B 監査・3ヘッド `548ms`）；4B 単独なら **`5.50 GiB`** で **`202.3K/h`**。 |
 | **万能本番機：準ロスレス Omni（視覚＋動画＋音声）＋ 1M FP8 ＋ 3 層 KV** | **`RTX 4090 48 GB`** *(`L40S` / `6000 Ada`)* | **`UD-Q6_K_XL` + Omni**（全機能 `36.5 GiB`、音声判定 `93.2K/h`・画像 `65.7K/h`・動画 `40.8K/h`）、交錯プリフィル **`7.39×`**、3 層 KV **`4.64×`/`1.82×`**、1M FP8 `43 GiB`。 |
 | **企業向け 128 並列 API・数百万トークン KV プール** | **`RTX PRO 6000 (96 GB)`** / **`H800 (80 GB)`** | **`UD-Q6_K_XL` + `DFlash2`** — `C=128` **`3,380 E2E`**（PRO 6000）/ **`2,646 E2E`**（H800）。`v0.3.0` で H800 FP16 TC DFlash2 が **`368.3 tok/s`（`+41.1%`、最大 `477.6`）** へ大幅高速化。 |
 | **既存 Ampere クラスタ活用（`A100 / A800 80 GB`）** | **`A800 / A100 (80 GB)`** | **`Q4_K_M` + `DFlash2` + 適応 Batch MTP** — DFlash2 が **`316.8 tok/s`（`+63.4%`、最大 `386.4`）** に向上、`C=128` `2,305 E2E`、適応 MTP 自動回避（`0.995×`）。 |
@@ -115,4 +136,4 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 **MIT OR Apache-2.0** デュアルライセンス（[`LICENSE-MIT`](LICENSE-MIT)、[`LICENSE-APACHE`](LICENSE-APACHE)、[`NOTICE`](NOTICE)）。
 
 - [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)（MIT OR Apache-2.0）を基盤にリファクタリング＆大幅拡張。
-- モデル・量子化エコシステム（重みファイルは本リポジトリに含まれません）：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen)、[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)、[`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF)、[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。
+- モデル・量子化エコシステム（重みファイルは本リポジトリに含まれません）：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen)、[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)、[`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF)、[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)、[`OpenSenseNova/SenseNova-Decision`](https://github.com/OpenSenseNova/SenseNova-Decision)（Apache-2.0）。

@@ -1,8 +1,9 @@
 # Qwen4-Apex
 
-**Custom-Rewritten Zero-Python CUDA + Rust Omni-Multimodal Inference & Native Decision Engine for Qwen4-35B-A3B across `24 GB – 96 GB` NVIDIA GPUs**
+**Custom-Rewritten Zero-Python CUDA + Rust Omni-Multimodal Inference & Unified Dual-Brain Decision Engine (`Qwen4-35B-A3B` + Native `SenseNova-Decision-4B`) across `24 GB – 96 GB` NVIDIA GPUs**
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Dual-Brain](https://img.shields.io/badge/Dual--Brain-Qwen4--35B%20%2B%20SenseNova--4B%20%C2%B7%208%20Heads%20%C2%B7%2012%20Presets-ec4899.svg)](#unified-dual-brain-decision-engine-v040)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 12.8](https://img.shields.io/badge/CUDA%2012.8-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Omni](https://img.shields.io/badge/Omni-Vision%20%C2%B7%20Video%20%C2%B7%20Audio%20(AuT--648M)-06b6d4.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
@@ -11,14 +12,15 @@
 
 **English** | [简体中文](README_zh.md) | [日本語](README_ja.md)
 
-**`qwen4-apex`** is a standalone, zero-Python, custom-rewritten **CUDA + Rust** omni-multimodal inference and production serving engine built to push **Qwen4-35B-A3B** (hybrid Gated DeltaNet + Sparse Lightning-Indexer QSA + Engram PLE MoE + 27-layer Vision/Video ViT + 32-layer AuT-648M Audio encoder) to its hardware roofline from a **single 24 GB RTX 4090** up to **96 GB RTX PRO 6000** (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)). A single compiled binary exposes OpenAI (`/v1/chat/completions` with `image_url`, `video_url` MP4/GIF, `video_frames`, and `input_audio`), Anthropic (`/v1/messages` with native image blocks), **Joint FSM + DFlash2 + Jump-Forward** `JSON Schema`, **Interleaved Chunked Prefill**, **3-Tier VRAM→Host→NVMe Prefix Cache**, **Prometheus TTFT/TPOT Histograms**, **Zero-NCCL `TP=2 / EP=2`**, and a native `0-Decode` omni decision engine (`POST /v1/decide`).
+**`qwen4-apex`** is a standalone, zero-Python, custom-rewritten **CUDA + Rust** omni-multimodal inference and **Unified Dual-Brain Decision Engine** (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)). **One binary drives two brains simultaneously on a single GPU (or standalone)**: **Qwen4-35B-A3B** (Deep Brain: Gated DeltaNet + Sparse Lightning-Indexer QSA + Engram PLE MoE + 27-layer Vision/Video ViT + 32-layer AuT-648M Audio + `<think>` audit & Joint FSM+DFlash2 JSON extraction) and native **SenseNova-Decision-4B** (Fast Decision Brain: zero-KV, zero-GDN-state Packed Ragged Batch `Qwen3.5` CUDA engine + native `head_dim=64` CUDA ViT + `255`-class `cls.output`, `bbox` & `temporal_grounding` heads in **`5.50 GiB`**). Exposes OpenAI (`/v1/chat/completions`, `/v1/moderations`), Anthropic (`/v1/messages`), Cohere/Jina (`/v1/rerank`), and Unified Decisions (`POST /v1/decisions` / `/v1/systemone` & `POST /v1/decide`) with **8 Head Primitives**, **12 Built-In Industry Presets**, and `--presets-dir` YAML/JSON hot-loading.
 
 ---
 
-## Key Capabilities at a Glance (`v0.3.0` · Verified Across 4 NVIDIA Architectures & 7 GPU Tiers, `24 GB – 96 GB`)
+## Key Capabilities at a Glance (`v0.4.0` · Verified Across 4 NVIDIA Architectures & 7 GPU Tiers, `24 GB – 96 GB`)
 
 | Capability | Measured Hardware Result | Key Kernel / Engine Innovation |
 | :--- | :--- | :--- |
+| **🆕 `v0.4.0` Unified Dual-Brain Decision Engine (`1 Engine · 2 Brains`: `Qwen4-35B` + Native `SenseNova-4B`)** | **Standalone `SenseNova-Decision-4B-Q8_0 + mmproj-F16` (4090 48G, `5.50 GiB` VRAM, `kv=0`)**: Text `C=1` **`127.5K/h` (`28.0 ms`, `1.46×` vs official)**, `C=64` **`202.3K/h` (`56.2/s`, `2.30×`)**; official `parcels.jpg` **`bbox` IoU `98.61%`** (`0.9861`) & **`55.6K heads/h`** (`C=16`); `/v1/moderations` & `/v1/rerank` 100% PASS.<br>**Single-Card Dual-Brain (`Qwen4-35B UD-Q6 + DFlash2 + SenseNova-4B + ViT`, `39.87 GiB` on ONE 4090 48G)**: Safe agent call **`73.0 ms`** (`4B` only); prompt-injection attack auto-escalates `4B (75ms) → 35B <think> (1.02s)` w/ full audit rationale; **3-Head All-in-One (`4B choice + 4B bbox + 35B FSM JSON`)** in **`547.8 ms`**! | Custom-rewritten stateless Packed Ragged Batch `qwen35_decision.cu` (exact SiLU-gated GDN RMSNorm + Bidirectional GQA-4 `hd=256` + Partial 3D IMRoPE) + `head_dim=64` Tensor-Core ViT + 8 head primitives (`DecisionHead` trait) + 12 industry presets + Conditional DAG (`when`) + YAML hot-load + SHA-256 audit headers |
 | **Blackwell `sm_120a` Native NVFP4 (`mxf4nvf4` TC) + Single `24 GB` Unlock (`repack_nvfp4`)** | **RTX 5090 (32 GB, NVFP4 `20.25 GiB`)**: **`749.8 tok/s`** avg (**peak `845.2`**) DFlash2; native `mxf4nvf4` TC Prefill **`10,943` (2K, `+11.0%`) / `10,969 tok/s` (4K, `+10.4%`)**, `C=16` **`1,108.4` (`+8.1%`)**, `C=32` **`1,948.5`** (zero regression); full NVFP4 + FP8 ViT + DFlash2 + 32K KV in **`27.4 GiB`** (`1.16 GiB` Host RSS w/ `--engram-stream`!).<br>**Single RTX 4090 (24 GB, NVFP4 `--no-mtp`)**: **`526.7 tok/s`** (peak **`589.8`**) pinned or **`445.5 tok/s`** (peak `537.6`) in **`23.23 GiB` VRAM / `0.98 GiB` Host RSS**, `5/5` QA PASS! | Custom-rewritten `sm_120a` 3-stage `cp.async` `mxf4nvf4` FP4×FP4 TC grouped MoE (`qwen4_mmq_nvfp4.cuh`, `n_tok >= 64`) + `sm_89/90/120a` blockwise-64 FP8×FP8 TC dense GEMM (`qwen4_mmq_fp8.cuh`) + non-Blackwell fused NVFP4 MMQ + official `repack_nvfp4` converter (`28.5s`, `cos=0.9955`) |
 | **Zero-NCCL P2P `TP=2 / EP=2` (`--tp 2`) on `2× 24 GB` Cards** | **`2× RTX 4090 24 GB` (`--tp 2 --no-mtp`, `UD-Q6_K_XL + DFlash2 + FP8 ViT + 32K FP8 KV`, GPU0 `22.2 GiB` / GPU1 `13.2 GiB`)**: `C=1` DFlash2 **`426.2 tok/s`** (peak **`531.6`**) · 720p OCR **`484.9 tok/s`** · `C=4` **`386.1`** · `C=8` **`621.0`** · `C=16` **`765.4 tok/s`**! | Zero-NCCL CUDA P2P / mapped-host AllReduce + Expert-Parallel MoE (`exp 0..128` on GPU0, `exp 128..256` on GPU1) running near-lossless `UD-Q6_K_XL` across dual 24 GB cards |
 | **Interleaved Chunked Prefill + Adaptive Batch MTP + Batch DFlash2 (`C=2..4`)** | **Chunked Prefill (`--chunk-prefill 512`, 4090 48G `UD-Q6`)**: Cuts worst streaming freeze **Max ITL `7.39×` (`780.8 → 105.7 ms`)** under 2× 5,797-tok bursts.<br>**Adaptive Batch MTP (`auto`, A800 `Q4_K_M`)**: Auto-probes 24 drafts → triggers **`176` bypasses**, recovering `0.843×/0.868×` negative ROI to **`0.989×/0.995×`** (4090 48G `UD-Q6` keeps **`+23.4%`** `C=2` / **`+15.3%`** `C=4`!).<br>**Batch DFlash2 (`C=2..4`, works w/ `--no-mtp`, `+120 MiB` VRAM)**: 5090 NVFP4 `C=2` **`609.3 tok/s` (`+25.1%`, `304.6/user`, `2/2` bit-exact)**, `C=4` **`705.8` (`4/4` bit-exact, `82.2%` accept)**; A800 `C=2` **`+10.6%`** (`80.6%` accept)! | True `ActiveQwen4SlotState::Prefilling` wave interleaving + closed-loop live `tok/s` Adaptive MTP ROI controller + 16-slot zero-replay GDN/PLE checkpoints (`n_ver = C*(k+1) <= 16`) |
@@ -80,7 +82,35 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file \
   --mmproj ~/.cache/loopy/models/mmproj-BF16.gguf \
   --tp 2 --no-mtp --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
+
+# 4. v0.4.0 Unified Dual-Brain Decision Engine (Qwen4-35B + Native SenseNova-4B on ONE 48G–96G GPU, 39.87 GiB):
+./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
+  --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
+  --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
+  --decision-mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
+  --presets-dir ./my_presets --decision-profile decisive \
+  --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
+
+# 5. v0.4.0 Standalone SenseNova-Decision-4B Fast Brain (Only 5.50 GiB VRAM, zero KV cache, C=64 202.3K/h!):
+./loopy-linux-x64 serve ./SenseNova-Decision-4B-Q8_0.gguf \
+  --mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
+  --presets-dir ./my_presets --parallel 64 --host 0.0.0.0 --port 8000
 ```
+
+---
+
+## Unified Dual-Brain Decision Engine (`v0.4.0`)
+
+![Qwen4-Apex v0.4.0 Unified Dual-Brain Decision Engine](docs/assets/dual_brain_decision.svg)
+
+- **1 Engine, 2 Brains**: Run **SenseNova-Decision-4B** standalone (`5.50 GiB`), **Qwen4-35B-A3B** standalone, or **both co-resident in ONE process & ONE GPU** (`39.87 GiB` on RTX 4090 48 GB) with `routing: "cascade_auto"` (`4B` screens at `28–75 ms` → uncertain or high-risk cases automatically escalate to `35B` `<think>` audit & Joint FSM+DFlash2 JSON extraction!).
+- **8 Core Head Primitives + Extensible `DecisionHead` Trait + Conditional DAG (`when`)**: `choice`, `boolean`/`noul`, `score`, `multi_label`, `pairwise` (symmetric position-bias debiasing), `rank`, `bbox`/`box` (`98.61%` IoU vs SenseNova official), `temporal_grounding`, and `extract` (`35B` strict JSON Schema).
+- **12 Built-In Industry Presets + `--presets-dir` YAML/JSON Hot-Load + SHA-256 Audit Headers**:
+  - **Trust & Safety**: `safety.mlcommons.v1`, `safety.openai_compat.v1`, `safety.cn_content.v1`
+  - **Guardrails**: `guardrail.owasp_llm.v1`, `guardrail.agent_action.v1`
+  - **Judge & RAG**: `judge.rubric_5pt.v1`, `judge.pairwise_arena.v1`, `rag.rerank.v1`, `rag.faithfulness.v1`
+  - **Vision & Video**: `vision.gui_ground.v1`, `vision.defect_inspect.v1`, `video.event_clip.v1`
+- **Multi-Protocol Drop-In Endpoints**: `POST /v1/decisions` (alias `/v1/systemone`), `GET /v1/decisions/presets`, `POST /v1/moderations` (OpenAI drop-in), `POST /v1/rerank` (Cohere/Jina drop-in), plus legacy `POST /v1/decide` (see [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)).
 
 ### Option C — Docker / GitHub Container Registry (Includes `ffmpeg` for MP4/WebM Video & Audio)
 
@@ -105,6 +135,7 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 | **Single `24 GB` home desktop card running full 35B-A3B!** | **`Single RTX 4090 (24 GB)`** | **`NVFP4` (`20.25 GiB`) + `--no-mtp` + `DFlash2`** — Fits in `23.2 GiB` VRAM (**`< 1 GiB` Host RAM** with `--engram-stream`!) and streams code at **`445.5–526.7 tok/s`** (peak **`589.8`**), passing `5/5` QA checks! | Repack `NVFP4` + `--no-mtp --engram-stream` |
 | **Dual `24 GB` workstation cards running near-lossless `UD-Q6_K_XL` + Vision** | **`2× RTX 4090 (24 GB)`** | **`UD-Q6_K_XL` + `--tp 2 --no-mtp` + `DFlash2` + `FP8 ViT`** — Zero-NCCL P2P splits experts across both cards (`22.2G + 13.2G`), hitting **`426–532 tok/s`** `C=1`, **`485 tok/s`** 720p OCR, and **`765 tok/s`** at `C=16`! | `--tp 2 --no-mtp --mmproj ... --parallel 16` |
 | **Fastest single desktop GPU for coding, structured JSON & Blackwell FP4** | **`RTX 5090 (32 GB)`** | **`NVFP4` (`20.25 GiB`) + `DFlash2`** (`749.8` avg, **peak `845.2 tok/s`**, **`10.97K tok/s`** `mxf4nvf4` prefill, **`345–418 tok/s`** strict JSON, **`609 tok/s`** Batch DFlash2 `C=2`) — or **`UD-Q6_K_XL` `--no-mtp`** (`588 tok/s`, `>FP8` quality) — or **`Q4_K_M`** for full **`1M`** context & **`C=64` (`3,256 E2E`)**! | `NVFP4` or `QUALITY=ud-q6` / `ENABLE_VISION=1` |
+| **Enterprise Dual-Brain Decision Gateway (`4B` Fast Screen + `35B` `<think>` Audit + `bbox` + Strict JSON)** | **`RTX 4090 48 GB`** / **`RTX PRO 6000 (96 GB)`** *(or `8 GB+` GPU for `4B` alone)* | **`Qwen4-35B UD-Q6` + `--decision-model SenseNova-4B-Q8`** — Both brains co-reside in **`39.87 GiB`** on ONE 48 GB GPU (`73 ms` safe fast-path, automatic `<think>` audit on attacks, `548 ms` 3-head `choice+bbox+JSON`); or run `4B` alone in **`5.50 GiB`** at **`202.3K/h`**! | `--decision-model SenseNova-4B.gguf --presets-dir ...` |
 | **All-around production workhorse: near-lossless Omni (Vision + Video + Audio) + `1M` FP8 + 3-Tier KV** | **`RTX 4090 48 GB`** *(or `L40S` / `RTX 6000 Ada`)* | **`UD-Q6_K_XL` + `Q8_0` Engram + Vision/Video + Audio (`AuT-648M`)** — Co-resident in `36.5 GiB` (`93K audio/h`, `65.7K img/h`, `40.8K vid/h`), **`7.39×`** lower Max ITL via `--chunk-prefill 512`, **`4.64×` Host / `1.82×` NVMe** KV reload, and **`1M FP8`** in `43 GiB`! | `ENABLE_VISION=1 ./scripts/deploy_local_gpu.sh` |
 | **Enterprise high-concurrency API & multi-million-token shared memory pool** | **`RTX PRO 6000 (96 GB)`**<br>or **`H800 / H100 (80 GB)`** | **`UD-Q6_K_XL` + `Q8_0` Engram + `DFlash2`** — Handles **128 simultaneous chats** (`3,380 E2E` PRO 6000 / `2,646 E2E` H800) with **5.45M–10.04M** KV pool. In `v0.3.0`, H800 FP16 TC DFlash2 jumps **`+41.1%`** to **`368.3 tok/s` (peak `477.6`)**, beating MTP by `+15%`! | `./scripts/deploy_local_gpu.sh` |
 | **Existing Ampere data-center cluster reuse (`A100 / A800 80 GB`)** | **`A800 / A100 (80 GB)`** | **`Q4_K_M` + `DFlash2` + `Adaptive Batch MTP`** — `v0.3.0` lifts A800 DFlash2 **`+63.4%`** to **`316.8 tok/s` (peak `386.4`)**, runs `C=128` at **`2,305 E2E`**, and auto-bypasses negative-ROI Batch MTP (`0.995×`)! | `QUALITY=q4 ./scripts/deploy_local_gpu.sh` |
@@ -166,4 +197,4 @@ python3 benchmarks/verify_decide.py
 Dual-licensed under **MIT OR Apache-2.0** (see [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE), and [`NOTICE`](NOTICE)).
 
 - Deeply refactored and extended from [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy) (MIT OR Apache-2.0).
-- Model ecosystem credits (weights are **not** bundled in this repository): [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen), [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q6_K_XL`, `engram-Q8_0` & `mmproj-BF16.gguf`), [`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF), and [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+- Model ecosystem credits (weights are **not** bundled in this repository): [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen), [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q6_K_XL`, `engram-Q8_0` & `mmproj-BF16.gguf`), [`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF), [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), and [`OpenSenseNova/SenseNova-Decision`](https://github.com/OpenSenseNova/SenseNova-Decision) (Apache-2.0, `SenseNova-Decision-4B` architecture & evaluation conventions).

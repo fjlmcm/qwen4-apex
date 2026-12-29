@@ -330,6 +330,9 @@ pub fn execute(mut args: ReferenceArgs) -> anyhow::Result<()> {
     let arch = detect_architecture(&gguf)?;
     match arch {
         ModelArch::Qwen4 => {}
+        ModelArch::Qwen35Decision => {
+            anyhow::bail!("loopy reference does not cover Qwen3.5 decision checkpoints; verify via `loopy serve` /v1/decisions.")
+        }
         ModelArch::Inkling2 => {
             anyhow::ensure!(
                 args.device == RefDevice::Cpu,

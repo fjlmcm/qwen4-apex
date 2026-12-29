@@ -9,6 +9,7 @@ use crate::error::{CoreError, Result};
 pub enum ModelArch {
     Gemma4,
     Qwen4,
+    Qwen35Decision,
     Inkling2,
     Glimmer,
 }
@@ -18,6 +19,7 @@ impl ModelArch {
         match self {
             Self::Gemma4 => "Gemma4",
             Self::Qwen4 => "Qwen4",
+            Self::Qwen35Decision => "Qwen35Decision",
             Self::Inkling2 => "Inkling2",
             Self::Glimmer => "Glimmer",
         }
@@ -31,6 +33,7 @@ pub fn detect_architecture(gguf: &GgufFile) -> Result<ModelArch> {
     })?;
     match arch {
         "qwen4exp" => Ok(ModelArch::Qwen4),
+        "qwen35" => Ok(ModelArch::Qwen35Decision),
         "inkling2" | "inkling2_loop" => Ok(ModelArch::Inkling2),
         "muse-glimmer" => Ok(ModelArch::Glimmer),
         "gemma3" | "gemma4" | "gemma4-assistant" => Ok(ModelArch::Gemma4),

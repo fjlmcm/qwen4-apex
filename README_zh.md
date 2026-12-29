@@ -1,8 +1,9 @@
 # Qwen4-Apex
 
-**面向 `24 GB – 96 GB` NVIDIA GPU 的 Qwen4-35B-A3B 零 Python、深度重写 CUDA + Rust 全模态推理与原生决策引擎**
+**面向 `24 GB – 96 GB` NVIDIA GPU 的零 Python、深度重写 CUDA + Rust 全模态推理与统一双脑决策引擎（`Qwen4-35B-A3B` + 原生 `SenseNova-Decision-4B`）**
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Dual-Brain](https://img.shields.io/badge/双脑引擎-Qwen4--35B%20%2B%20SenseNova--4B%20%C2%B7%208大决策头%20%C2%B7%2012行业预设-ec4899.svg)](#统一双脑行业级决策引擎v040)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 12.8](https://img.shields.io/badge/CUDA%2012.8-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Omni](https://img.shields.io/badge/Omni-视觉%20%C2%B7%20视频%20%C2%B7%20音频%20(AuT--648M)-06b6d4.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
@@ -11,14 +12,15 @@
 
 [English](README.md) | **简体中文** | [日本語](README_ja.md)
 
-**`qwen4-apex`** 是一套独立部署、零 Python 依赖、基于 **CUDA + Rust** 深度重写的全模态推理与生产级服务引擎（在 [`loopy`](https://github.com/itsthecsguy/loopy) 基础上深度重构并大幅扩展），专门将 **Qwen4-35B-A3B**（Gated DeltaNet + 稀疏闪电索引 QSA + Engram PLE MoE + 27 层视觉/视频 ViT + 32 层 AuT-648M 音频编码器）压榨至硬件极限，完整覆盖从 **单张 24 GB RTX 4090**、**双 24 GB 零 NCCL `TP=2`**、**32 GB RTX 5090**、**48 GB RTX 4090 / Ada**、**80 GB A800 / H800** 到 **96 GB RTX PRO 6000** 的全档位显卡。单份二进制同时提供 OpenAI（`/v1/chat/completions`，含 `image_url`、`video_url` MP4/GIF、`video_frames` 与 `input_audio`）、Anthropic（`/v1/messages` 原生图块）、**联合 FSM + DFlash2 + Jump-Forward** 结构化 `JSON Schema`、**真实交错分块预填充**、**VRAM→主存→NVMe 三级前缀缓存**、**Prometheus TTFT/TPOT 直方图** 以及全模态 `0-Decode` 决策引擎（`POST /v1/decide`）。
+**`qwen4-apex`** 是一套独立部署、零 Python 依赖、基于 **CUDA + Rust** 深度重写的全模态推理与**统一双脑决策引擎**（在 [`loopy`](https://github.com/itsthecsguy/loopy) 基础上深度重构并大幅扩展）。**1 套引擎可同时开启 2 颗大脑（亦可各自独立运行）**：**深度脑 `Qwen4-35B-A3B`**（Gated DeltaNet + 稀疏闪电索引 QSA + Engram PLE MoE + 27 层视觉/视频 ViT + 32 层 AuT-648M 音频 + `<think>` 深度审计与联合 FSM+DFlash2 严格 JSON 提取）与原生**快决策脑 `SenseNova-Decision-4B`**（零 KV 缓存、零持久 GDN 状态的 Packed Ragged 批处理 `Qwen3.5` CUDA 引擎 + 原生 `head_dim=64` CUDA 视觉 ViT + 255 类 `cls.output` / `bbox` 目标定位 / `temporal` 时序定位，独立仅占 **`5.50 GiB`**）。单份二进制提供 OpenAI（`/v1/chat/completions`、`/v1/moderations`）、Anthropic（`/v1/messages`）、Cohere/Jina（`/v1/rerank`）及统一决策网关（`POST /v1/decisions` / `/v1/systemone`、`POST /v1/decide`），内置 **8 大决策头原语**、**12 套行业标准预设**与 `--presets-dir` YAML/JSON 热加载。
 
 ---
 
-## 核心能力速览（`v0.3.0` · 4 代 NVIDIA 架构、7 档真机全验证，`24 GB – 96 GB`）
+## 核心能力速览（`v0.4.0` · 4 代 NVIDIA 架构、7 档真机全验证，`24 GB – 96 GB`）
 
 | 核心能力 | 真机实测成绩 | 关键内核 / 引擎创新 |
 | :--- | :--- | :--- |
+| **🆕 `v0.4.0` 统一双脑决策引擎（1 套引擎同时开 2 颗大脑：`Qwen4-35B` + 原生 `SenseNova-4B`）** | **独立快脑 `SenseNova-Decision-4B-Q8_0 + mmproj-F16`（4090 48G，仅 `5.50 GiB` 显存，`kv=0`）**：文本 `C=1` **`12.75万/h`（`28.0 ms`，比官方快 `1.46×`）**，`C=64` **`20.23万/h`（`56.2/s`，`2.30×`）**；官方 `parcels.jpg` **`bbox` IoU 达 `98.61%`**（`0.9861`）且 `C=16` 达 **`5.56万 heads/h`**；`/v1/moderations` 与 `/v1/rerank` 100% 通过。<br>**单卡双脑同驻（`Qwen4-35B UD-Q6 + DFlash2 + SenseNova-4B + 视觉`，单张 4090 48G 仅占 `39.87 GiB`）**：安全 Agent 调用纯 4B **`73.0 ms`** 放行；提示词注入攻击自动 `4B (75ms) → 35B <think> (1.02s)` 拦截并输出完整审计理由；**单请求三头合一（`4B 路由 + 4B bbox + 35B 严格 JSON`）仅 `547.8 ms`**！ | 深度重写无状态 Packed Ragged `qwen35_decision.cu`（精确 SiLU 门控 GDN RMSNorm + 双向 GQA-4 `hd=256` + 部分 3D IMRoPE）+ `head_dim=64` Tensor-Core 视觉 ViT + 8 大原语（可扩展 `DecisionHead` Trait）+ 12 行业预设 + 条件 DAG（`when`）+ YAML 热加载 + SHA-256 审计指纹 |
 | **Blackwell `sm_120a` 原生 NVFP4 (`mxf4nvf4` TC) + 单 `24 GB` 显卡解锁（官方 `repack_nvfp4`）** | **RTX 5090 (32 GB, NVFP4 `20.25 GiB`)**：锁页 DFlash2 均速 **`749.8 tok/s`**（**峰值 `845.2`**）；原生 `mxf4nvf4` TC Prefill **`10,943`（2K，`+11.0%`）/ `10,969 tok/s`（4K，`+10.4%`）**，`C=16` **`1,108.4`（`+8.1%`）**，`C=32` **`1,948.5`**（零回退）；NVFP4 + FP8 视觉 + DFlash2 + 32K KV 同驻仅占 **`27.4 GiB`**（`--engram-stream` 主存仅 `1.16 GiB`！）。<br>**单张 RTX 4090 (24 GB, NVFP4 `--no-mtp`)**：锁页 **`526.7 tok/s`**（峰 **`589.8`**），流式 **`445.5 tok/s`**（峰 `537.6`），仅占 **`23.23 GiB` 显存 / `0.98 GiB` 主存**，`5/5` QA 全过！ | 深度重写 `sm_120a` 3 级 `cp.async` `mxf4nvf4` FP4×FP4 TC 分组 MoE（`qwen4_mmq_nvfp4.cuh`，`n_tok >= 64` 分流）+ `sm_89/90/120a` 块级 64 FP8×FP8 TC 稠密 GEMM（`qwen4_mmq_fp8.cuh`）+ 非 Blackwell 融合 NVFP4 MMQ + 官方 `repack_nvfp4`（28.5s，`cos=0.9955`） |
 | **零 NCCL P2P 双卡 `TP=2 / EP=2`（`--tp 2`，双 24G 跑满血 `UD-Q6_K_XL`）** | **双 RTX 4090 24 GB（`--tp 2 --no-mtp`，`UD-Q6_K_XL + DFlash2 + FP8 ViT + 32K FP8 KV`，GPU0 `22.2 GiB` / GPU1 `13.2 GiB`）**：`C=1` DFlash2 **`426.2 tok/s`**（峰 **`531.6`**）· 720p OCR **`484.9 tok/s`** · `C=4` **`386.1`** · `C=8` **`621.0`** · `C=16` **`765.4 tok/s`**！ | 零 NCCL CUDA P2P / 锁页环 AllReduce + 专家并行 EP=2（GPU0 承载专家 `0..128`，GPU1 承载 `128..256`），双 24G 卡即可跑近无损满血权重 + 多模态高并发 |
 | **真实交错分块预填充 + 自适应 Batch MTP + Batch DFlash2 (`C=2..4`)** | **交错分块预填充（`--chunk-prefill 512`，4090 48G `UD-Q6`）**：遭遇 2 路 5,797-tok 长 Prompt 突刺时，在线用户最坏停顿 **Max ITL 降低 `7.39×`（`780.8 → 105.7 ms`）**。<br>**自适应 Batch MTP（`auto`，A800 `Q4_K_M`）**：试探 24 个 draft 后自动触发 **`176` 次旁路**，将 `0.843×/0.868×` 负 ROI 拉回 **`0.989×/0.995×`**（4090 48G `UD-Q6` 保持 `C=2` **`+23.4%`** / `C=4` **`+15.3%`**）。<br>**Batch DFlash2（`C=2..4`，`--no-mtp` 可用，仅 `+120 MiB` 显存）**：5090 NVFP4 `C=2` **`609.3 tok/s`（`+25.1%`，单人 `304.6`，`2/2` bit-exact）**，`C=4` **`705.8`（`4/4` bit-exact，`82.2%` 接受率）**；A800 `C=2` **`+10.6%`**！ | `ActiveQwen4SlotState::Prefilling` 真实交错调度 + 在线闭环 `tok/s` 自适应 MTP 控制器 + 16 槽零重放 GDN/PLE 核内检查点（`n_ver = C*(k+1) <= 16`） |
@@ -80,7 +82,35 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file \
   --mmproj ~/.cache/loopy/models/mmproj-BF16.gguf \
   --tp 2 --no-mtp --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
+
+# 4. v0.4.0 统一双脑决策引擎（单张 48G–96G 显卡同时开 Qwen4-35B + SenseNova-4B，仅占 39.87 GiB）：
+./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
+  --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
+  --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
+  --decision-mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
+  --presets-dir ./my_presets --decision-profile decisive \
+  --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
+
+# 5. v0.4.0 独立快脑 SenseNova-Decision-4B（仅 5.50 GiB 显存，零 KV 缓存，C=64 飙至 20.23万/h）：
+./loopy-linux-x64 serve ./SenseNova-Decision-4B-Q8_0.gguf \
+  --mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
+  --presets-dir ./my_presets --parallel 64 --host 0.0.0.0 --port 8000
 ```
+
+---
+
+## 统一双脑行业级决策引擎（`v0.4.0`）
+
+![Qwen4-Apex v0.4.0 统一双脑决策引擎](docs/assets/dual_brain_decision_zh.svg)
+
+- **1 套引擎，同时开 2 颗大脑**：支持独立运行 **SenseNova-Decision-4B**（仅 `5.50 GiB`）、独立运行 **Qwen4-35B-A3B**，或**单进程单卡双脑同驻**（RTX 4090 48G 仅 `39.87 GiB`，留 `8+ GiB` 余量）。配合 `routing: "cascade_auto"`，简单请求由 4B 快脑 `28–75 ms` 秒判，低置信/高危拦截自动升级同机 35B 深度脑 `<think>` 审计与联合 FSM+DFlash2 严格 JSON 提取！
+- **8 大决策头原语 + 可扩展 `DecisionHead` Trait + 条件 DAG（`when`）**：`choice`（单选）、`boolean`/`noul`（二元）、`score`（序数打分）、`multi_label`（多标签矩阵）、`pairwise`（对称交换消除位置偏见）、`rank`（候选排序）、`bbox`/`box`（原生视觉框选，`98.61%` IoU）、`temporal_grounding`（视频时序定位）及 `extract`（35B 严格 JSON Schema 提取）。
+- **12 套内置行业标准预设 + `--presets-dir` YAML/JSON 热加载 + SHA-256 审计指纹**：
+  - **内容安全**：`safety.mlcommons.v1`（MLCommons 12 风险矩阵）、`safety.openai_compat.v1`（OpenAI 13 类）、`safety.cn_content.v1`（中文合规 5 维 + 0–4 级风险）
+  - **护栏风控**：`guardrail.owasp_llm.v1`（OWASP LLM Top-10 注入/越狱/泄密）、`guardrail.agent_action.v1`（Agent 工具调用放行/审批/拦截）
+  - **评测与 RAG**：`judge.rubric_5pt.v1`、`judge.pairwise_arena.v1`、`rag.rerank.v1`、`rag.faithfulness.v1`（RAGAS/NLI 幻觉检验）
+  - **视觉与视频**：`vision.gui_ground.v1`（GUI 定位）、`vision.defect_inspect.v1`（质检缺陷定位）、`video.event_clip.v1`（视频事件切段）
+- **多协议零改造直连网关**：`POST /v1/decisions`（兼容别名 `/v1/systemone`）、`GET /v1/decisions/presets`、`POST /v1/moderations`（OpenAI Moderation 直连）、`POST /v1/rerank`（Cohere/Jina Rerank 直连）及原有 `POST /v1/decide`（详见 [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)）。
 
 ### 方式 C — Docker / GitHub Container Registry（内置 `ffmpeg` 开箱解析 MP4/WebM 与音频）
 
@@ -105,6 +135,7 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 | **家里只有单张 `24 GB` 显卡，也想流畅跑满血级 35B-A3B！** | **`单张 RTX 4090 (24 GB)`** | **`NVFP4`（`20.25 GiB`）+ `--no-mtp` + `DFlash2`** — 仅占 `23.2 GiB` 显存（流式模式仅 **`0.98 GiB` 主存**），写代码飙到 **`445.5–526.7 字/秒`**（峰值 **`589.8`**），5/5 问答全对！ | 重打包 `NVFP4` + `--no-mtp --engram-stream` |
 | **两张 `24 GB` 显卡工作站，想跑满血 `UD-Q6_K_XL` + 看图 + 多人并发** | **`双 RTX 4090 (24 GB)`** | **`UD-Q6_K_XL` + `--tp 2 --no-mtp` + `DFlash2` + `FP8 ViT`** — 零 NCCL 跨卡分片（`22.2G + 13.2G`），单人 **`426–532 字/秒`**，720p 看图 **`485 字/秒`**，**16 人并发 `765 tok/s`**！ | `--tp 2 --no-mtp --mmproj ... --parallel 16` |
 | **单卡极限个人主机：超快写代码、严格 JSON 输出与 Blackwell 原生 FP4** | **`RTX 5090 (32 GB)`** | **`NVFP4` + `DFlash2`**（**均速 `749.8`、峰 `845.2 tok/s`**、`10.97K` 原生 FP4 预填、严格 JSON **`345–418 tok/s`**、双人批投机 **`609 tok/s`**）— 或 **`UD-Q6 --no-mtp`**（`588 tok/s` 超 FP8 精度）— 或 **`Q4_K_M`** 跑完整 **`1M` 百万字 / `C=64`（`3,256 E2E`）**！ | `NVFP4` 或 `QUALITY=ud-q6` / `ENABLE_VISION=1` |
+| **企业级双脑决策网关（4B 毫秒初筛/定位 + 35B `<think>` 深度审计/严格 JSON）** | **`RTX 4090 48 GB`** / **`RTX PRO 6000 (96 GB)`** *（独立跑 4B 仅需 `8 GB+` 显卡）* | **`Qwen4-35B UD-Q6` + `--decision-model SenseNova-4B-Q8`** — 单张 48G 卡同驻双脑仅占 **`39.87 GiB`**（安全调用 `73ms` 秒放、注入攻击自动 35B 深度审计、三头合一 `548ms`）；独立跑 4B 仅占 **`5.50 GiB`** 飙到 **`20.23万/h`**！ | `--decision-model SenseNova-4B.gguf --presets-dir ...` |
 | **全能生产主力：近无损全模态（图+视+音）+ 百万字 FP8 + 三级缓存** | **`RTX 4090 48 GB`** *（或 `L40S` / `6000 Ada`）* | **`UD-Q6_K_XL` + 视觉/视频 + 音频（`AuT-648M`）** — 全家桶仅 `36.5 GiB`（音频审核 **`9.32万/h`**、图 `6.57万/h`、视频 `4.08万/h`），交错预填降卡顿 **`7.39×`**，主存/NVMe 三级缓存提速 **`4.64×`/`1.82×`**，1M FP8 仅 `43 GiB`！ | `ENABLE_VISION=1 ./scripts/deploy_local_gpu.sh` |
 | **企业级高并发 API 与千万级共享对话记忆池** | **`RTX PRO 6000 (96 GB)`**<br>或 **`H800 / H100 (80 GB)`** | **`UD-Q6_K_XL` + `Q8_0` Engram + `DFlash2`** — 单卡扛起 **128 路高并发**（PRO 6000 `3,380 E2E` / H800 `2,646 E2E`），提供 **545万–1,004万** KV 池。`v0.3.0` H800 FP16 TC DFlash2 暴涨 **`+41.1%`** 至 **`368.3 tok/s`（峰 `477.6`）**，已直接反超内置 MTP！ | `./scripts/deploy_local_gpu.sh` |
 | **盘活存量 Ampere 数据中心集群（`A100 / A800 80 GB`）** | **`A800 / A100 (80 GB)`** | **`Q4_K_M` + `DFlash2` + 自适应 Batch MTP** — `v0.3.0` 让 A800 DFlash2 提速 **`+63.4%`** 至 **`316.8 tok/s`（峰 `386.4`）**，`C=128` 达 **`2,305 E2E`**，且散文场景自动旁路负 ROI MTP（`0.995×`）！ | `QUALITY=q4 ./scripts/deploy_local_gpu.sh` |
@@ -150,4 +181,4 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 本项目采用 **MIT OR Apache-2.0** 双许可开源（详见 [`LICENSE-MIT`](LICENSE-MIT)、[`LICENSE-APACHE`](LICENSE-APACHE) 与 [`NOTICE`](NOTICE)）。
 
 - 引擎底座深度重构并扩展自 [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)（MIT OR Apache-2.0）。
-- 模型与量化生态致谢（本仓库**不包含**任何模型权重文件）：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen)、[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)（`UD-Q6_K_XL`、`engram-Q8_0` 与 `mmproj-BF16.gguf`）、[`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) 及 [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。
+- 模型与量化生态致谢（本仓库**不包含**任何模型权重文件）：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen)、[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)（`UD-Q6_K_XL`、`engram-Q8_0` 与 `mmproj-BF16.gguf`）、[`bartowski/Qwen4-35B-A3B-GGUF`](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF)、[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 及 [`OpenSenseNova/SenseNova-Decision`](https://github.com/OpenSenseNova/SenseNova-Decision)（Apache-2.0，`SenseNova-Decision-4B` 模型架构与评估规范）。

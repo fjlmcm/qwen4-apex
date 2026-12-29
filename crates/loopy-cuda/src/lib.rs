@@ -29,6 +29,8 @@ pub mod inkling2_prefill;
 #[cfg(feature = "cuda")]
 pub mod kernels;
 #[cfg(feature = "cuda")]
+pub mod qwen35_decision;
+#[cfg(feature = "cuda")]
 pub mod qwen4_apex;
 #[cfg(feature = "cuda")]
 pub mod qwen4_audio;

@@ -1,5 +1,7 @@
 //! Production OpenAI-, Anthropic-, and Web-UI-enabled HTTP server.
 
+pub mod decision;
+pub mod decision_api;
 pub mod engine_pool;
 pub mod json_grammar;
 pub mod parser;
@@ -22,10 +24,10 @@ use loopy_core::ModelArch;
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     warmup_dspark, warmup_qwen4_dflash2, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter,
-    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4Audio, CudaQwen4DFlash2Drafter,
-    CudaQwen4Engine, CudaQwen4Vision, DSparkCudaOptions, Device, EngineConfig, GlimmerCudaOptions,
-    Inkling2Weights, Q4DFlashOptions, Qwen4BatchOptions, Qwen4KvBits, Qwen4Weights,
-    INKLING2_MAX_BATCH_SEQS, QWEN4_MAX_BATCH_SEQS,
+    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen35DecisionEngine, CudaQwen4Audio,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, CudaQwen4Vision, DSparkCudaOptions, Device,
+    EngineConfig, GlimmerCudaOptions, Inkling2Weights, Q4DFlashOptions, Qwen35DecisionWeights,
+    Qwen4BatchOptions, Qwen4KvBits, Qwen4Weights, INKLING2_MAX_BATCH_SEQS, QWEN4_MAX_BATCH_SEQS,
 };
 use loopy_engine::{BatchEngineConfig, BatchGemma4Engine, MAX_BATCH_SEQS};
 #[cfg(not(target_os = "macos"))]
@@ -44,10 +46,11 @@ use crate::common::{
 use crate::models::{lookup_builtin_spec, resolve_model_arg};
 use crate::SpecArg;
 
-use self::engine_pool::{spawn_gemma_batch_worker, ServeBackend, ServerMetrics};
+use self::engine_pool::{spawn_gemma_batch_worker, FastBrainHandle, ServeBackend, ServerMetrics};
 #[cfg(not(target_os = "macos"))]
 use self::engine_pool::{
-    spawn_glimmer_worker, spawn_inkling2_hybrid_worker, spawn_qwen4_hybrid_worker,
+    spawn_glimmer_worker, spawn_inkling2_hybrid_worker, spawn_qwen35_decision_worker,
+    spawn_qwen4_hybrid_worker,
 };
 
 /// Serve the web UI and API. On macOS, serving requires Gemma.
@@ -120,6 +123,23 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_ui: bool,
 
+    /// Optional Fast Decision Brain GGUF (e.g. SenseNova-Decision-4B-Q8_0.gguf) co-mounted
+    /// alongside the primary model in ONE unified engine for Dual-Brain Cascade serving.
+    #[arg(long)]
+    pub decision_model: Option<PathBuf>,
+
+    /// Optional vision projector (`mmproj`) GGUF for `--decision-model` (auto-discovers sibling mmproj).
+    #[arg(long)]
+    pub decision_mmproj: Option<PathBuf>,
+
+    /// Optional directory containing custom `.json` / `.yaml` / `.yml` decision presets.
+    #[arg(long)]
+    pub presets_dir: Option<PathBuf>,
+
+    /// Default decision calibration profile (`raw`, `decisive`, `calibrated`, `tri_state`).
+    #[arg(long, default_value = "raw")]
+    pub decision_profile: String,
+
     #[command(flatten, next_help_heading = "Runtime tuning")]
     pub runtime_opts: RuntimeOpts,
 }
@@ -151,6 +171,9 @@ pub struct AppState {
     pub tokenizer: Arc<Tokenizer>,
     pub vocab_trie: Option<Arc<json_grammar::VocabByteTrie>>,
     pub loaded_loras: Vec<(String, u32, f32)>,
+    pub presets: Arc<decision::PresetRegistry>,
+    pub default_decision_profile: decision::DecisionProfileKind,
+    pub fast_brain: Option<FastBrainHandle>,
     pub backend: ServeBackend,
 }
 
@@ -323,6 +346,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/completions", post(protocol::completions))
         .route("/v1/messages", post(protocol::anthropic_messages))
         .route("/v1/decide", post(protocol::decide_endpoint))
+        .route("/v1/decisions", post(decision_api::decisions_endpoint))
+        .route("/v1/systemone", post(decision_api::decisions_endpoint))
+        .route("/v1/decisions/presets", get(decision_api::list_presets))
+        .route("/v1/decisions/presets/{*id}", get(decision_api::get_preset))
+        .route("/v1/moderations", post(decision_api::moderations_endpoint))
+        .route("/v1/rerank", post(decision_api::rerank_endpoint))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             request_middleware,
@@ -363,6 +392,116 @@ fn open_network_warning(ip: IpAddr, auth_enabled: bool) -> Option<String> {
     Some(format!(
         "warning: the server is bound to {ip}, so other machines on the network can reach it, and no API key is set. Anyone who can connect can use the model. Set a key with --api-key or LOOPY_API_KEY."
     ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_sensenova_mmproj(
+    model_path: &std::path::Path,
+    explicit: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let dir = model_path.parent()?;
+    for candidate in [
+        "mmproj-SenseNova-Decision-4B-F16.gguf",
+        "mmproj-SenseNova-Decision-4B-BF16.gguf",
+        "mmproj-F16.gguf",
+        "mmproj-BF16.gguf",
+    ] {
+        let p = dir.join(candidate);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    // Fallback: any sibling file starting with "mmproj" and containing "sensenova" or "decision"
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                let low = name.to_ascii_lowercase();
+                if low.starts_with("mmproj")
+                    && low.ends_with(".gguf")
+                    && (low.contains("sensenova") || low.contains("decision"))
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_qwen35_fast_brain(
+    model_path: &std::path::Path,
+    mmproj_override: Option<&std::path::Path>,
+    max_batch: usize,
+    metrics: Arc<ServerMetrics>,
+) -> anyhow::Result<FastBrainHandle> {
+    let gguf = GgufFile::open(model_path)?;
+    let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
+    let device = Device::system_default()?;
+    let weights = Arc::new(Qwen35DecisionWeights::from_gguf(&device, &gguf)?);
+    let cfg = weights.config().clone();
+    let mmproj_path = resolve_sensenova_mmproj(model_path, mmproj_override);
+    let vision = if let Some(ref mp) = mmproj_path {
+        anyhow::ensure!(
+            mp.exists(),
+            "SenseNova / Qwen3.5 vision projector not found: {}",
+            mp.display()
+        );
+        let mm_gguf = GgufFile::open(mp)?;
+        let vis = CudaQwen4Vision::load(&mm_gguf, cfg.hidden_size)?;
+        eprintln!(
+            "[qwen35-decision] loaded native CUDA ViT projector {} ({:.2} GiB VRAM)",
+            mp.display(),
+            vis.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        Some(vis)
+    } else {
+        None
+    };
+    let engine = CudaQwen35DecisionEngine::new(Arc::clone(&weights), vision)?;
+    let vram_bytes = engine.vram_bytes();
+    let has_vision = engine.has_vision();
+    let model_id = cfg
+        .model_name
+        .clone()
+        .or_else(|| {
+            model_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "SenseNova-Decision-4B".to_string());
+    eprintln!(
+        "[qwen35-decision] Fast Decision Brain '{}' ready: {:.2} GiB VRAM (0 KV cache, 0 GDN state), layers={} ({} GDN + {} {} Full-Attn), classes={}, bbox={}, temporal={}, vision={}, max_batch={}",
+        model_id,
+        vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        cfg.block_count,
+        cfg.n_recurrent_layers(),
+        cfg.n_full_attn_layers(),
+        if cfg.attention_causal { "causal" } else { "bidirectional" },
+        cfg.num_classes,
+        cfg.has_bbox_head,
+        cfg.has_temporal_head,
+        has_vision,
+        max_batch,
+    );
+    let tx = spawn_qwen35_decision_worker(engine, max_batch, metrics);
+    Ok(FastBrainHandle {
+        model_id,
+        tokenizer,
+        has_vision,
+        has_bbox: cfg.has_bbox_head,
+        has_temporal: cfg.has_temporal_head,
+        num_classes: cfg.num_classes,
+        max_batch,
+        max_ctx: cfg.context_length,
+        vram_bytes,
+        tx,
+    })
 }
 
 fn build_model_ids(
@@ -434,14 +573,36 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_string());
 
+    let default_decision_profile = decision::DecisionProfileKind::parse_str(&args.decision_profile)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid --decision-profile '{}'. Expected one of: raw, decisive, calibrated, tri_state.",
+                args.decision_profile
+            )
+        })?;
+
+    let mut preset_registry = decision::PresetRegistry::with_builtins();
+    if let Some(ref pdir) = args.presets_dir {
+        let n_custom = preset_registry
+            .load_dir(pdir)
+            .map_err(anyhow::Error::msg)?;
+        eprintln!(
+            "[decision] loaded {n_custom} custom preset(s) from {} (total {} presets)",
+            pdir.display(),
+            preset_registry.len()
+        );
+    }
+    let presets = Arc::new(preset_registry);
+
     let arch = detect_model_arch(&model_path)?;
     args.runtime_opts.reject_kv_offload("the server")?;
     eprintln!("Loading {model_id}...");
     let metrics = Arc::new(ServerMetrics::new());
     let mut vocab_trie: Option<Arc<json_grammar::VocabByteTrie>> = None;
     let mut loaded_loras: Vec<(String, u32, f32)> = Vec::new();
+    let mut fast_brain: Option<FastBrainHandle> = None;
     #[cfg(target_os = "macos")]
-    let _ = (&mut vocab_trie, &mut loaded_loras, &mut model_aliases);
+    let _ = (&mut vocab_trie, &mut loaded_loras, &mut model_aliases, &mut fast_brain);
 
     let (tokenizer, backend, max_batch, spec_name, has_vision, has_audio): (
         Arc<Tokenizer>,
@@ -927,6 +1088,38 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     anyhow::bail!(crate::glimmer::GLIMMER_CUDA_ONLY_MSG);
                 }
             }
+            ModelArch::Qwen35Decision => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let req_parallel = args.parallel.unwrap_or(64).clamp(1, 128);
+                    let handle = load_qwen35_fast_brain(
+                        &model_path,
+                        args.decision_mmproj
+                            .as_deref()
+                            .or(args.runtime_opts.mmproj.as_deref()),
+                        req_parallel,
+                        Arc::clone(&metrics),
+                    )?;
+                    let tok = Arc::clone(&handle.tokenizer);
+                    let has_vis = handle.has_vision;
+                    let max_b = handle.max_batch;
+                    args.ctx_size = args.ctx_size.min(handle.max_ctx);
+                    fast_brain = Some(handle);
+                    (
+                        tok,
+                        ServeBackend::Qwen35DecisionOnly,
+                        max_b,
+                        format!("qwen35_decision_packed_batch({max_b})"),
+                        has_vis,
+                        false,
+                    )
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = &metrics;
+                    anyhow::bail!("SenseNova-Decision-4B / Qwen3.5 decision serving requires CUDA.");
+                }
+            }
             ModelArch::Gemma4 => {
                 let parallel = args
                     .parallel
@@ -1003,6 +1196,34 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         default_effort
     };
 
+    // Dual-Brain co-mounting: load optional Fast Decision Brain (`--decision-model`) alongside
+    // the primary brain (e.g. Qwen4-35B-A3B) inside the SAME process & GPU!
+    #[cfg(not(target_os = "macos"))]
+    if let Some(ref dec_path) = args.decision_model {
+        let resolved_dec = resolve_model_arg(dec_path)?;
+        let dec_batch = args.parallel.unwrap_or(64).clamp(1, 128);
+        let handle = load_qwen35_fast_brain(
+            &resolved_dec,
+            args.decision_mmproj.as_deref(),
+            dec_batch,
+            Arc::clone(&metrics),
+        )?;
+        if !model_aliases.iter().any(|a| a == &handle.model_id) && handle.model_id != model_id {
+            model_aliases.push(handle.model_id.clone());
+        }
+        eprintln!(
+            "[dual-brain] co-mounted Fast Decision Brain '{}' ({:.2} GiB VRAM, vision={}, bbox={}, temporal={}, max_batch={}) alongside '{}'",
+            handle.model_id,
+            handle.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            handle.has_vision,
+            handle.has_bbox,
+            handle.has_temporal,
+            handle.max_batch,
+            model_id,
+        );
+        fast_brain = Some(handle);
+    }
+
     let state = AppState {
         model_id: model_id.clone(),
         model_aliases,
@@ -1027,6 +1248,9 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         tokenizer,
         vocab_trie,
         loaded_loras,
+        presets,
+        default_decision_profile,
+        fast_brain,
         backend,
     };
 
@@ -1109,6 +1333,9 @@ mod tests {
             tokenizer,
             vocab_trie: None,
             loaded_loras: Vec::new(),
+            presets: Arc::new(decision::PresetRegistry::with_builtins()),
+            default_decision_profile: decision::DecisionProfileKind::Raw,
+            fast_brain: None,
             backend: ServeBackend::Single {
                 runtime: Arc::new(Mutex::new(runtime)),
                 spec_mode: SpecMode::Off,
@@ -1162,6 +1389,9 @@ mod tests {
             tokenizer,
             vocab_trie: None,
             loaded_loras: Vec::new(),
+            presets: Arc::new(decision::PresetRegistry::with_builtins()),
+            default_decision_profile: decision::DecisionProfileKind::Raw,
+            fast_brain: None,
             backend: ServeBackend::Batch { tx },
         }
     }
@@ -1385,6 +1615,23 @@ mod tests {
         assert!(ant_stream.contains("event: message_stop"), "{ant_stream}");
 
         let status_resp = send_http(addr, "GET", "/v1/status", None).await;
+        assert!(status_resp.contains("\"decision_presets\":12"));
+        assert!(status_resp.contains("\"dual_brain\""));
+
+        let presets_resp = send_http(addr, "GET", "/v1/decisions/presets", None).await;
+        assert!(presets_resp.starts_with("HTTP/1.1 200"));
+        assert!(presets_resp.contains("safety.mlcommons.v1"));
+        assert!(presets_resp.contains("safety.openai_compat.v1"));
+        assert!(presets_resp.contains("guardrail.owasp_llm.v1"));
+        assert!(presets_resp.contains("rag.rerank.v1"));
+        assert!(presets_resp.contains("vision.defect_inspect.v1"));
+
+        let one_preset = send_http(addr, "GET", "/v1/decisions/presets/safety.mlcommons.v1", None).await;
+        assert!(one_preset.starts_with("HTTP/1.1 200"));
+        assert!(one_preset.contains("x-decision-preset-sha256:"));
+
+        let miss_preset = send_http(addr, "GET", "/v1/decisions/presets/no.such.preset", None).await;
+        assert!(miss_preset.starts_with("HTTP/1.1 404"));
         assert!(status_resp.contains("200 OK") && status_resp.contains("\"total_requests\":"), "{status_resp}");
 
         let metrics_resp = send_http(addr, "GET", "/metrics", None).await;

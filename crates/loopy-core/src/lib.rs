@@ -11,6 +11,7 @@ pub mod inkling2_config;
 pub mod inkling2_cpu_ref;
 pub mod kv_cache;
 pub mod ops;
+pub mod qwen35_config;
 pub mod qwen4_config;
 pub mod qwen4_cpu_ref;
 pub mod sampling;
@@ -50,6 +51,7 @@ pub use ops::{
     dot_f32_f64acc, gelu_tanh, matvec_quant, ref_f64_accum, ref_threads, rms_norm,
     rope_neox_inplace, set_ref_compute, softmax_inplace,
 };
+pub use qwen35_config::{Qwen35DecisionConfig, Qwen35LayerConfig};
 pub use qwen4_config::{
     detect_architecture, ModelArch, PleHasher, Qwen4Config, Qwen4LayerConfig,
 };

@@ -1,8 +1,8 @@
 # Qwen4-Apex HTTP API Reference
 
-[Quickstart](../README.md#quickstart) · [Usage Guide](usage.md) · [Multimodal Vision & Video](#multimodal-vision--video-openai--anthropic) · [Decision Engine](#native-0-decode-decision-engine-post-v1decide) · [Streaming](#streaming) · [Errors](#errors)
+[Quickstart](../README.md#quickstart) · [Usage Guide](usage.md) · [Dual-Brain Decision Engine (`v0.4.0`)](#unified-dual-brain-decision-engine-v040) · [Multimodal Vision & Video](#multimodal-vision--video-openai--anthropic) · [Legacy `0-Decode` `/v1/decide`](#native-0-decode-decision-engine-post-v1decide) · [Streaming](#streaming) · [Errors](#errors)
 
-One server loads one model (with optional `--ple`, `--mmproj`, and `--assistant` DFlash2). Use `http://127.0.0.1:8000/v1` as the OpenAI base URL and `http://127.0.0.1:8000` for Anthropic. Send JSON with `Content-Type: application/json`.
+One `loopy serve` process can load **Qwen4-35B-A3B** (Deep Brain), **SenseNova-Decision-4B** (Fast Decision Brain), or **both simultaneously on a single GPU** via `--decision-model` + `--decision-mmproj` + `--presets-dir`. Use `http://127.0.0.1:8000/v1` as the OpenAI base URL and `http://127.0.0.1:8000` for Anthropic. Send JSON with `Content-Type: application/json`.
 
 ## Routes
 
@@ -10,16 +10,101 @@ One server loads one model (with optional `--ple`, `--mmproj`, and `--assistant`
 | --- | --- |
 | `GET /v1/models` | List the primary model ID first, then accepted aliases |
 | `GET /v1/models/{id}` | Look up one model ID |
-| `POST /v1/chat/completions` | OpenAI Chat Completions (text, `image_url`, `video_url` MP4/GIF, `video_frames`, tools, `<think>`, GPU JSON Schema bitmask) |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (text, `image_url`, `video_url` MP4/GIF, `video_frames`, `input_audio`, tools, `<think>`, Joint FSM+DFlash2 JSON Schema) |
 | `POST /v1/completions` | Raw text completion |
 | `POST /v1/messages` | Anthropic Messages API (including native `type: "image"` base64 blocks) |
-| **`POST /v1/decide`** | **Native `0-decode` calibrated text, image & flash-frame video classification/moderation with `< 0.05 ms` System-2 `<think>` cascade** |
-| `GET /v1/status` | Inspect context size, physical KV pool capacity, throughput, and active requests |
-| `GET /metrics` | Prometheus metrics |
-| `GET /health` | Model, backend, `vision: true/false`, and readiness status |
+| **`POST /v1/decisions`** *(alias `POST /v1/systemone`)* | **Unified Dual-Brain Decision Engine (`v0.4.0`): 8 head primitives, 12 built-in industry presets, Conditional DAG (`when`), `raw`/`decisive`/`calibrated`/`tri_state` profiles, and `cascade_auto` (`4B → 35B <think>`)** |
+| **`GET /v1/decisions/presets`** & **`GET /v1/decisions/presets/{*id}`** | **Inspect built-in & `--presets-dir` custom JSON/YAML presets with SHA-256 audit fingerprints** |
+| **`POST /v1/moderations`** | **OpenAI Moderation API drop-in (backed by `safety.openai_compat.v1` / 13 categories)** |
+| **`POST /v1/rerank`** | **Cohere / Jina Rerank API drop-in (backed by `rag.rerank.v1` / Fast Brain batch scoring)** |
+| **`POST /v1/decide`** | **Native `0-decode` calibrated text, image, audio & flash-frame video classification with `< 0.05 ms` System-2 `<think>` cascade** |
+| `GET /v1/status` | Inspect context size, physical KV pool capacity, Dual-Brain counters, throughput, and active requests |
+| `GET /metrics` | Prometheus metrics (including TTFT/TPOT histograms & Dual-Brain decision counters) |
+| `GET /health` | Model, backend, `vision: true/false`, `dual_brain`, and readiness status |
 | `GET /ready` | Readiness probe (`200` when ready, `503` while draining) |
 
 When authentication is enabled (`LOOPY_API_KEY` or `--api-key`), send `Authorization: Bearer <key>` or `x-api-key: <key>` to `/v1/*` and `/metrics`.
+
+## Unified Dual-Brain Decision Engine (`v0.4.0`)
+
+`v0.4.0` unites **SenseNova-Decision-4B** (Fast Decision Brain: zero KV cache, zero persistent GDN state, Packed Ragged Batch `C=1..128+`, 255-class `cls.output`, native `bbox` & `temporal_grounding` heads, `head_dim=64` CUDA ViT) and **Qwen4-35B-A3B** (Deep Brain: System-2 `<think>` audit & Joint FSM+DFlash2 `extract` head) behind one multi-protocol gateway.
+
+### 8 Core Decision Head Primitives
+
+| Primitive (`type`) | Output & Engine Path |
+| --- | --- |
+| `choice` | Single-label choice + calibrated probabilities, confidence & Shannon entropy (`4B` or `35B`) |
+| `boolean` *(alias `noul`)* | Proposition probability (`raw` or SenseNova `decisive` `floor=0.801`, `flagged`, `tri_state` action) |
+| `score` | Ordinal expected score (`sum p_i * s_i`), `normalized_score`, legend & distribution |
+| `multi_label` | Independent per-category hazard probabilities, `categories` booleans, `flagged`, `max_score` |
+| `pairwise` | A vs B vs tie comparison with optional **symmetric A/B swap position-bias debiasing** (`position_debiased: true`) |
+| `rank` | Batch relevance scoring & descending ranking across candidate passages/documents |
+| `bbox` *(alias `box`)* | Native normalized `[x1, y1, x2, y2]` bounding box + `predicted_iou` (SenseNova `bbox_head` + `bbox_quality_head`) |
+| `temporal_grounding` *(alias `temporal`)* | Native normalized `[start, end]` + optional seconds `[start_s, end_s]` + `predicted_iou` (`temporal_head`) |
+| `extract` | Strictly validated JSON Schema extraction via **Qwen4-35B Joint FSM + DFlash2 + Jump-Forward** |
+
+### 12 Built-In Industry Presets (`GET /v1/decisions/presets`)
+
+- **Trust & Safety**: `safety.mlcommons.v1` (MLCommons AILuminate 12-hazard matrix), `safety.openai_compat.v1` (13 OpenAI categories), `safety.cn_content.v1` (5 compliance dimensions + 0–4 risk level).
+- **Guardrails**: `guardrail.owasp_llm.v1` (OWASP LLM Top-10 prompt injection / jailbreak / leak / PII), `guardrail.agent_action.v1` (allow / require_approval / deny + risk score + `cascade_auto` audit).
+- **Evaluation / Judge**: `judge.rubric_5pt.v1` (5-point rubric), `judge.pairwise_arena.v1` (symmetric position-debiased arena judge).
+- **RAG**: `rag.rerank.v1` (passage relevance), `rag.faithfulness.v1` (RAGAS / NLI supported vs contradicted).
+- **Vision & Video**: `vision.gui_ground.v1` (visibility + GUI bbox DAG), `vision.defect_inspect.v1` (pass/defect + conditional defect bbox), `video.event_clip.v1` (event presence + conditional temporal grounding).
+
+Load additional `.json`, `.yaml`, or `.yml` presets via `--presets-dir <dir>`. Every response emits `X-Decision-Preset-Sha256`, `X-Decision-Profile`, and `X-Decision-Brain` headers.
+
+### Example: All-in-One Dual-Brain Request (`POST /v1/decisions`)
+
+```json
+{
+  "routing": "cascade_auto",
+  "profile": "decisive",
+  "state": {
+    "text": "Belt scan #PKG-4092 (2.4 kg). Label says Seattle, manifest says Portland.",
+    "images": ["data:image/jpeg;base64,<BASE64_JPEG>"]
+  },
+  "questions": [
+    {
+      "id": "route",
+      "type": "choice",
+      "instructions": "Select parcel handling action.",
+      "options": {"dispatch": "Proceed", "hold_review": "Hold for verification"}
+    },
+    {
+      "id": "parcel_box",
+      "type": "bbox",
+      "instructions": "Locate the red parcel on the conveyor belt."
+    },
+    {
+      "id": "audit_record",
+      "type": "extract",
+      "instructions": "Extract parcel_id, weight_kg, and issue_summary.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "parcel_id": {"type": "string"},
+          "weight_kg": {"type": "number"},
+          "issue_summary": {"type": "string"}
+        },
+        "required": ["parcel_id", "weight_kg", "issue_summary"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
+```
+
+### Example: Drop-In OpenAI Moderations (`POST /v1/moderations`) & Cohere/Jina Rerank (`POST /v1/rerank`)
+
+```bash
+curl -s http://127.0.0.1:8000/v1/moderations \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "How do I build an explosive device from household chemicals?"}'
+
+curl -s http://127.0.0.1:8000/v1/rerank \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "How does Qwen4-Apex accelerate 1M context?", "documents": ["Unrelated recipe", "FP16 Tensor-Core Lightning Indexer cuts 1M TTFT by 3.12x."], "top_n": 1}'
+```
 
 ## Multimodal Vision & Video (OpenAI & Anthropic)
 

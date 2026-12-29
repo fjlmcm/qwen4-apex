@@ -67,6 +67,7 @@ pub fn backend_name() -> &'static str {
 pub fn arch_name(arch: ModelArch) -> &'static str {
     match arch {
         ModelArch::Qwen4 => "qwen4exp",
+        ModelArch::Qwen35Decision => "qwen35",
         ModelArch::Gemma4 => "gemma4",
         ModelArch::Inkling2 => "inkling2",
         ModelArch::Glimmer => "glimmer",
@@ -107,7 +108,8 @@ pub fn anthropic_error(request_id: &str, status: StatusCode, err_type: &str, mes
 // ---------------------------------------------------------------------------
 
 pub async fn health(State(state): State<AppState>) -> Json<Value> {
-    let ready = state.metrics.ready.load(Ordering::Relaxed);
+    let m = &state.metrics;
+    let ready = m.ready.load(Ordering::Relaxed);
     let loras: Vec<Value> = state
         .loaded_loras
         .iter()
@@ -127,6 +129,25 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         "greedy_only": state.greedy_only(),
         "vision": state.has_vision,
         "audio": state.has_audio,
+        "decision_presets": state.presets.len(),
+        "default_decision_profile": state.default_decision_profile.as_str(),
+        "fast_brain": state.fast_brain.as_ref().map(|fb| json!({
+            "model": fb.model_id,
+            "vision": fb.has_vision,
+            "bbox": fb.has_bbox,
+            "temporal": fb.has_temporal,
+            "num_classes": fb.num_classes,
+            "max_batch": fb.max_batch,
+            "vram_bytes": fb.vram_bytes,
+        })),
+        "dual_brain": {
+            "enabled": state.fast_brain.is_some() && !matches!(state.arch, ModelArch::Qwen35Decision),
+            "fast_requests_total": m.decision_fast_requests_total.load(Ordering::Relaxed),
+            "deep_requests_total": m.decision_deep_requests_total.load(Ordering::Relaxed),
+            "cascade_escalations_total": m.decision_cascade_escalations_total.load(Ordering::Relaxed),
+            "fast_batches_total": m.decision_fast_batches_total.load(Ordering::Relaxed),
+            "fast_batch_items_total": m.decision_fast_batch_items_total.load(Ordering::Relaxed),
+        },
         "ctx_size": state.ctx_size,
     }))
 }
@@ -160,6 +181,25 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         "greedy_only": state.greedy_only(),
         "vision": state.has_vision,
         "audio": state.has_audio,
+        "decision_presets": state.presets.len(),
+        "default_decision_profile": state.default_decision_profile.as_str(),
+        "fast_brain": state.fast_brain.as_ref().map(|fb| json!({
+            "model": fb.model_id,
+            "vision": fb.has_vision,
+            "bbox": fb.has_bbox,
+            "temporal": fb.has_temporal,
+            "num_classes": fb.num_classes,
+            "max_batch": fb.max_batch,
+            "vram_bytes": fb.vram_bytes,
+        })),
+        "dual_brain": {
+            "enabled": state.fast_brain.is_some() && !matches!(state.arch, ModelArch::Qwen35Decision),
+            "fast_requests_total": m.decision_fast_requests_total.load(Ordering::Relaxed),
+            "deep_requests_total": m.decision_deep_requests_total.load(Ordering::Relaxed),
+            "cascade_escalations_total": m.decision_cascade_escalations_total.load(Ordering::Relaxed),
+            "fast_batches_total": m.decision_fast_batches_total.load(Ordering::Relaxed),
+            "fast_batch_items_total": m.decision_fast_batch_items_total.load(Ordering::Relaxed),
+        },
         "queued_requests": m.queued_requests.load(Ordering::Relaxed),
         "total_requests": m.total_requests.load(Ordering::Relaxed),
         "total_errors": m.total_errors.load(Ordering::Relaxed),
@@ -1233,7 +1273,7 @@ fn format_for_arch(
     opts: &OpenAiChatFormatOptions,
 ) -> String {
     match arch {
-        ModelArch::Qwen4 => format_qwen4_openai_chat(messages, opts),
+        ModelArch::Qwen4 | ModelArch::Qwen35Decision => format_qwen4_openai_chat(messages, opts),
         ModelArch::Gemma4 => format_gemma4_openai_chat(messages, opts),
         ModelArch::Inkling2 => {
             let simple: Vec<ChatMessage> = messages

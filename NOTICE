@@ -24,13 +24,19 @@ See LICENSE-MIT and LICENSE-APACHE for full license texts.
      * 100% mathematically lossless `temp > 0` speculative decoding (MTP & sharpened-topK full p/q
        DFlash2 with 2048-bit SMEM Bloom filter rejection sampling);
      * Native 0-decode calibrated decision engine (`POST /v1/decide`) with radix-cached rubric prefix
-       sharing and `<0.05 ms` System-2 `<think>` rollback cascade.
+       sharing and `<0.05 ms` System-2 `<think>` rollback cascade;
+     * v0.4.0 Unified Dual-Brain Decision Engine: native Rust + CUDA `Qwen3.5` / `SenseNova-Decision-4B`
+       packed ragged batch engine (`qwen35_decision.cu`) + `head_dim=64` Tensor-Core CUDA ViT +
+       single-card dual-brain co-residency (`Qwen4-35B-A3B` + `SenseNova-Decision-4B`), 8 core decision
+       head primitives, 12 built-in industry presets, YAML/JSON `--presets-dir` hot-loading, SHA-256
+       audit fingerprints, and drop-in `/v1/decisions`, `/v1/systemone`, `/v1/moderations`, and `/v1/rerank`.
 
 2. Model Weights & Drafters (Not Distributed in This Repository)
    - Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`) — Apache-2.0.
    - Unsloth Dynamic 2.0 GGUF & Q8_0 Engram (`unsloth/Qwen4-35B-A3B-GGUF`) — Apache-2.0.
    - bartowski single-file Q4_K_M GGUF (`bartowski/Qwen4-35B-A3B-GGUF`) — Apache-2.0.
    - RadixArk DFlash2 Speculative Drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) — Apache-2.0.
+   - SenseNova-Decision-4B (`OpenSenseNova/SenseNova-Decision`, `sensenova/SenseNova-Decision-4B-GGUF-Q8`) — Apache-2.0.
 
    Note: This repository distributes engine source code, benchmarks, and build scripts only.
    No model weights are bundled.

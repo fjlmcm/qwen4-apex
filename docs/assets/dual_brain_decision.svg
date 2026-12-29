@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex v0.4.0 Unified Dual-Brain Decision Engine">
+  <defs>
+    <linearGradient id="bgDB" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
+    <linearGradient id="eDB" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+    <linearGradient id="cDB" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+    <linearGradient id="pDB" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#c084fc"/></linearGradient>
+    <linearGradient id="kDB" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
+    <linearGradient id="aDB" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
+    <linearGradient id="gDB" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+  </defs>
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .title { font-size: 17.6px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 10.6px; fill: #94a3b8; }
+    .pt { font-size: 12.6px; font-weight: 700; fill: #e2e8f0; }
+    .ps { font-size: 10px; fill: #94a3b8; }
+    .lbl { font-size: 10.6px; font-weight: 600; fill: #cbd5e1; }
+    .val { font-size: 10.2px; font-weight: 700; fill: #f8fafc; }
+    .badge { font-size: 9.4px; font-weight: 700; fill: #f8fafc; }
+  </style>
+  <rect x="2" y="2" width="956" height="444" rx="14" fill="url(#bgDB)" stroke="#263244" stroke-width="1.5"/>
+  <text x="32" y="34" class="font title">Qwen4-Apex v0.4.0 · Unified Dual-Brain Decision Engine (1 Engine · 2 Brains)</text>
+  <text x="32" y="53" class="font sub">Native SenseNova-Decision-4B (Qwen3.5 CUDA) + Qwen4-35B-A3B Co-Residency · 8 Head Primitives · 12 Presets · RTX 4090 48 GB Verified</text>
+
+  <!-- Left Panel: Suite A Standalone Fast Brain -->
+  <rect x="24" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="40" y="90" class="font pt">1. Native Fast Brain: SenseNova-4B (5.50 GiB · kv=0)</text>
+  <text x="40" y="106" class="font ps">Packed Ragged Batch (C=1..64) + Native head_dim=64 CUDA ViT</text>
+
+  <text x="40" y="132" class="font lbl">Official SenseNova Serial Baseline (text choice)</text>
+  <rect x="40" y="138" width="96" height="15" rx="4" fill="url(#gDB)"/>
+  <text x="144" y="150" class="mono val" fill="#cbd5e1">~88K/h (~41 ms)</text>
+
+  <text x="40" y="175" class="font lbl">Qwen4-Apex C=1 Single-Stream (zero KV / zero GDN state)</text>
+  <rect x="40" y="181" width="138" height="15" rx="4" fill="url(#cDB)"/>
+  <text x="186" y="193" class="mono val" fill="#38bdf8">127.5K/h (35.4/s · 28.0ms · 1.46x)</text>
+
+  <text x="40" y="218" class="font lbl">Qwen4-Apex C=64 Packed Ragged Batch (qwen4_mmq_x16)</text>
+  <rect x="40" y="224" width="218" height="15" rx="4" fill="url(#eDB)"/>
+  <text x="266" y="236" class="mono val" fill="#34d399">202.3K/h (56.2/s · 2.30x!)</text>
+
+  <text x="40" y="261" class="font lbl">Official parcels.jpg CUDA ViT + bbox_head (C=16 2-head)</text>
+  <rect x="40" y="267" width="174" height="15" rx="4" fill="url(#kDB)"/>
+  <text x="222" y="279" class="mono val" fill="#fbcfe8">IoU 98.61% · 55.6K heads/h</text>
+
+  <text x="40" y="304" class="font lbl">Drop-In Gateways: OpenAI /v1/moderations &amp; /v1/rerank</text>
+  <rect x="40" y="310" width="150" height="15" rx="4" fill="url(#pDB)"/>
+  <text x="198" y="322" class="mono val" fill="#e9d5ff">100% PASS · YAML Hot-Load + SHA-256</text>
+
+  <rect x="40" y="344" width="416" height="50" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="52" y="364" class="mono" font-size="9.8" fill="#94a3b8">8 Primitives: choice · boolean/noul · score · multi_label</text>
+  <text x="52" y="381" class="mono" font-size="9.8" fill="#38bdf8">pairwise (debiased) · rank · bbox · temporal · extract (35B)</text>
+
+  <!-- Right Panel: Suite B Single-Card Dual-Brain Co-Residency -->
+  <rect x="488" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="90" class="font pt">2. Single-Card Dual-Brain (39.87 / 48 GiB VRAM)</text>
+  <text x="504" y="106" class="font ps">Qwen4-35B UD-Q6 + DFlash2 + SenseNova-4B Q8 + ViT in ONE Process</text>
+
+  <text x="504" y="132" class="font lbl">B1 · Safe Agent Call (guardrail.agent_action.v1 · 4B only)</text>
+  <rect x="504" y="138" width="196" height="15" rx="4" fill="url(#eDB)"/>
+  <text x="708" y="150" class="mono val" fill="#34d399">73.0ms · allow (99.91% · 0 esc)</text>
+
+  <text x="504" y="175" class="font lbl">B2 · Prompt-Injection Attack (4B 75ms → 35B &lt;think&gt;)</text>
+  <rect x="504" y="181" width="164" height="15" rx="4" fill="url(#aDB)"/>
+  <text x="676" y="193" class="mono val" fill="#fde68a">deny + full &lt;think&gt; audit (1.02s)</text>
+
+  <text x="504" y="218" class="font lbl">B3 · All-in-One 3-Head (4B choice+bbox + 35B JSON FSM)</text>
+  <rect x="504" y="224" width="184" height="15" rx="4" fill="url(#cDB)"/>
+  <text x="696" y="236" class="mono val" fill="#38bdf8">547.8ms · 100% schema valid!</text>
+
+  <text x="504" y="261" class="font lbl">B4 · 5 Live Industry Presets (100% PASS on GPU)</text>
+  <rect x="504" y="268" width="416" height="126" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="516" y="288" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="288" class="mono" font-size="9.7" fill="#e2e8f0">safety.mlcommons.v1 (12-hazard) · ALLOW · 357.9ms</text>
+
+  <text x="516" y="309" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="309" class="mono" font-size="9.7" fill="#e2e8f0">safety.cn_content.v1 · BLOCK (risk 3.31) · 191.5ms</text>
+
+  <text x="516" y="330" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="330" class="mono" font-size="9.7" fill="#e2e8f0">guardrail.owasp_llm.v1 · BLOCK (3 hits) · 143.6ms</text>
+
+  <text x="516" y="351" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="351" class="mono" font-size="9.7" fill="#e2e8f0">judge.pairwise_arena.v1 · A (debiased) · 63.5ms</text>
+
+  <text x="516" y="372" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="372" class="mono" font-size="9.7" fill="#e2e8f0">rag.faithfulness.v1 · contradicted (98.8%) · 33.2ms</text>
+
+  <text x="480" y="431" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">Extensible Rust DecisionHead trait · Conditional DAG (when) · Prometheus /metrics Dual-Brain telemetry · 8+ GiB VRAM headroom</text>
+</svg>

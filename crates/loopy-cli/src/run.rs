@@ -833,6 +833,11 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     match detect_model_arch(&model)? {
         ModelArch::Qwen4 => return execute_qwen4(args, &model, raw_prompt),
+        ModelArch::Qwen35Decision => {
+            anyhow::bail!(
+                "SenseNova-Decision-4B / Qwen3.5 decision models are non-autoregressive; serve them via `loopy serve <model.gguf>` or `--decision-model <model.gguf>` and call POST /v1/decisions."
+            );
+        }
         ModelArch::Inkling2 => return execute_inkling2(args, &model, raw_prompt),
         ModelArch::Glimmer => return crate::glimmer::execute_run(args, &model, raw_prompt),
         ModelArch::Gemma4 => {}

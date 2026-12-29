@@ -498,19 +498,19 @@ pub struct Qwen4Weights {
     pub mtp: Option<Qwen4MtpWeights>,
 }
 
-struct Qwen4Uploader {
-    device: CudaDevice,
-    stream: CudaStream,
-    kernels: CudaKernels,
+pub(crate) struct Qwen4Uploader {
+    pub(crate) device: CudaDevice,
+    pub(crate) stream: CudaStream,
+    pub(crate) kernels: CudaKernels,
     raw_scratch: Option<Arc<CudaBuffer>>,
-    owned_bufs: Vec<Arc<CudaBuffer>>,
-    vram_bytes: u64,
+    pub(crate) owned_bufs: Vec<Arc<CudaBuffer>>,
+    pub(crate) vram_bytes: u64,
     shard_file_backed: Vec<bool>,
     ple_loc: Option<(usize, Range<usize>)>,
 }
 
 impl Qwen4Uploader {
-    fn new(device: CudaDevice, gguf: &GgufFile) -> Result<Self> {
+    pub(crate) fn new(device: CudaDevice, gguf: &GgufFile) -> Result<Self> {
         let stream = CudaStream::new()?;
         let shard_file_backed: Vec<bool> = (0..gguf.shard_count())
             .map(|i| is_file_backed_mmap(gguf.shard_raw_bytes(i)))
@@ -563,7 +563,7 @@ impl Qwen4Uploader {
         Ok(Arc::clone(self.raw_scratch.as_ref().unwrap()))
     }
 
-    fn upload_f32_slice(&mut self, data: &[f32], label: &str) -> Result<CudaBufferView> {
+    pub(crate) fn upload_f32_slice(&mut self, data: &[f32], label: &str) -> Result<CudaBufferView> {
         let bytes = std::mem::size_of_val(data);
         let buf = self.alloc_buf(bytes, label)?;
         if !data.is_empty() {
@@ -575,7 +575,7 @@ impl Qwen4Uploader {
         Ok(buf.full_view())
     }
 
-    fn upload_bytes(&mut self, data: &[u8], label: &str) -> Result<CudaBufferView> {
+    pub(crate) fn upload_bytes(&mut self, data: &[u8], label: &str) -> Result<CudaBufferView> {
         let buf = self.alloc_buf(data.len(), label)?;
         if !data.is_empty() {
             buf.upload_sync(&self.stream, data)?;
@@ -583,7 +583,7 @@ impl Qwen4Uploader {
         Ok(buf.full_view())
     }
 
-    fn upload_1d_f32(
+    pub(crate) fn upload_1d_f32(
         &mut self,
         gguf: &GgufFile,
         name: &str,
@@ -623,7 +623,7 @@ impl Qwen4Uploader {
         }
     }
 
-    fn upload_matrix_2d(
+    pub(crate) fn upload_matrix_2d(
         &mut self,
         gguf: &GgufFile,
         name: &str,

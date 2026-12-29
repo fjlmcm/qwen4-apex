@@ -142,6 +142,7 @@ fn main() {
         "qwen4_spec.cu",
         "qwen4_dflash.cu",
         "qwen4_apex.cu",
+        "qwen35_decision.cu",
         "qwen4_vision.cu",
         "qwen4_audio.cu",
         "cuda_api.cu",

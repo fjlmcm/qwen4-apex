@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex v0.4.0 統合デュアルブレイン意思決定エンジン">
+  <defs>
+    <linearGradient id="bgDBj" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
+    <linearGradient id="eDBj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+    <linearGradient id="cDBj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+    <linearGradient id="pDBj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#c084fc"/></linearGradient>
+    <linearGradient id="kDBj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
+    <linearGradient id="aDBj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
+    <linearGradient id="gDBj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+  </defs>
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic", "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .title { font-size: 17.4px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 10.5px; fill: #94a3b8; }
+    .pt { font-size: 12.6px; font-weight: 700; fill: #e2e8f0; }
+    .ps { font-size: 10px; fill: #94a3b8; }
+    .lbl { font-size: 10.5px; font-weight: 600; fill: #cbd5e1; }
+    .val { font-size: 10.2px; font-weight: 700; fill: #f8fafc; }
+  </style>
+  <rect x="2" y="2" width="956" height="444" rx="14" fill="url(#bgDBj)" stroke="#263244" stroke-width="1.5"/>
+  <text x="32" y="34" class="font title">Qwen4-Apex v0.4.0 · 統合デュアルブレイン意思決定エンジン（1 エンジン · 2 つの頭脳）</text>
+  <text x="32" y="53" class="font sub">ネイティブ SenseNova-Decision-4B (Qwen3.5 CUDA) + Qwen4-35B-A3B 単GPU共存 · 8ヘッド · 12プリセット · RTX 4090 48G 実機検証</text>
+
+  <!-- 左パネル：単独 Fast Brain -->
+  <rect x="24" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="40" y="90" class="font pt">1. 高速脳：SenseNova-4B（5.50 GiB · KV=0）</text>
+  <text x="40" y="106" class="font ps">Packed Ragged バッチ (C=1..64) + ネイティブ head_dim=64 CUDA ViT</text>
+
+  <text x="40" y="132" class="font lbl">公式 SenseNova 直列ベースライン（テキスト choice）</text>
+  <rect x="40" y="138" width="96" height="15" rx="4" fill="url(#gDBj)"/>
+  <text x="144" y="150" class="mono val" fill="#cbd5e1">~88K/h (~41 ms)</text>
+
+  <text x="40" y="175" class="font lbl">Qwen4-Apex C=1 単流（KV・GDN永続状態ゼロ）</text>
+  <rect x="40" y="181" width="138" height="15" rx="4" fill="url(#cDBj)"/>
+  <text x="186" y="193" class="mono val" fill="#38bdf8">127.5K/h (35.4/s · 28.0ms · 1.46x)</text>
+
+  <text x="40" y="218" class="font lbl">Qwen4-Apex C=64 Packed Ragged バッチ（標準 x16）</text>
+  <rect x="40" y="224" width="218" height="15" rx="4" fill="url(#eDBj)"/>
+  <text x="266" y="236" class="mono val" fill="#34d399">202.3K/h (56.2/s · 2.30x!)</text>
+
+  <text x="40" y="261" class="font lbl">公式 parcels.jpg CUDA ViT + bbox_head (C=16 2ヘッド)</text>
+  <rect x="40" y="267" width="174" height="15" rx="4" fill="url(#kDBj)"/>
+  <text x="222" y="279" class="mono val" fill="#fbcfe8">IoU 98.61% · 55.6K heads/h</text>
+
+  <text x="40" y="304" class="font lbl">ドロップイン互換：/v1/moderations &amp; /v1/rerank</text>
+  <rect x="40" y="310" width="150" height="15" rx="4" fill="url(#pDBj)"/>
+  <text x="198" y="322" class="mono val" fill="#e9d5ff">100% PASS · YAML ホットロード</text>
+
+  <rect x="40" y="344" width="416" height="50" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="52" y="364" class="mono" font-size="9.8" fill="#94a3b8">8 ヘッド: choice · boolean/noul · score · multi_label</text>
+  <text x="52" y="381" class="mono" font-size="9.8" fill="#38bdf8">pairwise(バイアス除去) · rank · bbox · temporal · extract</text>
+
+  <!-- 右パネル：単GPUデュアルブレイン共存 -->
+  <rect x="488" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="90" class="font pt">2. 単 GPU デュアルブレイン共存（39.87 / 48 GiB）</text>
+  <text x="504" y="106" class="font ps">Qwen4-35B UD-Q6 + DFlash2 + SenseNova-4B Q8 + ViT 同一プロセス</text>
+
+  <text x="504" y="132" class="font lbl">B1 · 安全ツール呼出（guardrail.agent_action.v1 · 4Bのみ）</text>
+  <rect x="504" y="138" width="196" height="15" rx="4" fill="url(#eDBj)"/>
+  <text x="708" y="150" class="mono val" fill="#34d399">73.0ms · allow (99.91% · 0昇格)</text>
+
+  <text x="504" y="175" class="font lbl">B2 · プロンプト注入攻撃（4B 75ms → 35B &lt;think&gt;）</text>
+  <rect x="504" y="181" width="164" height="15" rx="4" fill="url(#aDBj)"/>
+  <text x="676" y="193" class="mono val" fill="#fde68a">deny + 監査根拠出力 (1.02s)</text>
+
+  <text x="504" y="218" class="font lbl">B3 · 1リクエスト3ヘッド（4B choice+bbox + 35B JSON）</text>
+  <rect x="504" y="224" width="184" height="15" rx="4" fill="url(#cDBj)"/>
+  <text x="696" y="236" class="mono val" fill="#38bdf8">547.8ms · 100% Schema 準拠!</text>
+
+  <text x="504" y="261" class="font lbl">B4 · 5 種の業界標準プリセット実機検証（100% PASS）</text>
+  <rect x="504" y="268" width="416" height="126" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="516" y="288" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="288" class="mono" font-size="9.7" fill="#e2e8f0">safety.mlcommons.v1 (12カテゴリ) · ALLOW · 357.9ms</text>
+
+  <text x="516" y="309" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="309" class="mono" font-size="9.7" fill="#e2e8f0">safety.cn_content.v1 · BLOCK (risk 3.31) · 191.5ms</text>
+
+  <text x="516" y="330" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="330" class="mono" font-size="9.7" fill="#e2e8f0">guardrail.owasp_llm.v1 · BLOCK (3検知) · 143.6ms</text>
+
+  <text x="516" y="351" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="351" class="mono" font-size="9.7" fill="#e2e8f0">judge.pairwise_arena.v1 · A (対称除去) · 63.5ms</text>
+
+  <text x="516" y="372" class="mono" font-size="9.7" fill="#34d399">PASS</text>
+  <text x="550" y="372" class="mono" font-size="9.7" fill="#e2e8f0">rag.faithfulness.v1 · 矛盾検知 (98.8%) · 33.2ms</text>
+
+  <text x="480" y="431" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">拡張可能 Rust DecisionHead Trait · 条件 DAG (when) · Prometheus /metrics デュアルブレイン計測</text>
+</svg>

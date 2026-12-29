@@ -104,9 +104,66 @@ pub fn build_report(path: String, gguf: &GgufFile, ctx_len: usize) -> anyhow::Re
     match detect_architecture(gguf)? {
         ModelArch::Gemma4 => build_gemma4_report(path, gguf, ctx_len),
         ModelArch::Qwen4 => build_qwen4_report(path, gguf, ctx_len),
+        ModelArch::Qwen35Decision => build_qwen35_report(path, gguf, ctx_len),
         ModelArch::Inkling2 => build_inkling2_report(path, gguf, ctx_len),
         ModelArch::Glimmer => build_glimmer_report(path, gguf, ctx_len),
     }
+}
+
+/// Qwen3.5 Dense Hybrid / SenseNova-Decision-4B (non-autoregressive decision model: 0 KV cache).
+fn build_qwen35_report(path: String, gguf: &GgufFile, ctx_len: usize) -> anyhow::Result<InspectReport> {
+    let cfg = loopy_core::Qwen35DecisionConfig::from_gguf(gguf)?;
+    let total_params: u64 = gguf.tensors().iter().map(|t| t.n_elements() as u64).sum();
+    let total_bytes: u64 = gguf.tensors().iter().map(|t| t.byte_size as u64).sum();
+    let ceiling = |gb_s: f64| {
+        if total_bytes > 0 {
+            (gb_s * 1e9) / (total_bytes as f64)
+        } else {
+            0.0
+        }
+    };
+    let variant = if cfg.is_decision_model() {
+        format!(
+            "Qwen3.5-Decision (classes={}, bbox={}, temporal={}, causal={})",
+            cfg.num_classes, cfg.has_bbox_head, cfg.has_temporal_head, cfg.attention_causal
+        )
+    } else {
+        "Qwen3.5-Dense".to_string()
+    };
+    Ok(InspectReport {
+        path,
+        model_name: cfg.model_name.clone(),
+        architecture: cfg.arch.clone(),
+        gemma_variant: variant,
+        file_size_bytes: gguf.file_len() as u64,
+        n_layers: cfg.block_count,
+        swa_layers: cfg.n_recurrent_layers(),
+        full_layers: cfg.n_full_attn_layers(),
+        hidden_size: cfg.hidden_size,
+        vocab_size: cfg.vocab_size,
+        context_length: cfg.context_length,
+        n_heads: cfg.n_heads,
+        n_kv_heads_swa: cfg.ssm_group_count,
+        n_kv_heads_full: cfg.n_kv_heads,
+        head_dim_swa: cfg.ssm_state_size,
+        head_dim_full: cfg.head_dim,
+        sliding_window: 0,
+        n_experts: 0,
+        active_experts: 0,
+        quant_counts: collect_quant_counts(gguf),
+        total_params,
+        active_params: total_params,
+        total_weight_bytes: total_bytes,
+        active_weight_bytes: total_bytes,
+        m1_max_bandwidth_gb_s: M1_MAX_BANDWIDTH_GB_S,
+        theoretical_m1_max_tok_s: ceiling(M1_MAX_BANDWIDTH_GB_S),
+        rtx_5090_bandwidth_gb_s: RTX_5090_BANDWIDTH_GB_S,
+        theoretical_rtx_5090_tok_s: ceiling(RTX_5090_BANDWIDTH_GB_S),
+        kv_cache_ctx_len: ctx_len,
+        kv_cache_bytes: 0,
+        estimated_ram_bytes: total_bytes + 512 * 1024 * 1024,
+        inkling2: None,
+    })
 }
 
 /// Muse Glimmer: one dense stack, so every layer tensor and the LM head are read per token.

@@ -396,7 +396,7 @@ pub fn format_chat_for_arch(
 ) -> String {
     match arch {
         ModelArch::Gemma4 => format_gemma4_chat(messages, opts),
-        ModelArch::Qwen4 => format_qwen4_chat_with_options(messages, opts),
+        ModelArch::Qwen4 | ModelArch::Qwen35Decision => format_qwen4_chat_with_options(messages, opts),
         ModelArch::Inkling2 => format_inkling2_chat(messages, opts),
         ModelArch::Glimmer => {
             let strength = if opts.enable_thinking {
@@ -1046,7 +1046,7 @@ pub fn resolve_spec_mode_for_arch(
     }
     let default_mtp_k = match arch {
         ModelArch::Qwen4 => DEFAULT_QWEN4_MTP_DRAFT_LEN,
-        ModelArch::Inkling2 => 0,
+        ModelArch::Qwen35Decision | ModelArch::Inkling2 => 0,
         ModelArch::Glimmer => crate::glimmer::DEFAULT_GLIMMER_DRAFT_LEN,
         ModelArch::Gemma4 => DEFAULT_MTP_K_MAX,
     };

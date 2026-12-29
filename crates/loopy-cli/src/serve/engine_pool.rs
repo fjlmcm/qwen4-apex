@@ -21,10 +21,11 @@ use loopy_engine::{
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     build_qwen4_prefix_cache_key_raw, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter,
-    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen4Audio, CudaQwen4DFlash2Drafter,
-    CudaQwen4Engine, CudaQwen4Vision, DSparkRunStats, GenerateConfig, GlimmerDecideSlotInput,
-    GlimmerImageSpan, Q4DFlashRunStats, Qwen4DecideSlotInput, Qwen4ImageSpan,
-    QWEN4_BATCH_DFLASH_MAX_SLOTS, QWEN4_BATCH_SPEC_MAX_CHECKPOINTS,
+    CudaGlimmerEngine, CudaInkling2Engine, CudaQwen35DecisionEngine, CudaQwen4Audio,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, CudaQwen4Vision, DSparkRunStats, GenerateConfig,
+    GlimmerDecideSlotInput, GlimmerImageSpan, Q4DFlashRunStats, Qwen35DecisionInput,
+    Qwen35DecisionOutput, Qwen4DecideSlotInput, Qwen4ImageSpan, QWEN4_BATCH_DFLASH_MAX_SLOTS,
+    QWEN4_BATCH_SPEC_MAX_CHECKPOINTS,
 };
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
@@ -181,6 +182,12 @@ pub struct ServerMetrics {
     pub active_prefilling_slots: AtomicUsize,
     pub structured_requests_total: AtomicU64,
     pub grammar_jump_tokens_total: AtomicU64,
+    // Dual-Brain Unified Decision Engine telemetry (v0.4.0)
+    pub decision_fast_requests_total: AtomicU64,
+    pub decision_deep_requests_total: AtomicU64,
+    pub decision_cascade_escalations_total: AtomicU64,
+    pub decision_fast_batches_total: AtomicU64,
+    pub decision_fast_batch_items_total: AtomicU64,
     pub ready: AtomicBool,
     pub started_at: Instant,
 }
@@ -228,6 +235,11 @@ impl ServerMetrics {
             active_prefilling_slots: AtomicUsize::new(0),
             structured_requests_total: AtomicU64::new(0),
             grammar_jump_tokens_total: AtomicU64::new(0),
+            decision_fast_requests_total: AtomicU64::new(0),
+            decision_deep_requests_total: AtomicU64::new(0),
+            decision_cascade_escalations_total: AtomicU64::new(0),
+            decision_fast_batches_total: AtomicU64::new(0),
+            decision_fast_batch_items_total: AtomicU64::new(0),
             ready: AtomicBool::new(true),
             started_at: Instant::now(),
         }
@@ -452,6 +464,18 @@ impl ServerMetrics {
              # HELP loopy_grammar_jump_tokens_total Total deterministic FSM jump-forward tokens accepted.\n\
              # TYPE loopy_grammar_jump_tokens_total counter\n\
              loopy_grammar_jump_tokens_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_decision_fast_requests_total Decision questions evaluated on the Fast Decision Brain (SenseNova-4B).\n\
+             # TYPE loopy_decision_fast_requests_total counter\n\
+             loopy_decision_fast_requests_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_decision_deep_requests_total Decision questions evaluated on the Deep Brain (Qwen4-35B / Glimmer).\n\
+             # TYPE loopy_decision_deep_requests_total counter\n\
+             loopy_decision_deep_requests_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_decision_cascade_escalations_total Dual-Brain gray-zone escalations from Fast Brain to Deep Brain.\n\
+             # TYPE loopy_decision_cascade_escalations_total counter\n\
+             loopy_decision_cascade_escalations_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_decision_fast_batches_total Packed ragged batches executed on the Fast Decision Brain.\n\
+             # TYPE loopy_decision_fast_batches_total counter\n\
+             loopy_decision_fast_batches_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
              # HELP loopy_uptime_seconds Server uptime in seconds.\n\
              # TYPE loopy_uptime_seconds gauge\n\
              loopy_uptime_seconds {}\n",
@@ -487,6 +511,10 @@ impl ServerMetrics {
             self.active_prefilling_slots.load(Ordering::Relaxed),
             self.structured_requests_total.load(Ordering::Relaxed),
             self.grammar_jump_tokens_total.load(Ordering::Relaxed),
+            self.decision_fast_requests_total.load(Ordering::Relaxed),
+            self.decision_deep_requests_total.load(Ordering::Relaxed),
+            self.decision_cascade_escalations_total.load(Ordering::Relaxed),
+            self.decision_fast_batches_total.load(Ordering::Relaxed),
             self.uptime_secs(),
         );
 
@@ -547,6 +575,29 @@ fn escape_prom_label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[cfg(not(target_os = "macos"))]
+pub struct FastDecisionJob {
+    pub inputs: Vec<Qwen35DecisionInput>,
+    pub reply_tx: tokio::sync::oneshot::Sender<Result<Vec<Qwen35DecisionOutput>, String>>,
+}
+
+#[derive(Clone)]
+pub struct FastBrainHandle {
+    pub model_id: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub tokenizer: Arc<Tokenizer>,
+    pub has_vision: bool,
+    pub has_bbox: bool,
+    pub has_temporal: bool,
+    pub num_classes: usize,
+    pub max_batch: usize,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub max_ctx: usize,
+    pub vram_bytes: u64,
+    #[cfg(not(target_os = "macos"))]
+    pub tx: mpsc::Sender<FastDecisionJob>,
+}
+
 #[derive(Clone)]
 pub enum ServeBackend {
     Single {
@@ -561,6 +612,8 @@ pub enum ServeBackend {
     Qwen4Hybrid {
         tx: mpsc::Sender<InferenceJob>,
     },
+    #[cfg(not(target_os = "macos"))]
+    Qwen35DecisionOnly,
     #[cfg(not(target_os = "macos"))]
     Inkling2Hybrid {
         tx: mpsc::Sender<InferenceJob>,
@@ -640,6 +693,14 @@ pub fn dispatch_job(
                 return Err(DispatchError::Unavailable("qwen4 inference worker unavailable"));
             }
             Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        ServeBackend::Qwen35DecisionOnly => {
+            metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
+            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+            Err(DispatchError::Unavailable(
+                "SenseNova-Decision-4B is a non-autoregressive decision model; use /v1/decisions, /v1/decide, /v1/moderations, or /v1/rerank (or mount alongside Qwen4-35B with --decision-model)",
+            ))
         }
         #[cfg(not(target_os = "macos"))]
         ServeBackend::Inkling2Hybrid { tx } => {
@@ -5166,6 +5227,126 @@ fn run_glimmer_batch_drain<'a>(
             }
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+/// Spawns the dedicated Fast Decision Brain worker (SenseNova-Decision-4B) with dynamic
+/// micro-batching so concurrent `/v1/decisions`, `/v1/moderations`, and `/v1/rerank` calls
+/// pack into ONE 32-layer ragged GPU forward pass (`C = 1..max_batch`).
+pub fn spawn_qwen35_decision_worker(
+    mut engine: CudaQwen35DecisionEngine,
+    max_batch: usize,
+    metrics: Arc<ServerMetrics>,
+) -> mpsc::Sender<FastDecisionJob> {
+    let (tx, rx) = mpsc::channel::<FastDecisionJob>();
+    let batch_cap = max_batch.max(1);
+    let wait_us: u64 = std::env::var("LOOPY_DECISION_BATCH_WAIT_US")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(500);
+
+    std::thread::Builder::new()
+        .name("loopy-qwen35-decision".to_string())
+        .spawn(move || {
+            let mut pending: VecDeque<FastDecisionJob> = VecDeque::new();
+            loop {
+                let first = match pending.pop_front() {
+                    Some(j) => j,
+                    None => match rx.recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    },
+                };
+
+                let mut jobs: Vec<FastDecisionJob> = vec![first];
+                let mut total_items: usize = jobs[0].inputs.len();
+
+                // Drain immediately available jobs first.
+                while total_items < batch_cap {
+                    if let Some(next) = pending.pop_front() {
+                        if total_items + next.inputs.len() > batch_cap && !jobs.is_empty() {
+                            pending.push_front(next);
+                            break;
+                        }
+                        total_items += next.inputs.len();
+                        jobs.push(next);
+                        continue;
+                    }
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            if total_items + next.inputs.len() > batch_cap && !jobs.is_empty() {
+                                pending.push_back(next);
+                                break;
+                            }
+                            total_items += next.inputs.len();
+                            jobs.push(next);
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                // Short coalescing window when under batch_cap so concurrent HTTP bursts pack together.
+                if wait_us > 0 && batch_cap > 1 && total_items < batch_cap && pending.is_empty() {
+                    let deadline = Instant::now() + Duration::from_micros(wait_us);
+                    while total_items < batch_cap {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        match rx.recv_timeout(deadline - now) {
+                            Ok(next) => {
+                                if total_items + next.inputs.len() > batch_cap && !jobs.is_empty() {
+                                    pending.push_back(next);
+                                    break;
+                                }
+                                total_items += next.inputs.len();
+                                jobs.push(next);
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+
+                // Pack all inputs from coalesced jobs into ONE GPU `decide_batch` pass!
+                let mut packed = Vec::with_capacity(total_items);
+                let mut counts = Vec::with_capacity(jobs.len());
+                for j in &mut jobs {
+                    counts.push(j.inputs.len());
+                    packed.append(&mut j.inputs);
+                }
+
+                metrics
+                    .decision_fast_batches_total
+                    .fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .decision_fast_batch_items_total
+                    .fetch_add(packed.len() as u64, Ordering::Relaxed);
+                metrics
+                    .decision_fast_requests_total
+                    .fetch_add(packed.len() as u64, Ordering::Relaxed);
+
+                match engine.decide_batch(&packed) {
+                    Ok(mut all_outputs) => {
+                        let mut drain = all_outputs.drain(..);
+                        for (job, cnt) in jobs.into_iter().zip(counts.into_iter()) {
+                            let slice: Vec<Qwen35DecisionOutput> =
+                                drain.by_ref().take(cnt).collect();
+                            let _ = job.reply_tx.send(Ok(slice));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("Qwen3.5 decision engine error: {e}");
+                        for job in jobs {
+                            let _ = job.reply_tx.send(Err(msg.clone()));
+                        }
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn loopy-qwen35-decision worker thread");
+
+    tx
 }
 
 #[cfg(test)]

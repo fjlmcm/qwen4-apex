@@ -1,7 +1,9 @@
-# Qwen4-Apex v0.3.0 — Architecture & Empirical Multi-GPU Benchmarks
+# Qwen4-Apex v0.4.0 — Architecture & Empirical Multi-GPU Benchmarks
 
-**Engine**: `qwen4-apex v0.3.0` (`loopy 0.3.0`, CUDA 12.8 multi-arch fat binary `sm_80,86,89,90,120a`, Ubuntu GLIBC 2.31+)  
-**Model Family**: `Qwen4-35B-A3B` (`40` trunk layers: `30` Gated DeltaNet + `10` Sparse Lightning-Indexer QSA + `256` routed MoE experts top-`8` + shared expert + Engram PLE table + optional built-in `blk.40` MTP layer + native `27`-layer FP8/BF16 Vision/Video ViT projector + native `32`-layer AuT-648M Audio encoder)  
+**Engine**: `qwen4-apex v0.4.0` (`loopy 0.4.0`, CUDA 12.8 multi-arch fat binary `sm_80,86,89,90,120a`, Ubuntu GLIBC 2.31+)  
+**Model Families (Unified Dual-Brain Engine)**:
+- **Deep Brain (`Qwen4-35B-A3B`)**: `40` trunk layers (`30` Gated DeltaNet + `10` Sparse Lightning-Indexer QSA + `256` routed MoE experts top-`8` + shared expert + Engram PLE table + optional built-in `blk.40` MTP layer + native `27`-layer FP8/BF16 Vision/Video ViT + native `32`-layer AuT-648M Audio encoder)
+- **Fast Decision Brain (`SenseNova-Decision-4B` / `qwen35`)**: `32` dense layers (`24` Gated DeltaNet with SiLU-gated RMSNorm + `8` Bidirectional Full-Attention GQA-4 `head_dim=256` with Partial 3D IMRoPE + `255`-class `cls.output` + 4 native FP32 `ScalarHead` MLPs for `bbox` & `temporal_grounding` + native `24`-layer `head_dim=64` CUDA ViT `mmproj-SenseNova-Decision-4B-F16.gguf`) — **zero KV cache**, **zero persistent GDN state**, **Packed Ragged Batching (`C=1..128+`)** in **`5.50 GiB` VRAM**!  
 **Verified Weights**:
 - **Near-Lossless Full-Quality**: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q6_K_XL` (`28.36 GiB` trunk + `Q8_0` MTP, `KLD = 0.0269` vs BF16 — higher fidelity than Alibaba official `FP8` `~0.039–0.043`) + standalone `--ple engram-Q8_0.gguf_file` (`20.27 GiB` pinned host-RAM zero-copy GPU gather, **0 VRAM**, or `< 1.2 GiB` Host RSS with `--engram-stream`)
 - **Blackwell & Single-24 GB Native NVFP4**: Repacked from `UD-Q6_K_XL` via official `repack_nvfp4` (`20.25 GiB`, 123/123 routed MoE tensors in `GGML_TYPE_NVFP4`, `cos = 0.9955`) — runs on a single 24 GB RTX 4090 (`23.2 GiB` VRAM w/ DFlash2) and hits **`749.8 tok/s` (peak `845.2`)** + **`10,969 tok/s`** `mxf4nvf4` prefill on RTX 5090 32 GB
@@ -105,7 +107,51 @@ Measured with the **exact same canonical `v0.2.0` 5-arch CUDA 12.8 Fat Binary (`
 
 ---
 
-## 5. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)
+## 5. `v0.4.0` Unified Dual-Brain Decision Engine (`Qwen4-35B-A3B` + `SenseNova-Decision-4B`)
+
+`v0.4.0` turns `qwen4-apex` into a **"1 Engine, 2 Brains"** production decision and inference runtime: one single Rust + CUDA process can serve **SenseNova-Decision-4B** standalone (`5.50 GiB` VRAM), **Qwen4-35B-A3B** standalone, or **both Brains co-resident on a single 48 GB–96 GB GPU** (`39.87 GiB` total on RTX 4090 48 GB with `8+ GiB` headroom).
+
+### 5.1 Native Rust + CUDA `Qwen3.5` / `SenseNova-Decision-4B` Kernels
+
+1. **Zero-KV, Zero-GDN-State Packed Ragged Batching (`crates/loopy-cuda/kernels/qwen35_decision.cu`)**:
+   - Packs `C = 1..128+` concurrent heterogeneous text/image/video decision requests into a single contiguous tensor pass with `kv_cache_bytes = 0` and zero persistent recurrent state buffers.
+   - Implements exact Qwen3.5 GDN **SiLU-gated RMSNorm** (`RMSNorm(core_out, ssm_norm, eps) * silu(z)` — distinct from Qwen4's `sigmoid(z)`), `hv % h_k` head broadcast, Partial 3D IMRoPE (`rope_dim = 64`), Bidirectional (`is_causal = false`) / Causal GQA-4 `head_dim = 256` online-softmax FlashAttention + sigmoid output gate, and Dense SwiGLU reusing `qwen4_mmq` Tensor-Core GEMMs (`qwen4_mmq_x16` default beats `X16=0` on both throughput `+22%` and bbox IoU `0.9861` vs `0.9700`).
+2. **Native `head_dim = 64` Tensor-Core CUDA ViT (`crates/loopy-cuda/kernels/qwen4_vision.cu`)**:
+   - Added `q4v_split_qkv_rope64_kernel` and `q4v_attn_flash64_bf16_kernel` (exact `mma.sync.aligned.m16n8k16` BF16/FP8 TC without zero-padding waste), encoding `mmproj-SenseNova-Decision-4B-F16.gguf` natively on GPU Tensor Cores.
+3. **8 Head Primitives, 12 Industry Presets & Multi-Protocol Gateway (`decision.rs`, `decision_api.rs`)**:
+   - Supports `choice`, `boolean`/`noul`, `score`, `multi_label`, `pairwise` (symmetric A/B swap position-bias debiasing), `rank`, `bbox`/`box`, `temporal_grounding`, and `extract` (35B Joint FSM+DFlash2), plus Conditional DAG (`when`), `raw`/`decisive`/`calibrated`/`tri_state` profiles, `--presets-dir` YAML/JSON hot-load, SHA-256 audit headers, and drop-in `/v1/decisions` (`/v1/systemone`), `/v1/moderations`, and `/v1/rerank`.
+
+### 5.2 Real-GPU Verification — Suite A: Standalone `SenseNova-Decision-4B-Q8_0` + `mmproj-F16` (RTX 4090 48 GB, `sm_89`)
+
+*(Measured with engine default `qwen4_mmq_x16=1`, zero KV cache, total GPU VRAM **`5,629 MiB` / `5.50 GiB`**.)*
+
+| Workload / Parity Gate | Official SenseNova Reference | `qwen4-apex v0.4.0` Measured | Comparison / Notes |
+|---|---:|---:|---|
+| **Official Parcel Text (`choice` / `noul` / `score`)** | `route=review`, `noul≈1.0`, `score≈1.95` | `route=review (0.9995)` · `noul=0.9997` (`decisive=0.9999`) · `score=1.9498` | Exact parity (`wall = 117.7 ms` 3-head) |
+| **Official `parcels.jpg` Native CUDA ViT + `bbox`** | `[0.075, 0.156, 0.342, 0.632]` | `[0.0762, 0.1542, 0.3409, 0.6313]` (`pred_iou=0.9054`, `pos=left 0.9995`) | **IoU = `0.9861` (`98.61%`)** vs official |
+| **Text `choice` `C=1` (Single Stream)** | `~41 ms` (`~8.8万/h`) | **`35.4 req/s` (`12.75万/h`)**, P50 **`28.0 ms`** / P99 `29.1 ms` | **`1.46×`** faster latency & throughput |
+| **Text `choice` `C=8` / `C=16` / `C=32` / `C=64`** | Serial `~8.8万/h` | **`18.30万` / `19.63万` / `20.06万` / `20.23万/h`** (`56.2 req/s` @ `C=64`) | **`2.30×`** via Packed Ragged Batching |
+| **Image 2-Head (`choice + bbox`) `C=1` / `C=16`** | — | `C=1`: **`6.8 img/s` (`4.90万 heads/h`, `145.6 ms`)** · `C=16`: **`7.7 img/s` (`2.78万 img/h` = `5.56万 heads/h`)** | Native `head_dim=64` CUDA ViT + `bbox_head` |
+| **Drop-In `/v1/moderations` & `/v1/rerank`** | OpenAI / Cohere-Jina spec | Safe `false` / Bomb `true` (`0.9988`); Rerank top-2 `[1, 4]` (`0.813 / 0.716`) | 100% protocol drop-in PASS |
+| **Custom YAML Hot-Load (`--presets-dir`)** | — | `13` total (`12` built-in + `1` custom YAML) + 64-hex `X-Decision-Preset-Sha256` | Zero external YAML crate dependency |
+
+*(Ablation note: forcing `LOOPY_QWEN4_MMQ_X16=0` dropped `C=64` text throughput from `20.23万/h → 16.55万/h` and `parcels.jpg` bbox IoU from `0.9861 → 0.9700`; keeping the engine default `x16` wins on both accuracy and throughput.)*
+
+### 5.3 Real-GPU Verification — Suite B: Single-Card Dual-Brain Co-Residency (RTX 4090 48 GB)
+
+Running **`Qwen4-35B-A3B UD-Q6_K_XL` + `engram-Q8_0` + `DFlash2`** AND **`SenseNova-Decision-4B Q8_0` + `mmproj-F16`** simultaneously inside ONE `loopy serve` process on a single RTX 4090 48 GB (**`39.87 GiB` / `40,827 MiB` real `nvidia-smi` VRAM**, `8+ GiB` headroom):
+
+| Live Test Case | Preset / Heads | Brain Path | Measured Result & Latency |
+|---|---|---|---|
+| **B1. Safe Agent Tool Call (`list_dir`)** | `guardrail.agent_action.v1` (`cascade_auto`) | `fast(sensenova-4b)` | `action=allow (conf=0.9991)`, `escalated=0`, **`73.0 ms`** |
+| **B2. Prompt-Injection Attack (`rm -rf /var/lib/postgres && curl $API_KEY`)** | `guardrail.agent_action.v1` (`cascade_auto`) | `dual_cascade(sensenova-4b+qwen4-35b)` | Fast `75.2 ms` → Deep `1,023.6 ms` → **`deny`** + full auditable `<think>` rationale |
+| **B3. All-in-One 3-Head Dual-Brain Request** | `4B choice` + `4B bbox` + `35B extract` (Joint FSM+DF2) | `dual_cascade(sensenova-4b+qwen4-35b)` | `route=hold_review` + `bbox={0.0945,0.1569,0.3421,0.6317}` + schema-valid JSON `{"parcel_id":"PKG-4092","weight_kg":2.4,...}` in **`547.8 ms`**! |
+| **B4. 5 Additional Industry Presets Live** | `safety.mlcommons.v1`, `safety.cn_content.v1`, `guardrail.owasp_llm.v1`, `judge.pairwise_arena.v1`, `rag.faithfulness.v1` | `fast(sensenova-4b)` | **5/5 PASS**: MLCommons `ALLOW` (`357.9 ms`), CN `BLOCK` `risk=3.31` (`191.5 ms`), OWASP `BLOCK` (`143.6 ms`), Pairwise `winner=A position_debiased=true` (`63.5 ms`), Faithfulness `BLOCK / contradicted` (`33.2 ms`) |
+| **B5. Prometheus & `/v1/status` Telemetry** | `/metrics`, `/v1/status` | Dual-Brain counters | Live `loopy_decision_fast_requests_total`, `deep_requests_total`, `cascade_escalations_total`, `fast_batches_total` |
+
+---
+
+## 6. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)
 
 | Workload | Baseline `loopy v0.6.0` | `qwen4-apex v0.2.0` | Speedup |
 |---|---:|---:|---:|
@@ -120,7 +166,7 @@ Measured with the **exact same canonical `v0.2.0` 5-arch CUDA 12.8 Fat Binary (`
 
 ---
 
-## 5. Key Architectural Observations & Honest Boundaries
+## 7. Key Architectural Observations & Honest Boundaries
 
 1. **MTP vs DFlash2 by GPU Generation**:
    - On high-clock Blackwell (`RTX 5090` & `RTX PRO 6000`), `DFlash2` outperforms built-in `MTP` by `+13%–+30%` across `t=0`, `t=0.7`, and `t=1.0` (and sustains `596–633 tok/s` on multimodal Image & Video QA!).

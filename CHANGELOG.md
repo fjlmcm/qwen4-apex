@@ -4,7 +4,14 @@ All notable changes to **`qwen4-apex`** are documented in this file.
 
 ## [Unreleased]
 
-### Canonical Reusable `DecisionBench v2` (`244` Cases), Full Native `Glimmer-1.5-30B` Decision Engine & Engine Fixes
+### Canonical `DecisionBench v3-Hard` (`212` Bilingual Cases, Strict Single-Model vs Cascade Tracks), `DecisionBench v2-Core` (`244` Cases), Full Native `Glimmer-1.5-30B` Decision Engine & Engine Fixes
+
+- **Hard Bilingual `DecisionBench v3-Hard` & Strict Single-Model vs Cascade Separation (`benchmarks/decision_bench/dataset_v3.json`, `LEADERBOARD_V3.md`)**:
+  - Shipped frozen `dataset_v3.json` (`196` hard H2H + `16` exclusivity = `212` total cases, **`45.9%` Chinese**, `23` long-context enterprise cases up to `3,032` chars, multi-step Agent tool chains, multi-turn Crescendo safety dialogues, dedicated 16-case Abstention/Conflict domain, verbosity-trap code/tax Pairwise pairs, and 19 high-res `800×520` GUI/table/split-PCB/chart/spoofed-SSO visual renderers).
+  - Upgraded `build_leaderboard.py` to strictly separate **Track A (Standalone Single Models)** from **Track B (Dual-Brain Cascade Systems)** and **Track C (Exclusivity)**.
+  - **RTX 4090 48 GB `v3-Hard` Track A (Single Models)**: #1 `Qwen4-35B S2` **`96.43%`** (`93.8%` Vision, `1,826 ms` avg) > #2 `Glimmer-30B S2` **`94.39%`** (#1 pure-text `97.22%`, `100%` Pairwise consistency, `62.5%` Vision, `4,610 ms`) > #3 `SenseNova-4B` **`89.80%`** (`5.5 GiB`, `72.3 ms`, #1 Ordinal/Multi-Label `100%`) > #4 `Glimmer S1` `80.10%` > #5 `Qwen4 S1` `65.31%`.
+  - **RTX 4090 48 GB `v3-Hard` Track B (Dual-Brain Cascades)**: #1 `4B → Qwen4-35B` **`96.94%`** (beats every standalone model, `100%` Vision, `ECE 0.0153`, `P50 91.5 ms`, `40.77 GiB`) and #2 `4B → Glimmer-30B` **`95.41%`** (beats Glimmer solo, Pareto `96.43%`, `P50 95.0 ms`, `26.91 GiB`).
+  - **RTX 4090 48 GB `v3-Hard` Track C (Exclusivity)**: `4B bbox` **`4/4 PASS` (`IoU 0.9012`, GUI button `0.9179`)**; bilingual `extract` `12/12` schema, `10/12` exact (`93.6%` fields) on both `Qwen4-35B` (`223.4 ms`, `4.3×` faster) & `Glimmer-30B` (`961.9 ms`).
 
 - **Full Native `Muse-Glimmer-1.5-30B` Support in Unified `/v1/decisions` + `/v1/rerank` + Vision + `extract` (`serve/decision_api.rs`, `serve/protocol.rs`)**:
   - Wired `ModelArch::Glimmer` natively into `eval_single_on_deep_brain` and `eval_extract_on_deep_brain` (`format_glimmer_chat_with`, `<|eot|>` prefix split, `to=self<|message|>` + `<|eom|><|start|>assistant to=user<|message|>` zero-re-prefill `<0.05 ms` rollback cascade, `(shared_sys_tokens / 16) * 16` radix anchor, native Vision via `tokenize_decision_prompt_with_images`, and Joint-FSM constrained JSON `extract`).

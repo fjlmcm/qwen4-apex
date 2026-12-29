@@ -112,23 +112,30 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   - **Vision & Video**: `vision.gui_ground.v1`, `vision.defect_inspect.v1`, `video.event_clip.v1`
 - **Multi-Protocol Drop-In Endpoints**: `POST /v1/decisions` (alias `/v1/systemone`), `GET /v1/decisions/presets`, `POST /v1/moderations` (OpenAI drop-in), `POST /v1/rerank` (Cohere/Jina drop-in), plus legacy `POST /v1/decide` (see [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)).
 
-### Canonical Multi-Model Decision Benchmark (`DecisionBench v2` · 244 Cases · 7 Modes · `Qwen4-35B` vs `Glimmer-1.5-30B` vs `SenseNova-4B`)
+### Canonical Decision Benchmark (`DecisionBench v3-Hard` · 212 Bilingual Cases · Single Models vs Cascades Separated)
 
-![Qwen4-Apex DecisionBench v2 7-Mode Decision IQ](docs/assets/dual_brain_iq.svg)
+![DecisionBench v3-Hard Single Models vs Dual-Brain Cascades](docs/assets/dual_brain_iq.svg)
 
-Frozen, SHA-256-fingerprinted, reusable benchmark suite (`228` head-to-head cases / `372` atomic decisions/mode + `16` exclusivity cases across 12 domains & `L1–L4` tiers) evaluated apples-to-apples on ONE RTX 4090 48 GB across **`Qwen4-35B-A3B` + `SenseNova-4B` (`40.80 GiB`)** and **`Muse-Glimmer-1.5-30B` + `SenseNova-4B` (`26.91 GiB`)**. **Zero 3-way joint failures (`0/228`)** — full report in [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md), official leaderboard in [`benchmarks/decision_bench/LEADERBOARD.md`](benchmarks/decision_bench/LEADERBOARD.md), and reusable runner (`--adapter loopy` / `--adapter openai`) in [`benchmarks/decision_bench/runner.py`](benchmarks/decision_bench/runner.py):
+Frozen, SHA-256-fingerprinted hard bilingual benchmark (`196` H2H cases / `45.9%` Chinese / `23` long-context cases up to `3,032` ch / `16` Abstention-Conflict / multi-step Agent & multi-turn Crescendo safety / `800×520` realistic GUI & table Vision + `16` exclusivity cases) on physical RTX 4090 48 GB. **Track A (Standalone Single Models)** and **Track B (Dual-Brain Cascade Systems)** are strictly separated — full report in [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md), official leaderboard in [`benchmarks/decision_bench/LEADERBOARD_V3.md`](benchmarks/decision_bench/LEADERBOARD_V3.md) ([`v2-Core`](benchmarks/decision_bench/LEADERBOARD.md)), reusable runner in [`benchmarks/decision_bench/runner.py`](benchmarks/decision_bench/runner.py):
 
-| Model / Mode | Overall (`228` H2H) | Pure-Text (`212`) | Vision (`16`) | P50 / Avg Latency | `ECE` (↓) | Pairwise Consist. | Stack VRAM |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Cascade Pareto (`4B → Glimmer`, `conf<0.97`)** | **`225/228` (`98.68%`)** *(beats all!)* | — | — | `1,631.8 ms` avg | — | — | **`26.91 GiB`** |
-| **Live Cascade (`4B → Glimmer-30B to=self`)** | **`223/228` (`97.81%`)** | `98.58%` | `87.5%` | **`47.6`** / `982.6 ms` | `0.0127` | **`95.0%`** | **`26.91 GiB`** |
-| **Deep S2 (`Qwen4-35B <think>`)** | **`223/228` (`97.81%`)** | `97.64%` | **`100.0%`** | `769.1` / `1,271.4 ms` | `0.0186` | `70.0%` | `40.80 GiB` |
-| **Deep S2 (`Glimmer-1.5-30B to=self`)** | **`223/228` (`97.81%`)** | **`99.53%`** | `75.0%` | `3,241.3` / `4,247.8 ms` | `0.0151` | **`95.0%`** | **`26.91 GiB`** |
-| **Live Cascade (`4B → Qwen4-35B <think>`)** | **`222/228` (`97.37%`)** *(Pareto `97.81%` @ `218 ms`!)* | `97.17%` | **`100.0%`** | **`47.9`** / **`352.3 ms`** | **`0.0051`** | `90.0%` | `40.80 GiB` |
-| **Fast Brain (`SenseNova-4B`, 0-KV)** | `209/228` (**`91.67%`**) | `91.04%` | **`100.0%`** | **`34.6`** / **`55.1 ms`** | `0.0436` | **`100.0%`** | **`5.50 GiB`** |
-| **Deep S1 0-Decode (`Glimmer` / `Qwen4`)** | `78.51%` / `72.37%` | `81.1%` / `71.7%` | `43.8%` / `81.2%` | `92.8` / `92.5 ms` | `0.100` / `0.150` | `70%` / `55%` | `26.9` / `40.8 GiB` |
+**Track A — Standalone Single Models (`196` Hard Cases)**
 
-*Exclusivity checks (`16` cases): `4B` native `bbox` **`4/4 PASS` (`avg IoU = 0.9357`, monotonic `predicted_iou`)**; constrained JSON `extract` **`12/12 (100%)`** exact on BOTH **`Qwen4-35B` (`236.1 ms` avg, `5.1×` faster)** and **`Glimmer-1.5-30B` (`1,198.0 ms` avg)**.*
+| Rank | Standalone Single Model | Overall Acc | Pure-Text (`180`) | Vision (`16`) | EN / ZH | Long-Ctx (`23`) | P50 / Avg (ms) | `ECE` (↓) | Pairwise Consist. |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | **`Qwen4-35B-A3B` S2 (`<think>`)** | **`189/196` (`96.43%`)** | `96.67%` | **`93.8%`** | **`96.2 / 96.7%`** | **`100.0%`** | `1,149` / **`1,826`** | **`0.0237`** | `68.8%` |
+| **2** | **`Glimmer-1.5-30B` S2 (`to=self`)** | **`185/196` (`94.39%`)** | **`97.22%`** | `62.5%` | `93.4 / 95.6%` | **`100.0%`** | `3,592` / `4,610` | `0.0245` | **`100.0%`** |
+| **3** | **`SenseNova-Decision-4B` (`5.5 GiB`, 0-KV)** | **`176/196` (`89.80%`)** | `90.00%` | `87.5%` | `87.7 / 92.2%` | `87.0%` | **`77.7`** / **`72.3`** | `0.0436` | **`100.0%`** |
+| **4** | **`Glimmer-1.5-30B` S1 (0-Decode)** | `157/196` (`80.10%`) | `82.78%` | `50.0%` | `75.5 / 85.6%` | `78.3%` | `104.1` / `110.1` | `0.0636` | `75.0%` |
+| **5** | **`Qwen4-35B-A3B` S1 (0-Decode)** | `128/196` (`65.31%`) | `67.22%` | `43.8%` | `61.3 / 70.0%` | `69.6%` | `104.0` / `109.9` | `0.1430` | `93.8%` |
+
+**Track B — Dual-Brain Cascade Systems (`conf<0.92`, Separate Track)**
+
+| Rank | Dual-Brain Cascade System | Overall Acc | Δ vs 4B / Deep S2 | Vision (`16`) | P50 / Avg (ms) | Esc % | `ECE` (↓) | Dual VRAM |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | **`4B → Qwen4-35B <think>` (Live)** | **`190/196` (`96.94%`)** *(beats all solo!)* | **`+7.14` / `+0.51 pp`** | **`100.0%`** | **`91.5`** / **`746.6`** (`12.6×` P50) | `26.0%` | **`0.0153`** | `40.77 GiB` |
+| **2** | **`4B → Glimmer-30B to=self` (Live)** | **`187/196` (`95.41%`)** *(Pareto `96.43%`)* | **`+5.61` / `+1.02 pp`** | `75.0%` | **`95.0`** / `1,340.6` (`37.8×` P50) | `26.0%` | `0.0243` | **`26.91 GiB`** |
+
+*Track C Exclusivity (`16` cases): `4B` native `bbox` **`4/4 PASS` (`avg IoU = 0.9012`, GUI button `0.9179`)**; bilingual JSON `extract` **`12/12` schema, `10/12` exact (`93.6%` fields)** on BOTH `Qwen4-35B` (**`223.4 ms`**, `4.3×` faster) and `Glimmer-30B` (`961.9 ms`). Zero 3-way joint misses (`0/196`).*
 
 ### Option C — Docker / GitHub Container Registry (Includes `ffmpeg` for MP4/WebM Video & Audio)
 

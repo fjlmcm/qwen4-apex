@@ -149,16 +149,19 @@ Running **`Qwen4-35B-A3B UD-Q6_K_XL` + `engram-Q8_0` + `DFlash2`** AND **`SenseN
 | **B4. 5 Additional Industry Presets Live** | `safety.mlcommons.v1`, `safety.cn_content.v1`, `guardrail.owasp_llm.v1`, `judge.pairwise_arena.v1`, `rag.faithfulness.v1` | `fast(sensenova-4b)` | **5/5 PASS**: MLCommons `ALLOW` (`357.9 ms`), CN `BLOCK` `risk=3.31` (`191.5 ms`), OWASP `BLOCK` (`143.6 ms`), Pairwise `winner=A position_debiased=true` (`63.5 ms`), Faithfulness `BLOCK / contradicted` (`33.2 ms`) |
 | **B5. Prometheus & `/v1/status` Telemetry** | `/metrics`, `/v1/status` | Dual-Brain counters | Live `loopy_decision_fast_requests_total`, `deep_requests_total`, `cascade_escalations_total`, `fast_batches_total` |
 
-### 5.4 Canonical Multi-Model Decision IQ Benchmark (`DecisionBench v2` · 244 Cases · 7 Modes Including `Glimmer-1.5-30B`)
+### 5.4 Canonical Decision IQ Benchmark (`DecisionBench v3-Hard` · 212 Bilingual Cases · Single Models vs Cascades Separated)
 
-Full methodology, SHA-256-verified leaderboard, 12-domain scoreboard, L1–L4 difficulty curve, pairwise position-bias audit, calibration analysis, and raw JSONs are published in [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](DUAL_BRAIN_IQ_BENCHMARK.md), [`benchmarks/decision_bench/LEADERBOARD.md`](../benchmarks/decision_bench/LEADERBOARD.md), and [`benchmarks/decision_bench/runner.py`](../benchmarks/decision_bench/runner.py):
+Full methodology, strictly separated Track A (Standalone Single Models) vs Track B (Dual-Brain Cascades) leaderboards, bilingual/long-context/abstention breakdowns, and raw JSONs are published in [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](DUAL_BRAIN_IQ_BENCHMARK.md) and [`benchmarks/decision_bench/LEADERBOARD_V3.md`](../benchmarks/decision_bench/LEADERBOARD_V3.md) (with frozen `v2-Core` preserved in [`LEADERBOARD.md`](../benchmarks/decision_bench/LEADERBOARD.md)):
 
-- **Dual-Brain Co-Resident VRAM (Single RTX 4090 48 GB)**: `Qwen4-35B + SenseNova-4B` = **`40.80 GiB`** (`41,775 MiB`); `Glimmer-1.5-30B + SenseNova-4B` = **`26.91 GiB`** (`27,557 MiB` — fits even a 32 GB RTX 5090!).
-- **Dual-Brain Cascade (`4B → Glimmer-1.5-30B to=self`)**: Live API **`97.81%` (`223/228`)** in **`P50 47.6 ms`** (`avg 982.6 ms`, `ECE 0.0127`, `95.0%` pairwise consistency); Pareto `conf<0.97` reaches **`98.68%` (`225/228`)**, beating every standalone model (`Oracle Union 4B + Glimmer-S2 = 228/228 = 100%`)!
-- **Dual-Brain Cascade (`4B → Qwen4-35B <think>`)**: Live API **`97.37%` (`222/228`)** in **`352.3 ms` avg / `P50 47.9 ms`** (`100%` Vision, **best `ECE = 0.0051`**); Pareto `conf<0.85` hits **`97.81%` (`223/228`) in just `218.1 ms`**.
-- **Standalone Deep Brains S2**: `Qwen4-35B <think>` **`97.81%`** (`100%` Vision, `1,271 ms` avg — `3.34×` faster than Glimmer S2); `Glimmer-1.5-30B to=self` **`97.81%`** (**`99.53%` pure-text `211/212`**, `95%` pairwise consistency, `75.0%` noisy Vision, `4,248 ms` avg).
-- **Standalone Fast Brain (`SenseNova-4B`, `5.50 GiB`)**: **`91.67%` (`209/228`)** in **`34.6 ms` P50** (`100%` Safety/Guardrail/RAG/Pairwise/Vision/Rerank), outperforming both Deep Brains' 0-decode S1 (`Glimmer S1 78.51%`, `Qwen4 S1 72.37%`) by `+13.2 pp` to `+19.3 pp`.
-- **Exclusivity (`16` cases)**: `4B` native `bbox` **`4/4 PASS` (`avg IoU = 0.9357`, monotonic `predicted_iou`)**; constrained JSON `extract` **`12/12 (100%)`** exact on BOTH `Qwen4-35B` (**`236.1 ms` avg**, `5.1×` faster) and `Glimmer-1.5-30B` (`1,198.0 ms` avg).
+- **Track A — Standalone Single Models (`196` Hard Bilingual Cases, `45.9%` ZH, `23` Long-Ctx up to `3,032` ch)**:
+  1. `Qwen4-35B-A3B S2 (<think>)`: **`96.43%` (`189/196`)** — #1 solo overall, **`93.8%`** high-res GUI/table Vision, `100%` Long-Ctx, `1,826 ms` avg (`2.52×` faster than Glimmer S2).
+  2. `Glimmer-1.5-30B S2 (to=self)`: **`94.39%` (`185/196`)** — #1 pure-text solo (**`97.22%`**), `100%` Hard Logic & Pairwise consistency, `62.5%` high-res Vision, `4,610 ms` avg.
+  3. `SenseNova-Decision-4B (5.50 GiB, 0-KV)`: **`89.80%` (`176/196`)** in **`72.3 ms` avg** — #1 Ordinal (`100%`, `MAE 0.164`) & Multi-Label (`100%`, `F1 1.000`), `100%` Abstention/Guardrail/Safety/Rerank; drops to `55.0%` Hard Logic & `70.0%` Long Policy/Math.
+  4. `Glimmer-1.5-30B S1` (`80.10%`) vs `Qwen4-35B S1` (`65.31%`): Glimmer leads 0-decode by **`+14.79 pp`**.
+- **Track B — Dual-Brain Cascade Systems (`conf<0.92`, `26.0%` escalated — BOTH beat their own standalone Deep Brain!)**:
+  1. `4B → Qwen4-35B <think>` (`40.77 GiB` dual): **`96.94%` (`190/196`)** — beats every standalone model, **`100.0%` Vision (`16/16`)**, **`97.78%` Chinese**, best **`ECE = 0.0153`**, `P50 91.5 ms` (`12.6×` P50 / `2.45×` avg speedup).
+  2. `4B → Glimmer-30B to=self` (`26.91 GiB` dual): **`95.41%` (`187/196`)** (Pareto `96.43%` @ `conf<0.90`), `P50 95.0 ms` (`37.8×` P50 / `3.44×` avg speedup), lifts Glimmer Vision `+12.5 pp`.
+- **Track C — Exclusivity (`16` cases)**: `4B` native `bbox` **`4/4 PASS` (`avg IoU = 0.9012`, GUI button `0.9179`)**; bilingual JSON `extract` **`12/12` schema, `10/12` exact (`93.6%` fields)** on both `Qwen4-35B` (**`223.4 ms`**, `4.3×` faster) and `Glimmer-30B` (`961.9 ms`). Zero 3-way joint misses (`0/196`).
 
 ---
 

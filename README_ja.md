@@ -2,8 +2,8 @@
 
 **`24 GB – 96 GB` NVIDIA GPU 向け ゼロ Python・カスタム再構築（リライト）CUDA + Rust オムニマルチモーダル推論＆統合デュアルブレイン意思決定エンジン（`Qwen4-35B-A3B` + ネイティブ `SenseNova-Decision-4B`）**
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
-[![Dual-Brain](https://img.shields.io/badge/Dual--Brain-Qwen4--35B%20%2B%20SenseNova--4B%20%C2%B7%208%E3%83%98%E3%83%83%E3%83%89%20%C2%B7%2012%E3%83%97%E3%83%AA%E3%82%BB%E3%83%83%E3%83%88-ec4899.svg)](#統合デュアルブレイン意思決定エンジンv040)
+[![Release](https://img.shields.io/badge/Release-v0.4.1-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Dual-Brain](https://img.shields.io/badge/Dual--Brain-Qwen4--35B%20%2B%20SenseNova--4B%20%C2%B7%208%E3%83%98%E3%83%83%E3%83%89%20%C2%B7%2012%E3%83%97%E3%83%AA%E3%82%BB%E3%83%83%E3%83%88-ec4899.svg)](#統合デュアルブレイン意思決定エンジンv041)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 12.8](https://img.shields.io/badge/CUDA%2012.8-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Omni](https://img.shields.io/badge/Omni-Vision%20%C2%B7%20Video%20%C2%B7%20Audio%20(AuT--648M)-06b6d4.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
@@ -16,11 +16,11 @@
 
 ---
 
-## 主な成果一覧（`v0.4.0` · 全 4 世代アーキテクチャ・7 構成実機検証済、`24 GB – 96 GB`）
+## 主な成果一覧（`v0.4.1` · 全 4 世代アーキテクチャ・7 構成実機検証済、`24 GB – 96 GB`）
 
 | 機能 | 実機ベンチマーク結果 | 主要カーネル・エンジン最適化 |
 | :--- | :--- | :--- |
-| **🆕 `v0.4.0` 統合デュアルブレイン意思決定エンジン（1 エンジン · 2 つの頭脳：`Qwen4-35B` + `SenseNova-4B`）** | **単独高速脳 `SenseNova-Decision-4B-Q8_0 + mmproj-F16`（4090 48G、`5.50 GiB`、`kv=0`）**：テキスト `C=1` **`127.5K/h`（`28.0 ms`、公式比 `1.46×`）**、`C=64` **`202.3K/h`（`56.2/s`、`2.30×`）**；公式 `parcels.jpg` **`bbox` IoU `98.61%`** & **`55.6K heads/h`**（`C=16`）；`/v1/moderations`・`/v1/rerank` 100% 合格。<br>**単一 GPU デュアルブレイン共存（`Qwen4-35B UD-Q6 + DF2 + SenseNova-4B + ViT`、`39.87 GiB`）**：安全ツール呼出 **`73.0 ms`**（4B のみ）、プロンプト注入攻撃は `4B (75ms) → 35B <think> (1.02s)` へ自動昇格し監査根拠を出力、**1 リクエスト 3 ヘッド（`4B choice+bbox + 35B FSM JSON`）を `547.8 ms`** で完了！ | カスタム再構築ステートレス Packed Ragged `qwen35_decision.cu`（SiLU ゲート GDN RMSNorm + 双方向 GQA-4 `hd=256` + 部分 3D IMRoPE）+ `head_dim=64` Tensor-Core ViT + 8 ヘッド（`DecisionHead` Trait）+ 12 業界プリセット + 条件 DAG（`when`）+ YAML ホットロード + SHA-256 監査ヘッダ |
+| **🆕 `v0.4.1` 統合デュアルブレイン意思決定エンジン（1 エンジン · 2 つの頭脳：`Qwen4-35B` + `SenseNova-4B`）** | **単独 `SenseNova-4B`（4090 48G、`5.50 GiB`、`kv=0`）**：テキスト `C=1` **`129.7K/h`（`27.2 ms`、公式比 `1.46×`）**、`C=64` **`202.1K/h`（`56.1/s`、`2.30×`）**；`parcels.jpg` **`bbox` IoU `98.61%`** & **`55.6K heads/h`**；`/v1/moderations`・`/v1/rerank` 100% 合格。<br>**単一 GPU 混合並列ストレス検証（4090 48G 計 `2,960` リクエスト・`0` エラー）**：`Qwen4-35B + 4B`（`40.97→42.30 GiB`）アイドル損失 `0%`（`56.3/s`）、`5%` 昇格 **`27.7/s`（`99.8K/h`、Fast P99 ジッタ `+2%–5%`）**、`10%` 昇格 **`19.6/s`（`70.6K/h`）**（深層脳単独比 `9.2×`/`6.5×`）；`DecisionBench v3-Hard` **`96.94%`**（視覚 `100%`）！ | カスタム再構築ステートレス Packed Ragged `qwen35_decision.cu` + **ストリーム別 `(dev, stream)` CUDA スクラッチ完全分離**（`qwen4_quant.cu`/`qwen4_ops.cu`）+ `head_dim=64` TC ViT + 8 ヘッド（`DecisionHead` Trait）+ 12 業界プリセット + 条件 DAG + YAML ホットロード + SHA-256 監査ヘッダ |
 | **Blackwell `sm_120a` ネイティブ NVFP4 (`mxf4nvf4` TC) + 単一 `24 GB` 対応（`repack_nvfp4`）** | **RTX 5090 (32 GB, NVFP4 `20.25 GiB`)**：DFlash2 平均 **`749.8 tok/s`**（**最大 `845.2`**）；`mxf4nvf4` TC プリフィル **`10,943` (2K, `+11.0%`) / `10,969 tok/s` (4K, `+10.4%`)**、`C=16` **`1,108.4` (`+8.1%`)**、`C=32` **`1,948.5`**（劣化なし）；NVFP4 + FP8 ViT + DF2 + 32K KV で **`27.4 GiB`**（`--engram-stream` で RAM `1.16 GiB`）。<br>**単一 RTX 4090 (24 GB, NVFP4 `--no-mtp`)**：ピン留め **`526.7 tok/s`**（最大 **`589.8`**）、ストリーム **`445.5 tok/s`**、**`23.23 GiB` VRAM / `0.98 GiB` ホスト RAM**、`5/5` QA 合格！ | カスタム再構築 `sm_120a` 3段 `cp.async` `mxf4nvf4` FP4×FP4 TC MoE（`qwen4_mmq_nvfp4.cuh`、`n_tok >= 64`）+ `sm_89/90/120a` FP8×FP8 TC 密 GEMM（`qwen4_mmq_fp8.cuh`）+ 公式 `repack_nvfp4`（28.5秒、`cos=0.9955`） |
 | **ゼロ NCCL P2P `TP=2 / EP=2`（`--tp 2`、`2× 24 GB` で `UD-Q6_K_XL`）** | **`2× RTX 4090 24 GB`（`--tp 2 --no-mtp`、`UD-Q6_K_XL + DFlash2 + FP8 ViT + 32K FP8 KV`、GPU0 `22.2G` / GPU1 `13.2G`）**：`C=1` **`426.2 tok/s`**（最大 **`531.6`**）· 720p OCR **`484.9 tok/s`** · `C=4` **`386.1`** · `C=8` **`621.0`** · `C=16` **`765.4 tok/s`**！ | ゼロ NCCL CUDA P2P AllReduce + Expert-Parallel MoE 分散（GPU0 `0..128` / GPU1 `128..256`）により 24 GB×2 枚で準ロスレス品質＆高並列を実現 |
 | **交錯分割プリフィル + 適応 Batch MTP + Batch DFlash2 (`C=2..4`)** | **交錯分割プリフィル（`--chunk-prefill 512`、4090 48G）**：5,797-tok 長文バースト時の最大ストリーム停止 **Max ITL を `7.39×` 削減（`780.8 → 105.7 ms`）**。<br>**適応 Batch MTP（`auto`、A800 `Q4_K_M`）**：24 draft 試行後に **`176` 回自動回避**し、負 ROI（`0.843×/0.868×`）を **`0.989×/0.995×`** へ回復（4090 48G は `+23.4%` `C=2` 維持）。<br>**Batch DFlash2（`C=2..4`、`--no-mtp` 対応、`+120 MiB`）**：5090 NVFP4 `C=2` **`609.3 tok/s` (`+25.1%`、`2/2` 完全一致)**、`C=4` **`705.8` (`4/4` 完全一致、採択率 `82.2%`)**；A800 `C=2` **`+10.6%`**！ | `Prefilling` 交錯ウェーブスケジューラ + リアルタイム `tok/s` 適応 MTP 制御 + 16 スロットゼロ再計算 GDN/PLE チェックポイント（`n_ver <= 16`） |
@@ -72,7 +72,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --ple engram-Q8_0.gguf_file --engram-stream --no-mtp --assistant ./dflash2 \
   --kv-bits 8 --parallel 1 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# v0.4.0 単一 GPU デュアルブレイン（Qwen4-35B + SenseNova-4B 共存、48G カードで 39.87 GiB）:
+# v0.4.1 単一 GPU デュアルブレイン（Qwen4-35B + SenseNova-4B 共存、48G+ カード向け）:
 ./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
   --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
@@ -83,19 +83,19 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
 
 ---
 
-## 統合デュアルブレイン意思決定エンジン（`v0.4.0`）
+## 統合デュアルブレイン意思決定エンジン（`v0.4.1`）
 
-![Qwen4-Apex v0.4.0 統合デュアルブレイン意思決定エンジン](docs/assets/dual_brain_decision_ja.svg)
+![Qwen4-Apex v0.4.1 統合デュアルブレイン意思決定エンジン](docs/assets/dual_brain_decision_ja.svg)
 
-- **1 エンジン · 2 つの頭脳**：**SenseNova-Decision-4B** 単独（`5.50 GiB`）、**Qwen4-35B-A3B** 単独、または**単一プロセス・単一 GPU 共存**（RTX 4090 48G で `39.87 GiB`）を切り替え可能。`routing: "cascade_auto"` により通常判定は 4B が `28–75 ms` で処理し、低確信・高リスク案件のみ 35B `<think>` 監査および FSM+DFlash2 JSON 抽出へ自動昇格します。
-- **8 ヘッドプリミティブ + 拡張可能 `DecisionHead` Trait + 条件 DAG（`when`）**：`choice`、`boolean`/`noul`、`score`、`multi_label`、`pairwise`（対称位置バイアス除去）、`rank`、`bbox`（公式比 IoU `98.61%`）、`temporal_grounding`、`extract`（35B 厳密 JSON Schema）。
-- **12 業界標準プリセット + YAML/JSON ホットロード + SHA-256 監査ヘッダ**：Trust & Safety（`safety.mlcommons.v1` / `safety.openai_compat.v1` / `safety.cn_content.v1`）、Guardrails（`guardrail.owasp_llm.v1` / `guardrail.agent_action.v1`）、Judge & RAG（`judge.rubric_5pt.v1` / `judge.pairwise_arena.v1` / `rag.rerank.v1` / `rag.faithfulness.v1`）、Vision/Video（`vision.gui_ground.v1` / `vision.defect_inspect.v1` / `video.event_clip.v1`）。ドロップイン互換 `/v1/decisions`（`/v1/systemone`）、`/v1/moderations`、`/v1/rerank` 対応（[`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)）。
+- **1 エンジン · 2 つの頭脳**：**SenseNova-Decision-4B** 単独（`5.50 GiB`）、**Qwen4-35B-A3B** 単独、または**単一プロセス・単一 GPU 共存**（RTX 4090 48G で `40.97→42.30 GiB`、ストリーム別 CUDA スクラッチ分離により `2,960` 件混合並列でエラー `0`）を切り替え可能。`routing: "cascade_auto"` により通常判定は 4B が `27–75 ms` で処理し、低確信・高リスク案件のみ 35B `<think>` 監査および FSM+DFlash2 JSON 抽出へ自動昇格します。
+- **8 ヘッドプリミティブ + 拡張可能 `DecisionHead` Trait + 条件 DAG（`when`）**：`choice`、`boolean`/`noul`、`score`、`multi_label`、`pairwise`（対称位置バイアス除去）、`rank`、`bbox`（公式比 IoU `98.61%` + `predicted_iou`）、`temporal_grounding`、`extract`（`35B` 厳密 JSON Schema）。
+- **12 業界標準プリセット + YAML/JSON ホットロード + SHA-256 監査ヘッダ**：Trust & Safety（`safety.mlcommons.v1` / `safety.openai_compat.v1` / `safety.cn_content.v1`）、Guardrails（`guardrail.owasp_llm.v1` / `guardrail.agent_action.v1`）、Judge & RAG（`judge.rubric_5pt.v1` / `judge.pairwise_arena.v1` / `rag.rerank.v1` / `rag.faithfulness.v1`）、Vision/Video（`vision.gui_ground.v1` / `vision.defect_inspect.v1` / `video.event_clip.v1`）。ドロップイン互換 `/v1/decisions`（`/v1/systemone`）、`/v1/moderations`、`/v1/rerank` 対応（[`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v041)）。
 
 ### 標準ハード判定ベンチマーク（`DecisionBench v3-Hard` · 212 問 · 単体モデル vs カスケード厳格分離）
 
 ![DecisionBench v3-Hard 単体モデル vs カスケード分離比較](docs/assets/dual_brain_iq_ja.svg)
 
-凍結 SHA-256 指紋の二言語ハード問題集（`196` 問直接対決・中国語 `45.9%`・長文 `23` 問最大 `3,032` 文字・情報不足棄権 `16` 問・多段 Agent 攻撃・高精細 `800×520` GUI/表視覚 + `16` 問専用能力）を RTX 4090 48 GB で **Track A（単体モデル独立）** と **Track B（カスケード）** に厳格分離して評価。**Track A 単体首位**：`Qwen4-35B S2` **`96.43%`（視覚 `93.8%`・平均 `1,826 ms`）** > `Glimmer-30B S2` **`94.39%`（純テキスト首位 `97.22%`・成対一貫性 `100%`・視覚 `62.5%`）** > `SenseNova-4B` **`89.80%`（`5.5 GiB`・`72 ms`・順序スコア/多ラベル `100%`）** > `Glimmer S1` `80.10%` > `Qwen4 S1` `65.31%`。**Track B カスケード**は双方が単体深脳を上回り、`4B→Qwen4` **`96.94%`（視覚 `100%`・P50 `91.5 ms`・最良 `ECE 0.0153`）**、`4B→Glimmer` **`95.41%`（`26.91 GiB`・P50 `95.0 ms`・パレート `96.43%`）**。詳細は [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md) と [`benchmarks/decision_bench/LEADERBOARD_V3.md`](benchmarks/decision_bench/LEADERBOARD_V3.md) をご参照ください。
+凍結 SHA-256 指紋の二言語ハード問題集（`196` 問直接対決・中国語 `45.9%`・長文 `23` 問最大 `3,032` 文字・情報不足棄権 `16` 問・多段 Agent 攻撃・高精細 `800×520` GUI/表視覚 + `16` 問専用能力）を RTX 4090 48 GB で **Track A（単体モデル独立）** と **Track B（カスケード）** に厳格分離して評価。**Track A 単体**：`Qwen4-35B S2` **`96.43%`（視覚 `93.8%`・長文 `100%`・平均 `1,826 ms`）** > `SenseNova-4B` **`89.80%`（`5.5 GiB`・`72 ms`・順序スコア/多ラベル `100%`）** > `Qwen4 S1` `65.31%`。**Track B カスケード**は単体深脳を上回り、`4B→Qwen4` **`96.94%`（視覚 `100%`・中国語 `97.8%`・P50 `91.5 ms`・最良 `ECE 0.0153`）**。**単一 GPU 混合並列検証（4090 48G 計 `2,960` リクエスト・`0` エラー）**：`4B` 単独 **`56.1/s`（`202.1K/h`）**、共存 `Qwen4+4B` は `0%` 昇格で **`56.3/s`**（損失 `0%`）、`5%` 昇格 **`27.7/s`（`99.8K/h`、Fast P99 ジッタ `+2%–5%`）**、`10%` 昇格 **`19.6/s`（`70.6K/h`）**、`25%` 昇格 **`10.3/s`（`37.2K/h`）** を達成。詳細は [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md)、[`benchmarks/decision_bench/LEADERBOARD_V3.md`](benchmarks/decision_bench/LEADERBOARD_V3.md) および [`dual_brain_concurrency_4090_48g.json`](benchmarks/decision_bench/results/dual_brain_concurrency_4090_48g.json) をご参照ください。
 
 ### 方法 C — Docker / GitHub Container Registry（`ffmpeg` 同梱）
 

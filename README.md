@@ -2,8 +2,8 @@
 
 **Custom-Rewritten Zero-Python CUDA + Rust Omni-Multimodal Inference & Unified Dual-Brain Decision Engine (`Qwen4-35B-A3B` + Native `SenseNova-Decision-4B`) across `24 GB – 96 GB` NVIDIA GPUs**
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
-[![Dual-Brain](https://img.shields.io/badge/Dual--Brain-Qwen4--35B%20%2B%20SenseNova--4B%20%C2%B7%208%20Heads%20%C2%B7%2012%20Presets-ec4899.svg)](#unified-dual-brain-decision-engine-v040)
+[![Release](https://img.shields.io/badge/Release-v0.4.1-f59e0b.svg)](https://github.com/fjlmcm/qwen4-apex/releases/latest)
+[![Dual-Brain](https://img.shields.io/badge/Dual--Brain-Qwen4--35B%20%2B%20SenseNova--4B%20%C2%B7%208%20Heads%20%C2%B7%2012%20Presets-ec4899.svg)](#unified-dual-brain-decision-engine-v041)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 12.8](https://img.shields.io/badge/CUDA%2012.8-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Omni](https://img.shields.io/badge/Omni-Vision%20%C2%B7%20Video%20%C2%B7%20Audio%20(AuT--648M)-06b6d4.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
@@ -16,11 +16,11 @@
 
 ---
 
-## Key Capabilities at a Glance (`v0.4.0` · Verified Across 4 NVIDIA Architectures & 7 GPU Tiers, `24 GB – 96 GB`)
+## Key Capabilities at a Glance (`v0.4.1` · Verified Across 4 NVIDIA Architectures & 7 GPU Tiers, `24 GB – 96 GB`)
 
 | Capability | Measured Hardware Result | Key Kernel / Engine Innovation |
 | :--- | :--- | :--- |
-| **🆕 `v0.4.0` Unified Dual-Brain Decision Engine (`1 Engine · 2 Brains`: `Qwen4-35B` + Native `SenseNova-4B`)** | **Standalone `SenseNova-Decision-4B-Q8_0 + mmproj-F16` (4090 48G, `5.50 GiB` VRAM, `kv=0`)**: Text `C=1` **`127.5K/h` (`28.0 ms`, `1.46×` vs official)**, `C=64` **`202.3K/h` (`56.2/s`, `2.30×`)**; official `parcels.jpg` **`bbox` IoU `98.61%`** (`0.9861`) & **`55.6K heads/h`** (`C=16`); `/v1/moderations` & `/v1/rerank` 100% PASS.<br>**Single-Card Dual-Brain (`Qwen4-35B UD-Q6 + DFlash2 + SenseNova-4B + ViT`, `39.87 GiB` on ONE 4090 48G)**: Safe agent call **`73.0 ms`** (`4B` only); prompt-injection attack auto-escalates `4B (75ms) → 35B <think> (1.02s)` w/ full audit rationale; **3-Head All-in-One (`4B choice + 4B bbox + 35B FSM JSON`)** in **`547.8 ms`**! | Custom-rewritten stateless Packed Ragged Batch `qwen35_decision.cu` (exact SiLU-gated GDN RMSNorm + Bidirectional GQA-4 `hd=256` + Partial 3D IMRoPE) + `head_dim=64` Tensor-Core ViT + 8 head primitives (`DecisionHead` trait) + 12 industry presets + Conditional DAG (`when`) + YAML hot-load + SHA-256 audit headers |
+| **🆕 `v0.4.1` Unified Dual-Brain Decision Engine (`1 Engine · 2 Brains`: `Qwen4-35B` + Native `SenseNova-4B`)** | **Standalone `SenseNova-4B` (4090 48G, `5.50 GiB`, `kv=0`)**: Text `C=1` **`129.7K/h` (`27.2 ms`, `1.46×` vs official)**, `C=64` **`202.1K/h` (`56.1/s`, `2.30×`)**; `parcels.jpg` **`bbox` IoU `98.61%`** & **`55.6K heads/h`**; `/v1/moderations` & `/v1/rerank` 100% PASS.<br>**Single-Card Mixed-Concurrency (`2,960` reqs, `0` errors on RTX 4090 48G)**: `Qwen4-35B + 4B` (`40.97→42.30 GiB`) hits **`56.3/s`** (`0%` idle tax), **`27.7/s` (`99.8K/h`, `+2%–5%` Fast P99 jitter)** @ `5%` esc, **`19.6/s` (`70.6K/h`)** @ `10%` esc (`9.2×`/`6.5×` vs Deep-Only); `DecisionBench v3-Hard` **`96.94%`** (`100%` Vision)! | Custom-rewritten stateless Packed Ragged `qwen35_decision.cu` + **per-`(dev, stream)` CUDA scratch isolation** (`qwen4_quant.cu`/`qwen4_ops.cu`) + `head_dim=64` TC ViT + 8 heads (`DecisionHead` trait) + 12 presets + Conditional DAG + YAML hot-load + SHA-256 audit headers |
 | **Blackwell `sm_120a` Native NVFP4 (`mxf4nvf4` TC) + Single `24 GB` Unlock (`repack_nvfp4`)** | **RTX 5090 (32 GB, NVFP4 `20.25 GiB`)**: **`749.8 tok/s`** avg (**peak `845.2`**) DFlash2; native `mxf4nvf4` TC Prefill **`10,943` (2K, `+11.0%`) / `10,969 tok/s` (4K, `+10.4%`)**, `C=16` **`1,108.4` (`+8.1%`)**, `C=32` **`1,948.5`** (zero regression); full NVFP4 + FP8 ViT + DFlash2 + 32K KV in **`27.4 GiB`** (`1.16 GiB` Host RSS w/ `--engram-stream`!).<br>**Single RTX 4090 (24 GB, NVFP4 `--no-mtp`)**: **`526.7 tok/s`** (peak **`589.8`**) pinned or **`445.5 tok/s`** (peak `537.6`) in **`23.23 GiB` VRAM / `0.98 GiB` Host RSS**, `5/5` QA PASS! | Custom-rewritten `sm_120a` 3-stage `cp.async` `mxf4nvf4` FP4×FP4 TC grouped MoE (`qwen4_mmq_nvfp4.cuh`, `n_tok >= 64`) + `sm_89/90/120a` blockwise-64 FP8×FP8 TC dense GEMM (`qwen4_mmq_fp8.cuh`) + non-Blackwell fused NVFP4 MMQ + official `repack_nvfp4` converter (`28.5s`, `cos=0.9955`) |
 | **Zero-NCCL P2P `TP=2 / EP=2` (`--tp 2`) on `2× 24 GB` Cards** | **`2× RTX 4090 24 GB` (`--tp 2 --no-mtp`, `UD-Q6_K_XL + DFlash2 + FP8 ViT + 32K FP8 KV`, GPU0 `22.2 GiB` / GPU1 `13.2 GiB`)**: `C=1` DFlash2 **`426.2 tok/s`** (peak **`531.6`**) · 720p OCR **`484.9 tok/s`** · `C=4` **`386.1`** · `C=8` **`621.0`** · `C=16` **`765.4 tok/s`**! | Zero-NCCL CUDA P2P / mapped-host AllReduce + Expert-Parallel MoE (`exp 0..128` on GPU0, `exp 128..256` on GPU1) running near-lossless `UD-Q6_K_XL` across dual 24 GB cards |
 | **Interleaved Chunked Prefill + Adaptive Batch MTP + Batch DFlash2 (`C=2..4`)** | **Chunked Prefill (`--chunk-prefill 512`, 4090 48G `UD-Q6`)**: Cuts worst streaming freeze **Max ITL `7.39×` (`780.8 → 105.7 ms`)** under 2× 5,797-tok bursts.<br>**Adaptive Batch MTP (`auto`, A800 `Q4_K_M`)**: Auto-probes 24 drafts → triggers **`176` bypasses**, recovering `0.843×/0.868×` negative ROI to **`0.989×/0.995×`** (4090 48G `UD-Q6` keeps **`+23.4%`** `C=2` / **`+15.3%`** `C=4`!).<br>**Batch DFlash2 (`C=2..4`, works w/ `--no-mtp`, `+120 MiB` VRAM)**: 5090 NVFP4 `C=2` **`609.3 tok/s` (`+25.1%`, `304.6/user`, `2/2` bit-exact)**, `C=4` **`705.8` (`4/4` bit-exact, `82.2%` accept)**; A800 `C=2` **`+10.6%`** (`80.6%` accept)! | True `ActiveQwen4SlotState::Prefilling` wave interleaving + closed-loop live `tok/s` Adaptive MTP ROI controller + 16-slot zero-replay GDN/PLE checkpoints (`n_ver = C*(k+1) <= 16`) |
@@ -83,7 +83,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --mmproj ~/.cache/loopy/models/mmproj-BF16.gguf \
   --tp 2 --no-mtp --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# 4. v0.4.0 Unified Dual-Brain Decision Engine (Qwen4-35B + Native SenseNova-4B on ONE 48G–96G GPU, 39.87 GiB):
+# 4. v0.4.1 Unified Dual-Brain Decision Engine (Qwen4-35B + Native SenseNova-4B on ONE 48G–96G GPU):
 ./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
   --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
@@ -91,7 +91,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --presets-dir ./my_presets --decision-profile decisive \
   --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# 5. v0.4.0 Standalone SenseNova-Decision-4B Fast Brain (Only 5.50 GiB VRAM, zero KV cache, C=64 202.3K/h!):
+# 5. v0.4.1 Standalone SenseNova-Decision-4B Fast Brain (Only 5.50 GiB VRAM, zero KV cache, C=64 202.1K/h!):
 ./loopy-linux-x64 serve ./SenseNova-Decision-4B-Q8_0.gguf \
   --mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
   --presets-dir ./my_presets --parallel 64 --host 0.0.0.0 --port 8000
@@ -99,18 +99,18 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
 
 ---
 
-## Unified Dual-Brain Decision Engine (`v0.4.0`)
+## Unified Dual-Brain Decision Engine (`v0.4.1`)
 
-![Qwen4-Apex v0.4.0 Unified Dual-Brain Decision Engine](docs/assets/dual_brain_decision.svg)
+![Qwen4-Apex v0.4.1 Unified Dual-Brain Decision Engine](docs/assets/dual_brain_decision.svg)
 
-- **1 Engine, 2 Brains**: Run **SenseNova-Decision-4B** standalone (`5.50 GiB`), **Qwen4-35B-A3B** standalone, or **both co-resident in ONE process & ONE GPU** (`39.87 GiB` on RTX 4090 48 GB) with `routing: "cascade_auto"` (`4B` screens at `28–75 ms` → uncertain or high-risk cases automatically escalate to `35B` `<think>` audit & Joint FSM+DFlash2 JSON extraction!).
-- **8 Core Head Primitives + Extensible `DecisionHead` Trait + Conditional DAG (`when`)**: `choice`, `boolean`/`noul`, `score`, `multi_label`, `pairwise` (symmetric position-bias debiasing), `rank`, `bbox`/`box` (`98.61%` IoU vs SenseNova official), `temporal_grounding`, and `extract` (`35B` strict JSON Schema).
+- **1 Engine, 2 Brains**: Run **SenseNova-Decision-4B** standalone (`5.50 GiB`), **Qwen4-35B-A3B** standalone, or **both co-resident in ONE process & ONE GPU** (`40.97→42.30 GiB` on RTX 4090 48 GB, isolated per CUDA stream with `0` errors across `2,960` concurrent mixed requests up to `C=64`!) with `routing: "cascade_auto"` (`4B` screens at `27–75 ms` → uncertain or high-risk cases automatically escalate to `35B` `<think>` audit & Joint FSM+DFlash2 JSON extraction!).
+- **8 Core Head Primitives + Extensible `DecisionHead` Trait + Conditional DAG (`when`)**: `choice`, `boolean`/`noul`, `score`, `multi_label`, `pairwise` (symmetric position-bias debiasing), `rank`, `bbox`/`box` (`98.61%` IoU vs SenseNova official + explicit `predicted_iou`), `temporal_grounding`, and `extract` (`35B` strict JSON Schema).
 - **12 Built-In Industry Presets + `--presets-dir` YAML/JSON Hot-Load + SHA-256 Audit Headers**:
   - **Trust & Safety**: `safety.mlcommons.v1`, `safety.openai_compat.v1`, `safety.cn_content.v1`
   - **Guardrails**: `guardrail.owasp_llm.v1`, `guardrail.agent_action.v1`
   - **Judge & RAG**: `judge.rubric_5pt.v1`, `judge.pairwise_arena.v1`, `rag.rerank.v1`, `rag.faithfulness.v1`
   - **Vision & Video**: `vision.gui_ground.v1`, `vision.defect_inspect.v1`, `video.event_clip.v1`
-- **Multi-Protocol Drop-In Endpoints**: `POST /v1/decisions` (alias `/v1/systemone`), `GET /v1/decisions/presets`, `POST /v1/moderations` (OpenAI drop-in), `POST /v1/rerank` (Cohere/Jina drop-in), plus legacy `POST /v1/decide` (see [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)).
+- **Multi-Protocol Drop-In Endpoints**: `POST /v1/decisions` (alias `/v1/systemone`), `GET /v1/decisions/presets`, `POST /v1/moderations` (OpenAI drop-in), `POST /v1/rerank` (Cohere/Jina drop-in), plus legacy `POST /v1/decide` (see [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v041)).
 
 ### Canonical Decision Benchmark (`DecisionBench v3-Hard` · 212 Bilingual Cases · Single Models vs Cascades Separated)
 
@@ -122,20 +122,18 @@ Frozen, SHA-256-fingerprinted hard bilingual benchmark (`196` H2H cases / `45.9%
 
 | Rank | Standalone Single Model | Overall Acc | Pure-Text (`180`) | Vision (`16`) | EN / ZH | Long-Ctx (`23`) | P50 / Avg (ms) | `ECE` (↓) | Pairwise Consist. |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | **`Qwen4-35B-A3B` S2 (`<think>`)** | **`189/196` (`96.43%`)** | `96.67%` | **`93.8%`** | **`96.2 / 96.7%`** | **`100.0%`** | `1,149` / **`1,826`** | **`0.0237`** | `68.8%` |
-| **2** | **`Glimmer-1.5-30B` S2 (`to=self`)** | **`185/196` (`94.39%`)** | **`97.22%`** | `62.5%` | `93.4 / 95.6%` | **`100.0%`** | `3,592` / `4,610` | `0.0245` | **`100.0%`** |
-| **3** | **`SenseNova-Decision-4B` (`5.5 GiB`, 0-KV)** | **`176/196` (`89.80%`)** | `90.00%` | `87.5%` | `87.7 / 92.2%` | `87.0%` | **`77.7`** / **`72.3`** | `0.0436` | **`100.0%`** |
-| **4** | **`Glimmer-1.5-30B` S1 (0-Decode)** | `157/196` (`80.10%`) | `82.78%` | `50.0%` | `75.5 / 85.6%` | `78.3%` | `104.1` / `110.1` | `0.0636` | `75.0%` |
-| **5** | **`Qwen4-35B-A3B` S1 (0-Decode)** | `128/196` (`65.31%`) | `67.22%` | `43.8%` | `61.3 / 70.0%` | `69.6%` | `104.0` / `109.9` | `0.1430` | `93.8%` |
+| **1** | **`Qwen4-35B-A3B` S2 (`<think>`)** | **`189/196` (`96.43%`)** | **`96.67%`** | **`93.8%`** | **`96.2 / 96.7%`** | **`100.0%`** | `1,149` / `1,826` | **`0.0237`** | `68.8%` |
+| **2** | **`SenseNova-Decision-4B` (`5.5 GiB`, 0-KV)** | **`176/196` (`89.80%`)** | `90.00%` | `87.5%` | `87.7 / 92.2%` | `87.0%` | **`77.7`** / **`72.3`** | `0.0436` | **`100.0%`** |
+| **3** | **`Qwen4-35B-A3B` S1 (0-Decode)** | `128/196` (`65.31%`) | `67.22%` | `43.8%` | `61.3 / 70.0%` | `69.6%` | `104.0` / `109.9` | `0.1430` | `93.8%` |
 
-**Track B — Dual-Brain Cascade Systems (`conf<0.92`, Separate Track)**
+**Track B — Dual-Brain Cascade System (`conf<0.92`, Separate Track)**
 
 | Rank | Dual-Brain Cascade System | Overall Acc | Δ vs 4B / Deep S2 | Vision (`16`) | P50 / Avg (ms) | Esc % | `ECE` (↓) | Dual VRAM |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | **`4B → Qwen4-35B <think>` (Live)** | **`190/196` (`96.94%`)** *(beats all solo!)* | **`+7.14` / `+0.51 pp`** | **`100.0%`** | **`91.5`** / **`746.6`** (`12.6×` P50) | `26.0%` | **`0.0153`** | `40.77 GiB` |
-| **2** | **`4B → Glimmer-30B to=self` (Live)** | **`187/196` (`95.41%`)** *(Pareto `96.43%`)* | **`+5.61` / `+1.02 pp`** | `75.0%` | **`95.0`** / `1,340.6` (`37.8×` P50) | `26.0%` | `0.0243` | **`26.91 GiB`** |
+| **1** | **`4B → Qwen4-35B <think>` (Live)** | **`190/196` (`96.94%`)** *(beats both solo!)* | **`+7.14` / `+0.51 pp`** | **`100.0%`** | **`91.5`** / **`746.6`** (`12.6×` P50) | `26.0%` | **`0.0153`** | `40.77 GiB` |
 
-*Track C Exclusivity (`16` cases): `4B` native `bbox` **`4/4 PASS` (`avg IoU = 0.9012`, GUI button `0.9179`)**; bilingual JSON `extract` **`12/12` schema, `10/12` exact (`93.6%` fields)** on BOTH `Qwen4-35B` (**`223.4 ms`**, `4.3×` faster) and `Glimmer-30B` (`961.9 ms`). Zero 3-way joint misses (`0/196`).*
+*Track C Exclusivity (`16` cases): `4B` native `bbox` **`4/4 PASS` (`avg IoU = 0.9012`, GUI button `0.9179`)**; bilingual JSON `extract` on `Qwen4-35B` **`12/12` schema, `10/12` exact (`93.6%` fields)** in **`223.4 ms`** avg. Zero joint misses (`0/196`, Oracle Union = `100%`).*
+*Single-Card Mixed-Concurrency Stress (`2,960` reqs, `0` errors on RTX 4090 48 GB · [`dual_brain_concurrency_4090_48g.json`](benchmarks/decision_bench/results/dual_brain_concurrency_4090_48g.json)): `4B` solo saturates at **`56.1 req/s` (`202.1K/h`)**; co-resident `Qwen4-35B + 4B` (`40.97→42.30 GiB`) has **`0%` idle tax (`56.3/s`)**, sustains **`27.3–27.7 req/s` (`98.4K–99.8K/h`, `+2%–5%` Fast P99 jitter)** @ `5%` esc, **`19.6 req/s` (`70.6K/h`, `+8.8%` P99)** @ `10%` esc, and **`10.3 req/s` (`37.2K/h`)** @ `25%` esc (`9.2×`/`6.5×`/`3.4×` vs `3.00/s` Deep-Only S2).*
 
 ### Option C — Docker / GitHub Container Registry (Includes `ffmpeg` for MP4/WebM Video & Audio)
 

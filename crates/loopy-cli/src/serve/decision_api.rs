@@ -1,7 +1,7 @@
 //! Multi-Protocol Unified Decision HTTP API & Dual-Brain Cascade Orchestrator (v0.4.0).
 //!
 //! Exposes 5 industry-standard routes over ONE unified engine (supporting Fast Brain
-//! SenseNova-Decision-4B, Deep Brain Qwen4-35B-A3B / Glimmer, or BOTH co-mounted in one GPU):
+//! SenseNova-Decision-4B, Deep Brain Qwen4-35B-A3B, or BOTH co-mounted in one GPU):
 //! - `GET  /v1/decisions/presets`        — List built-in & custom hot-loaded presets + SHA-256
 //! - `GET  /v1/decisions/presets/{*id}`  — Retrieve full preset specification
 //! - `POST /v1/decisions` (`/v1/systemone`) — SenseNova-compatible + 8-primitive Unified Decision API
@@ -501,12 +501,11 @@ fn resolve_state_and_images(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Deep Brain Evaluation Helpers (Qwen4-35B / Glimmer 0-Decode + System-2 + FSM Extract)
+// 5. Deep Brain Evaluation Helpers (Qwen4-35B 0-Decode + System-2 + FSM Extract)
 // ---------------------------------------------------------------------------
 
 fn deep_brain_tag(arch: ModelArch) -> &'static str {
     match arch {
-        ModelArch::Glimmer => "glimmer-30b",
         ModelArch::Qwen4 => "qwen4-35b",
         _ => "deep",
     }
@@ -515,10 +514,8 @@ fn deep_brain_tag(arch: ModelArch) -> &'static str {
 fn deep_brain_supports_decide(state: &AppState) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
-        (state.arch == ModelArch::Qwen4
-            && matches!(state.backend, ServeBackend::Qwen4Hybrid { .. }))
-            || (state.arch == ModelArch::Glimmer
-                && matches!(state.backend, ServeBackend::Glimmer { .. }))
+        state.arch == ModelArch::Qwen4
+            && matches!(state.backend, ServeBackend::Qwen4Hybrid { .. })
     }
     #[cfg(target_os = "macos")]
     {
@@ -527,7 +524,7 @@ fn deep_brain_supports_decide(state: &AppState) -> bool {
     }
 }
 
-/// Evaluate one classification/score/boolean task on Deep Brain (Qwen4-35B / Glimmer),
+/// Evaluate one classification/score/boolean task on Deep Brain (Qwen4-35B-A3B),
 /// optionally forcing System-2 `<think>` verification & concise rationale extraction.
 #[allow(clippy::too_many_arguments)]
 async fn eval_single_on_deep_brain(
@@ -542,7 +539,7 @@ async fn eval_single_on_deep_brain(
     cascade: &CascadePolicy,
 ) -> Result<(Vec<f32>, f32, bool, Option<String>, Option<String>, usize, usize, f64), String> {
     if !deep_brain_supports_decide(state) {
-        return Err("Deep Brain (Qwen4 / Glimmer CUDA) is not loaded on this server".into());
+        return Err("Deep Brain (Qwen4 CUDA) is not loaded on this server".into());
     }
     if options.len() < 2 || options.len() > DECIDE_MAX_LABELS {
         return Err(format!(
@@ -596,16 +593,9 @@ async fn eval_single_on_deep_brain(
         let code = (b'A' + i as u8) as char;
         rubric.push_str(&format!("{code}: {k} — {desc}\n"));
     }
-    let is_qwen4 = state.arch == ModelArch::Qwen4;
-    if is_qwen4 {
-        rubric.push_str(&format!(
-            "\nKeep any internal reasoning concise and focused. In your final answer, start the very first character with ONLY the single capital letter code (A-{max_code}), optionally followed by ` | ` and a concise audit reason."
-        ));
-    } else {
-        rubric.push_str(&format!(
-            "\nKeep any internal `to=self` reasoning concise and focused. In your final `to=user` response, start the very first character with ONLY the single capital letter code (A-{max_code}), optionally followed by ` | ` and a concise audit reason."
-        ));
-    }
+    rubric.push_str(&format!(
+        "\nKeep any internal reasoning concise and focused. In your final answer, start the very first character with ONLY the single capital letter code (A-{max_code}), optionally followed by ` | ` and a concise audit reason."
+    ));
 
     let mut user_content = String::new();
     if !raw_images.is_empty() && !state_text.contains("<image>") {
@@ -620,98 +610,41 @@ async fn eval_single_on_deep_brain(
         ChatMessage::new(ChatRole::User, user_content),
     ];
 
-    let (
-        prompt_tokens,
-        glimmer_images,
-        qwen4_media,
-        radix_anchor,
-        rollback_tokens,
-        open_self_msg_token,
-    ) = if is_qwen4 {
-        let base_prompt = loopy_gguf::format_qwen4_chat_with_options(
-            &simple_msgs,
-            loopy_gguf::ChatFormatOptions {
-                add_generation_prompt: true,
-                enable_thinking: false,
-                include_bos_token: false,
-            },
-        );
-        let sys_end_byte = base_prompt
-            .find("<|im_end|>\n")
-            .map(|p| p + "<|im_end|>\n".len());
-        let (prompt_tokens, glimmer_images, qwen4_media, shared_sys_tokens) =
-            super::protocol::tokenize_decision_prompt_with_images(
-                state,
-                &base_prompt,
-                raw_images,
-                sys_end_byte,
-            )?;
-        let think_tok = state
-            .tokenizer
-            .token_to_id("<think>")
-            .or_else(|| {
-                state
-                    .tokenizer
-                    .encode("<think>", false)
-                    .ok()
-                    .and_then(|v| v.first().copied())
-            })
-            .unwrap_or(0);
-        let rb = state
-            .tokenizer
-            .encode("<think></think>", false)
-            .map(|v| v.len())
-            .unwrap_or(2)
-            .max(1);
-        (
-            prompt_tokens,
-            glimmer_images,
-            qwen4_media,
-            shared_sys_tokens,
-            rb,
-            think_tok,
-        )
-    } else {
-        let base_prompt = loopy_gguf::format_glimmer_chat_with(
-            &simple_msgs,
-            loopy_gguf::ChatFormatOptions::default(),
-            8,
-            Some(&crate::glimmer::utc_date_today()),
-        );
-        let sys_end_byte = base_prompt
-            .find("<|eot|>")
-            .map(|p| p + "<|eot|>".len());
-        let (mut prompt_tokens, glimmer_images, qwen4_media, shared_sys_tokens) =
-            super::protocol::tokenize_decision_prompt_with_images(
-                state,
-                &base_prompt,
-                raw_images,
-                sys_end_byte,
-            )?;
-        let open_self_toks = state
-            .tokenizer
-            .encode(" to=self<|message|>", false)
-            .map_err(|e| format!("glimmer self-channel encode error: {e}"))?;
-        let close_user_toks = state
-            .tokenizer
-            .encode("<|eom|><|start|>assistant to=user<|message|>", false)
-            .map_err(|e| format!("glimmer fast-forward encode error: {e}"))?;
-        let open_self_msg_token = *open_self_toks
-            .last()
-            .ok_or_else(|| "empty glimmer self-channel opener".to_string())?;
-        let rollback_tokens = 1 + close_user_toks.len();
-        prompt_tokens.extend_from_slice(&open_self_toks);
-        prompt_tokens.extend_from_slice(&close_user_toks);
-        let radix_anchor = (shared_sys_tokens / 16) * 16;
-        (
-            prompt_tokens,
-            glimmer_images,
-            qwen4_media,
-            radix_anchor,
-            rollback_tokens,
-            open_self_msg_token,
-        )
-    };
+    let base_prompt = loopy_gguf::format_qwen4_chat_with_options(
+        &simple_msgs,
+        loopy_gguf::ChatFormatOptions {
+            add_generation_prompt: true,
+            enable_thinking: false,
+            include_bos_token: false,
+        },
+    );
+    let sys_end_byte = base_prompt
+        .find("<|im_end|>\n")
+        .map(|p| p + "<|im_end|>\n".len());
+    let (prompt_tokens, _unused_images, qwen4_media, radix_anchor) =
+        super::protocol::tokenize_decision_prompt_with_images(
+            state,
+            &base_prompt,
+            raw_images,
+            sys_end_byte,
+        )?;
+    let open_self_msg_token = state
+        .tokenizer
+        .token_to_id("<think>")
+        .or_else(|| {
+            state
+                .tokenizer
+                .encode("<think>", false)
+                .ok()
+                .and_then(|v| v.first().copied())
+        })
+        .unwrap_or(0);
+    let rollback_tokens = state
+        .tokenizer
+        .encode("<think></think>", false)
+        .map(|v| v.len())
+        .unwrap_or(2)
+        .max(1);
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let (stream_tx, _keepalive) = unbounded_channel();
@@ -725,7 +658,7 @@ async fn eval_single_on_deep_brain(
 
     let job = InferenceJob {
         prompt_tokens,
-        glimmer_images,
+        glimmer_images: Vec::new(),
         qwen4_media,
         max_tokens: cascade.max_tokens.max(1),
         sampling: SamplingParams::default(),
@@ -866,28 +799,17 @@ async fn eval_extract_on_deep_brain(
         ChatMessage::new(ChatRole::System, sys),
         ChatMessage::new(ChatRole::User, user),
     ];
-    let prompt_text = if state.arch == ModelArch::Glimmer {
-        let mut p = loopy_gguf::format_glimmer_chat_with(
-            &msgs,
-            loopy_gguf::ChatFormatOptions::default(),
-            8,
-            Some(&crate::glimmer::utc_date_today()),
-        );
-        p.push_str(" to=self<|message|><|eom|><|start|>assistant to=user<|message|>");
-        p
-    } else {
-        loopy_gguf::format_qwen4_chat_with_options(
-            &msgs,
-            loopy_gguf::ChatFormatOptions {
-                add_generation_prompt: true,
-                enable_thinking: false,
-                include_bos_token: false,
-            },
-        )
-    };
+    let prompt_text = loopy_gguf::format_qwen4_chat_with_options(
+        &msgs,
+        loopy_gguf::ChatFormatOptions {
+            add_generation_prompt: true,
+            enable_thinking: false,
+            include_bos_token: false,
+        },
+    );
     let prompt_tokens = state
         .tokenizer
-        .encode(&prompt_text, state.arch == ModelArch::Glimmer && state.tokenizer.add_bos_token())
+        .encode(&prompt_text, false)
         .map_err(|e| format!("extract tokenize error: {e}"))?;
     let n_prompt = prompt_tokens.len();
 
@@ -1083,7 +1005,7 @@ async fn execute_unified_decisions(
     if routing == DecisionRoutingMode::DeepOnly && !has_deep {
         return Err((
             StatusCode::BAD_REQUEST,
-            "routing='deep_only' requested, but Deep Brain (Qwen4 / Glimmer) is not loaded".into(),
+            "routing='deep_only' requested, but Deep Brain (Qwen4-35B) is not loaded".into(),
         ));
     }
 
@@ -1703,7 +1625,7 @@ async fn execute_unified_decisions(
                     if !has_deep {
                         return Err((
                             StatusCode::BAD_REQUEST,
-                            "head type 'extract' requires Deep Brain (Qwen4 / Glimmer)".into(),
+                            "head type 'extract' requires Deep Brain (Qwen4-35B)".into(),
                         ));
                     }
                     used_deep = true;

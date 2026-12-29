@@ -391,9 +391,9 @@ fn img_sentinel(idx: usize) -> String {
     format!("{IMG_SENTINEL_PREFIX}{idx}{IMG_SENTINEL_SUFFIX}")
 }
 
-/// Shared image-aware prompt tokenizer for `POST /v1/decisions` across both
-/// `Qwen4` and `Glimmer` Deep Brains. Replaces `<image>` placeholders with
-/// internal media sentinels and delegates to `tokenize_prompt_with_media`.
+/// Image-aware prompt tokenizer for `POST /v1/decisions` on Qwen4 Deep Brain.
+/// Replaces `<image>` placeholders with internal media sentinels and delegates
+/// to `tokenize_prompt_with_media`.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn tokenize_decision_prompt_with_images(
     state: &AppState,
@@ -417,7 +417,7 @@ pub(super) fn tokenize_decision_prompt_with_images(
     formatted.push_str(rest);
 
     // Recompute split byte if `<image>` occurred after `prefix_split_byte` (usual case:
-    // images are in the user turn after system `<|im_end|>\n` or `<|eot|>`).
+    // images are in the user turn after system `<|im_end|>\n`).
     tokenize_prompt_with_media(state, &formatted, media, prefix_split_byte)
         .map_err(|p| p.message)
 }

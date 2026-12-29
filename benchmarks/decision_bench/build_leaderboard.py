@@ -54,9 +54,6 @@ def nice_label(model_tag: str, mode: str) -> str:
         ("qwen4_35b_dual", "deep_s1"): "Qwen4-35B-A3B (`UD-Q6_K_XL`, S1 0-Decode)",
         ("qwen4_35b_dual", "deep_s2_think"): "Qwen4-35B-A3B (`UD-Q6_K_XL`, S2 `<think>`)",
         ("qwen4_35b_dual", "cascade_4b_to_deep"): "Dual-Brain Cascade (`4B -> Qwen4-35B <think>`)",
-        ("glimmer_30b_dual", "deep_s1"): "Glimmer-1.5-30B (`INT4-Q4_K`, S1 0-Decode)",
-        ("glimmer_30b_dual", "deep_s2_think"): "Glimmer-1.5-30B (`INT4-Q4_K`, S2 `to=self`)",
-        ("glimmer_30b_dual", "cascade_4b_to_deep"): "Dual-Brain Cascade (`4B -> Glimmer-30B to=self`)",
     }
     return mapping.get((base, mode), f"{model_tag} :: {mode}")
 
@@ -68,9 +65,6 @@ def short_label(model_tag: str, mode: str) -> str:
         ("qwen4_35b_dual", "deep_s1"): "Qwen4-35B S1",
         ("qwen4_35b_dual", "deep_s2_think"): "Qwen4-35B S2",
         ("qwen4_35b_dual", "cascade_4b_to_deep"): "4B→Qwen4 S2",
-        ("glimmer_30b_dual", "deep_s1"): "Glimmer-30B S1",
-        ("glimmer_30b_dual", "deep_s2_think"): "Glimmer-30B S2",
-        ("glimmer_30b_dual", "cascade_4b_to_deep"): "4B→Glimmer S2",
     }
     return mapping.get((base, mode), f"{model_tag}:{mode}")
 
@@ -243,7 +237,7 @@ def main() -> int:
             f"{s['p50_latency_ms']:.1f} | {s['avg_latency_ms']:.1f} | `{s['ece_10bin']:.4f}` | {standalone_vram(e)} |"
         )
     lines.append("")
-    lines.append("*`*` Measured inside co-resident Dual-Brain server (`Qwen4-35B + 4B` or `Glimmer-30B + 4B`); `SenseNova-4B` standalone occupies `5.50 GiB`.*")
+    lines.append("*`*` Measured inside co-resident Dual-Brain server (`Qwen4-35B + 4B`); `SenseNova-4B` standalone occupies `5.50 GiB`.*")
 
     lines.extend(["", "### Track A.1 — Single-Model Per-Domain Breakdown", ""])
     lines.extend(render_domain_table(single_entries, domain_order))

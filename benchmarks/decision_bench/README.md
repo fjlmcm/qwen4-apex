@@ -1,8 +1,8 @@
 # DecisionBench — Canonical Reusable Decision Model Benchmark (`v3-Hard` & `v2-Core`)
 
 **DecisionBench** is a versioned, SHA-256-fingerprinted, zero-dependency benchmark suite designed for **apples-to-apples evaluation of all decision models**, with **strict separation** between:
-- **Track A — Standalone Single Models (单模型独立榜)**: Fast Decision Brains (`SenseNova-Decision-4B`), MoE Reasoning Deep Brains (`Qwen4-35B-A3B`, `Glimmer-1.5-30B`), and any external OpenAI-compatible open/closed model.
-- **Track B — Dual-Brain Cascade Systems (双脑级联方案榜)**: Composite multi-brain routing architectures (`4B → Qwen4-35B`, `4B → Glimmer-30B`) and their Pareto frontiers.
+- **Track A — Standalone Single Models (单模型独立榜)**: Fast Decision Brains (`SenseNova-Decision-4B`), MoE Reasoning Deep Brains (`Qwen4-35B-A3B`), and any external OpenAI-compatible open/closed model.
+- **Track B — Dual-Brain Cascade Systems (双脑级联方案榜)**: Composite multi-brain routing architectures (`4B → Qwen4-35B`) and their Pareto frontiers.
 - **Track C — Capability Exclusivity**: Native Vision Grounding (`bbox`) and Joint-FSM Constrained JSON Extraction (`extract`).
 
 ---
@@ -18,7 +18,7 @@
 
 ## Quick Start: Benchmarking Any Decision Model on `v3-Hard`
 
-### 1. Benchmark a `qwen4-apex` / `loopy` Server (Qwen4, Glimmer, or SenseNova-4B)
+### 1. Benchmark a `qwen4-apex` / `loopy` Server (Qwen4-35B or SenseNova-4B)
 
 ```bash
 python3 benchmarks/decision_bench/runner.py \

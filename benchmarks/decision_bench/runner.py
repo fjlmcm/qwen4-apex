@@ -3,7 +3,7 @@
 
 Supports:
   - `--adapter loopy`  : `qwen4-apex` / `loopy` unified `/v1/decisions` + `/v1/rerank`
-                         (SenseNova-4B, Qwen4-35B, Glimmer-1.5-30B, Dual-Brain Cascades)
+                         (SenseNova-4B, Qwen4-35B, Dual-Brain Cascades)
   - `--adapter openai` : Standard OpenAI `/v1/chat/completions` (for future third-party
                          open/closed models on the exact same `dataset_v2.json`!)
 

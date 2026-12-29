@@ -1,6 +1,6 @@
 # Qwen4-Apex HTTP API Reference
 
-[Quickstart](../README.md#quickstart) · [Usage Guide](usage.md) · [Dual-Brain Decision Engine (`v0.4.0`)](#unified-dual-brain-decision-engine-v040) · [Multimodal Vision & Video](#multimodal-vision--video-openai--anthropic) · [Legacy `0-Decode` `/v1/decide`](#native-0-decode-decision-engine-post-v1decide) · [Streaming](#streaming) · [Errors](#errors)
+[Quickstart](../README.md#quickstart) · [Usage Guide](usage.md) · [Dual-Brain Decision Engine (`v0.4.1`)](#unified-dual-brain-decision-engine-v041) · [Multimodal Vision & Video](#multimodal-vision--video-openai--anthropic) · [Legacy `0-Decode` `/v1/decide`](#native-0-decode-decision-engine-post-v1decide) · [Streaming](#streaming) · [Errors](#errors)
 
 One `loopy serve` process can load **Qwen4-35B-A3B** (Deep Brain), **SenseNova-Decision-4B** (Fast Decision Brain), or **both simultaneously on a single GPU** via `--decision-model` + `--decision-mmproj` + `--presets-dir`. Use `http://127.0.0.1:8000/v1` as the OpenAI base URL and `http://127.0.0.1:8000` for Anthropic. Send JSON with `Content-Type: application/json`.
 
@@ -13,7 +13,7 @@ One `loopy serve` process can load **Qwen4-35B-A3B** (Deep Brain), **SenseNova-D
 | `POST /v1/chat/completions` | OpenAI Chat Completions (text, `image_url`, `video_url` MP4/GIF, `video_frames`, `input_audio`, tools, `<think>`, Joint FSM+DFlash2 JSON Schema) |
 | `POST /v1/completions` | Raw text completion |
 | `POST /v1/messages` | Anthropic Messages API (including native `type: "image"` base64 blocks) |
-| **`POST /v1/decisions`** *(alias `POST /v1/systemone`)* | **Unified Dual-Brain Decision Engine (`v0.4.0`): 8 head primitives, 12 built-in industry presets, Conditional DAG (`when`), `raw`/`decisive`/`calibrated`/`tri_state` profiles, and `cascade_auto` (`4B → 35B <think>`)** |
+| **`POST /v1/decisions`** *(alias `POST /v1/systemone`)* | **Unified Dual-Brain Decision Engine (`v0.4.1`): 8 head primitives, 12 built-in industry presets, Conditional DAG (`when`), `raw`/`decisive`/`calibrated`/`tri_state` profiles, and `cascade_auto` (`4B → Qwen4-35B <think>`)** |
 | **`GET /v1/decisions/presets`** & **`GET /v1/decisions/presets/{*id}`** | **Inspect built-in & `--presets-dir` custom JSON/YAML presets with SHA-256 audit fingerprints** |
 | **`POST /v1/moderations`** | **OpenAI Moderation API drop-in (backed by `safety.openai_compat.v1` / 13 categories)** |
 | **`POST /v1/rerank`** | **Cohere / Jina Rerank API drop-in (backed by `rag.rerank.v1` / Fast Brain batch scoring)** |
@@ -25,9 +25,9 @@ One `loopy serve` process can load **Qwen4-35B-A3B** (Deep Brain), **SenseNova-D
 
 When authentication is enabled (`LOOPY_API_KEY` or `--api-key`), send `Authorization: Bearer <key>` or `x-api-key: <key>` to `/v1/*` and `/metrics`.
 
-## Unified Dual-Brain Decision Engine (`v0.4.0`)
+## Unified Dual-Brain Decision Engine (`v0.4.1`)
 
-`v0.4.0` unites **SenseNova-Decision-4B** (Fast Decision Brain: zero KV cache, zero persistent GDN state, Packed Ragged Batch `C=1..128+`, 255-class `cls.output`, native `bbox` & `temporal_grounding` heads, `head_dim=64` CUDA ViT) and **Qwen4-35B-A3B** (Deep Brain: System-2 `<think>` audit & Joint FSM+DFlash2 `extract` head) behind one multi-protocol gateway.
+`v0.4.1` unites **SenseNova-Decision-4B** (Fast Decision Brain: zero KV cache, zero persistent GDN state, Packed Ragged Batch `C=1..128+`, 255-class `cls.output`, native `bbox` & `temporal_grounding` heads with explicit `predicted_iou`, `head_dim=64` CUDA ViT) and **Qwen4-35B-A3B** (Deep Brain: System-2 `<think>` audit & Joint FSM+DFlash2 `extract` head, with per-stream CUDA scratch isolation for concurrent multi-brain execution) behind one multi-protocol gateway.
 
 ### 8 Core Decision Head Primitives
 

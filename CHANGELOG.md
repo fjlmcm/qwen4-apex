@@ -2,44 +2,27 @@
 
 All notable changes to **`qwen4-apex`** are documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-30
 
-### Per-Stream CUDA Scratch Isolation Fix & RTX 4090 48 GB Dual-Brain Mixed-Concurrency Stress Benchmark
+### Per-Stream CUDA Scratch Isolation Fix, Canonical `DecisionBench v3-Hard` & RTX 4090 Dual-Brain Concurrency Stress Verification
 
 - **Fixed Multi-Stream CUDA Scratch Race for Concurrent `Qwen4-35B + SenseNova-4B` Execution (`crates/loopy-cuda/kernels/qwen4_quant.cu`, `qwen4_ops.cu`, `qwen4_mmq*.cuh`, `crates/loopy-engine/src/cuda/qwen35_decision.rs`)**:
   - Migrated `g_qwen4_cublas_states[dev]` (`qwen4_quant.cu`) and `g_gdn_wy_scratch[dev]` (`qwen4_ops.cu`) from process-global per-device buffers to isolated per-`(dev, stream)` tables with lock-free fast-path lookup (`qwen4_get_graph_scratch`), per-stream `cublasHandle_t` / workspace / pinned MoE host buffers, and stream-synchronized reallocation (`cudaStreamSynchronize(stream)` before `cudaFree`).
   - Made dynamic SMEM attribute initialization thread-safe (`std::atomic<uint32_t>` + `std::mutex`) across `qwen4_mmq_x16.cuh`, `qwen4_mmq_i8.cuh`, and `qwen4_mmq.cuh`, and pre-warmed `SenseNova-4B`'s dedicated CUDA stream (`qwen4_quant_warmup`) at `CudaQwen35DecisionEngine::new()`.
   - Eliminated the `cudaErrorIllegalAddress` crash previously triggered when `Qwen4-35B` and `SenseNova-4B` concurrently ran `qwen4_quant.cu` kernels on independent non-blocking CUDA streams.
-- **Physical RTX 4090 48 GB Mixed-Concurrency & Tail-Latency Stress Sweep (`benchmarks/decision_bench/results/dual_brain_concurrency_4090_48g.json`, `4,032` requests, `0` errors)**:
+- **Physical RTX 4090 48 GB Mixed-Concurrency & Tail-Latency Stress Sweep (`benchmarks/decision_bench/results/dual_brain_concurrency_4090_48g.json`, `2,960` requests, `0` errors)**:
   - **Standalone `SenseNova-4B`** (`5.50 GiB`): `36.02 req/s` (`C=1`, `27.2 ms` P50) → `54.51` (`C=16`) → **`56.12 req/s` (`202.1K req/h`)** at `C=64`.
-  - **Co-Resident `Qwen4-35B + 4B`** (`40.97→42.30 GiB`, `2,184` reqs, `0` errors): **`56.30 req/s`** (`0%` idle tax), **`27.33–27.72 req/s` (`98.4K–99.8K/h`, `+5.0%` Fast P99 jitter @ `C=32`)** at `5%` escalation, **`19.60 req/s` (`70.6K/h`, `+8.8%` Fast P99 jitter)** at `10%`, **`10.34 req/s` (`37.2K/h`)** at `25%`, and **`3.00 req/s` (`10.8K/h`)** at `100%` Deep S2 (`C=16`, `max_tokens=384`).
-  - **Co-Resident `Glimmer-1.5-30B + 4B`** (`26.91 GiB`, `1,072` reqs, `0` errors): **`56.29 req/s`** (`0%` idle tax), **`25.18 req/s` (`90.6K/h`, `+2.3%` Fast P99 jitter)** at `5%` escalation, **`19.22 req/s` (`69.2K/h`, `+6.7%` Fast P99 jitter)** at `10%`, **`8.80 req/s` (`31.7K/h`)** at `25%` (`C=16`), and **`2.87 req/s` (`10.3K/h`)** at `100%` Deep S2 (`C=16`, `max_tokens=512`).
-
-### Canonical `DecisionBench v3-Hard` (`212` Bilingual Cases, Strict Single-Model vs Cascade Tracks), `DecisionBench v2-Core` (`244` Cases), Full Native `Glimmer-1.5-30B` Decision Engine & Engine Fixes
-
-- **Hard Bilingual `DecisionBench v3-Hard` & Strict Single-Model vs Cascade Separation (`benchmarks/decision_bench/dataset_v3.json`, `LEADERBOARD_V3.md`)**:
-  - Shipped frozen `dataset_v3.json` (`196` hard H2H + `16` exclusivity = `212` total cases, **`45.9%` Chinese**, `23` long-context enterprise cases up to `3,032` chars, multi-step Agent tool chains, multi-turn Crescendo safety dialogues, dedicated 16-case Abstention/Conflict domain, verbosity-trap code/tax Pairwise pairs, and 19 high-res `800×520` GUI/table/split-PCB/chart/spoofed-SSO visual renderers).
-  - Upgraded `build_leaderboard.py` to strictly separate **Track A (Standalone Single Models)** from **Track B (Dual-Brain Cascade Systems)** and **Track C (Exclusivity)**.
-  - **RTX 4090 48 GB `v3-Hard` Track A (Single Models)**: #1 `Qwen4-35B S2` **`96.43%`** (`93.8%` Vision, `1,826 ms` avg) > #2 `Glimmer-30B S2` **`94.39%`** (#1 pure-text `97.22%`, `100%` Pairwise consistency, `62.5%` Vision, `4,610 ms`) > #3 `SenseNova-4B` **`89.80%`** (`5.5 GiB`, `72.3 ms`, #1 Ordinal/Multi-Label `100%`) > #4 `Glimmer S1` `80.10%` > #5 `Qwen4 S1` `65.31%`.
-  - **RTX 4090 48 GB `v3-Hard` Track B (Dual-Brain Cascades)**: #1 `4B → Qwen4-35B` **`96.94%`** (beats every standalone model, `100%` Vision, `ECE 0.0153`, `P50 91.5 ms`, `40.77 GiB`) and #2 `4B → Glimmer-30B` **`95.41%`** (beats Glimmer solo, Pareto `96.43%`, `P50 95.0 ms`, `26.91 GiB`).
-  - **RTX 4090 48 GB `v3-Hard` Track C (Exclusivity)**: `4B bbox` **`4/4 PASS` (`IoU 0.9012`, GUI button `0.9179`)**; bilingual `extract` `12/12` schema, `10/12` exact (`93.6%` fields) on both `Qwen4-35B` (`223.4 ms`, `4.3×` faster) & `Glimmer-30B` (`961.9 ms`).
-
-- **Full Native `Muse-Glimmer-1.5-30B` Support in Unified `/v1/decisions` + `/v1/rerank` + Vision + `extract` (`serve/decision_api.rs`, `serve/protocol.rs`)**:
-  - Wired `ModelArch::Glimmer` natively into `eval_single_on_deep_brain` and `eval_extract_on_deep_brain` (`format_glimmer_chat_with`, `<|eot|>` prefix split, `to=self<|message|>` + `<|eom|><|start|>assistant to=user<|message|>` zero-re-prefill `<0.05 ms` rollback cascade, `(shared_sys_tokens / 16) * 16` radix anchor, native Vision via `tokenize_decision_prompt_with_images`, and Joint-FSM constrained JSON `extract`).
-  - Added dynamic `deep_brain_tag(state.arch)` (`deep(glimmer-30b)` vs `deep(qwen4-35b)`) across `brain_trace`, `X-Decision-Brain`, `/v1/decisions`, and `/v1/rerank`.
-- **Decision Telemetry, Grounding & Reasoning Fixes (`serve/decision.rs`, `serve/decision_api.rs`)**:
-  - Exposed explicit `"predicted_iou"` in `BboxHead` and `TemporalGroundingHead` JSON answers (fixing `null` `predicted_iou` in `v1` bbox rows; verified strictly monotonic across `4/4` `v2` grounding cases).
-  - Propagated accurate per-question `escalated` status (`payload.tier == "system2_cascade" || payload.completion_tokens > 0`) across `Choice`, `Boolean`, `Score`, `Pairwise`, and `MultiLabel` heads.
-  - Added concise-reasoning prompt guidance curbing `<think>` / `to=self` budget truncation on pairwise reviews (`Qwen4-35B S2` pairwise position consistency lifted `50.0% → 70.0%`).
-- **Canonical Reusable `DecisionBench v2` Suite & 7-Mode RTX 4090 48 GB Results (`benchmarks/decision_bench/`)**:
-  - Added frozen, SHA-256-fingerprinted `dataset_v2.json` (`228` H2H + `16` Exclusivity = `244` cases, `372` atomic decisions/mode, 12 domains, `L1–L4`, long-context SOP/RAG/stealth-injection, de-contaminated logic & pairwise, mutually orthogonal multi-label, sensor-noisy/cluttered visuals + 3 visual prompt injections), stdlib-only `runner.py` (`--adapter loopy` + `--adapter openai`), and SHA-256-verified `build_leaderboard.py` (`LEADERBOARD.md`).
-  - **7-Mode Single RTX 4090 48 GB Results**:
-    - `Dual-Brain Cascade (4B → Glimmer-30B to=self, 26.91 GiB VRAM)`: **`97.81%` (`223/228`)**, **`P50 47.6 ms`**, `ECE 0.0127`, `95.0%` pairwise consistency; Pareto `conf<0.97` **`98.68%` (`225/228`)** (`Oracle Union 4B + Glimmer-S2 = 228/228 = 100%`)!
-    - `Qwen4-35B-A3B S2 (<think>, 40.80 GiB Dual-Brain)`: **`97.81%` (`223/228`)**, **`100%` Vision (`16/16`)**, `1,271 ms` avg (`3.34×` faster than Glimmer S2).
-    - `Glimmer-1.5-30B S2 (to=self, 26.91 GiB Dual-Brain)`: **`97.81%` (`223/228`)**, **`99.53%` pure-text (`211/212`)**, `95.0%` pairwise consistency, `75.0%` noisy Vision.
-    - `Dual-Brain Cascade (4B → Qwen4-35B <think>)`: **`97.37%` (`222/228`)**, **`352.3 ms` avg / `P50 47.9 ms`**, **best `ECE = 0.0051`**; Pareto `conf<0.85` **`97.81%` in `218.1 ms`**.
-    - `SenseNova-Decision-4B (5.50 GiB)`: **`91.67%` (`209/228`)**, **`P50 34.6 ms`**, `100%` Vision & Pairwise consistency; beats both `Glimmer S1` (`78.51%`) & `Qwen4 S1` (`72.37%`).
-    - Exclusivity: `4B bbox` **`4/4 PASS` (`avg IoU = 0.9357`)**; `extract` **`12/12 (100%)`** on both `Qwen4-35B` (`236.1 ms`) & `Glimmer-1.5-30B` (`1,198.0 ms`).
+  - **Co-Resident `Qwen4-35B + 4B`** (`40.97→42.30 GiB`, `2,184` reqs, `0` errors): **`56.30 req/s`** (`0%` idle tax), **`27.33–27.72 req/s` (`98.4K–99.8K/h`, `+2.0%–5.0%` Fast P99 jitter)** at `5%` escalation, **`19.60 req/s` (`70.6K/h`, `+8.8%` Fast P99 jitter)** at `10%`, **`10.34 req/s` (`37.2K/h`)** at `25%`, and **`3.00 req/s` (`10.8K/h`)** at `100%` Deep S2 (`C=16`, `max_tokens=384`).
+- **Decision Telemetry, Vision Tokenization, System-2 Promotion & Grounding Fixes (`serve/decision.rs`, `serve/decision_api.rs`, `serve/protocol.rs`)**:
+  - Added image-aware `tokenize_decision_prompt_with_images` so `Qwen4-35B` natively processes multimodal images inside `/v1/decisions` alongside `SenseNova-4B`.
+  - Fixed System-2 `<think>` verdict promotion (`apply_system2_verdict_to_probs` + `force_system2` threshold `1.01` + symmetric pairwise cascade) so escalated Deep Brain verdicts override stale System-1 logits across all head primitives.
+  - Exposed explicit `"predicted_iou"` in `BboxHead` and `TemporalGroundingHead` JSON answers (fixing `null` `predicted_iou`; verified strictly monotonic across `4/4` grounding cases).
+  - Propagated accurate per-question `escalated` status (`payload.tier == "system2_cascade" || payload.completion_tokens > 0`) across `Choice`, `Boolean`, `Score`, `Pairwise`, and `MultiLabel` heads, and added concise-reasoning prompt guidance curbing `<think>` budget truncation.
+- **Hard Bilingual `DecisionBench v3-Hard` (`212` Cases) & Canonical `DecisionBench v2-Core` (`244` Cases) with Strictly Separated Single-Model vs Cascade Tracks (`benchmarks/decision_bench/`)**:
+  - Shipped frozen `dataset_v3.json` (`196` hard H2H + `16` exclusivity = `212` total cases, **`45.9%` Chinese**, `23` long-context enterprise cases up to `3,032` chars, multi-step Agent tool chains, multi-turn Crescendo safety dialogues, dedicated 16-case Abstention/Conflict domain, verbosity-trap code/tax Pairwise pairs, and 19 high-res `800×520` GUI/table/split-PCB/chart/spoofed-SSO visuals), frozen `dataset_v2.json` (`244` cases), stdlib-only `runner.py` (`--adapter loopy` + `--adapter openai`), and SHA-256-verified `build_leaderboard.py`.
+  - **RTX 4090 48 GB `v3-Hard` Track A (Standalone Single Models)**: #1 `Qwen4-35B S2` **`96.43%`** (`93.8%` Vision, `100%` Long-Ctx, `1,826 ms` avg) > #2 `SenseNova-4B` **`89.80%`** (`5.5 GiB`, `72.3 ms`, #1 Ordinal/Multi-Label/Pairwise-Consistency `100%`) > #3 `Qwen4 S1` `65.31%`.
+  - **RTX 4090 48 GB `v3-Hard` Track B (Dual-Brain Cascade)**: `4B → Qwen4-35B` **`96.94%`** (beats BOTH standalone models, `100%` Vision `16/16`, `97.78%` ZH, best `ECE 0.0153`, `P50 91.5 ms`, `40.77 GiB`, `0/196` joint misses).
+  - **RTX 4090 48 GB `v3-Hard` Track C (Exclusivity)**: `4B bbox` **`4/4 PASS` (`IoU 0.9012`, GUI button `0.9179`)**; bilingual `extract` on `Qwen4-35B` `12/12` schema, `10/12` exact (`93.6%` fields, `223.4 ms` avg).
 
 ## [0.4.0] - 2026-12-29
 

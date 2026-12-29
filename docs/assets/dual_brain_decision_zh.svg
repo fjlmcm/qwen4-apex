@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex v0.4.0 统一双脑决策引擎">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex v0.4.1 统一双脑决策引擎">
   <defs>
     <linearGradient id="bgDBz" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
     <linearGradient id="eDBz" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
@@ -19,7 +19,7 @@
     .val { font-size: 10.2px; font-weight: 700; fill: #f8fafc; }
   </style>
   <rect x="2" y="2" width="956" height="444" rx="14" fill="url(#bgDBz)" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="34" class="font title">Qwen4-Apex v0.4.0 · 统一双脑行业级决策引擎（1 套引擎 · 同时开 2 颗大脑）</text>
+  <text x="32" y="34" class="font title">Qwen4-Apex v0.4.1 · 统一双脑行业级决策引擎（1 套引擎 · 同时开 2 颗大脑）</text>
   <text x="32" y="53" class="font sub">原生 SenseNova-Decision-4B (Qwen3.5 CUDA) + Qwen4-35B-A3B 单卡同驻 · 8 大决策头原语 · 12 行业预设 · RTX 4090 48G 真机实测</text>
 
   <!-- 左侧：独立快脑实测 -->

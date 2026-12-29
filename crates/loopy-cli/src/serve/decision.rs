@@ -1075,6 +1075,7 @@ impl DecisionHead for BboxHead {
                     "right": round6(x2),
                     "bottom": round6(y2),
                 },
+                "predicted_iou": round6(raw_iou),
                 "confidence": round6(conf),
                 "confidence_type": conf_type,
             })
@@ -1089,6 +1090,7 @@ impl DecisionHead for BboxHead {
                     "x2": round6(x2),
                     "y2": round6(y2),
                 },
+                "predicted_iou": round6(raw_iou),
                 "confidence": round6(conf),
                 "confidence_type": conf_type,
             })
@@ -1158,6 +1160,7 @@ impl DecisionHead for TemporalGroundingHead {
             "end_time": round6(hi * dur),
             "segment": [round6(lo * dur), round6(hi * dur)],
             "normalized_segment": [round6(lo), round6(hi)],
+            "predicted_iou": round6(raw_iou),
             "confidence": round6(raw_iou),
             "confidence_type": "predicted_temporal_iou",
         });

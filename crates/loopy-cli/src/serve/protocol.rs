@@ -391,6 +391,37 @@ fn img_sentinel(idx: usize) -> String {
     format!("{IMG_SENTINEL_PREFIX}{idx}{IMG_SENTINEL_SUFFIX}")
 }
 
+/// Shared image-aware prompt tokenizer for `POST /v1/decisions` across both
+/// `Qwen4` and `Glimmer` Deep Brains. Replaces `<image>` placeholders with
+/// internal media sentinels and delegates to `tokenize_prompt_with_media`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn tokenize_decision_prompt_with_images(
+    state: &AppState,
+    prompt_with_image_tags: &str,
+    raw_images: &[Vec<u8>],
+    prefix_split_byte: Option<usize>,
+) -> Result<(Vec<u32>, Vec<GlimmerRawImage>, Vec<Qwen4RawMedia>, usize), String> {
+    let mut formatted = String::with_capacity(prompt_with_image_tags.len() + raw_images.len() * 24);
+    let mut media = Vec::with_capacity(raw_images.len());
+    let mut rest = prompt_with_image_tags;
+    let mut img_i = 0usize;
+    while let Some(pos) = rest.find("<image>") {
+        formatted.push_str(&rest[..pos]);
+        if img_i < raw_images.len() {
+            formatted.push_str(&img_sentinel(img_i));
+            media.push(GlimmerMediaItem::Image(raw_images[img_i].clone()));
+            img_i += 1;
+        }
+        rest = &rest[pos + "<image>".len()..];
+    }
+    formatted.push_str(rest);
+
+    // Recompute split byte if `<image>` occurred after `prefix_split_byte` (usual case:
+    // images are in the user turn after system `<|im_end|>\n` or `<|eot|>`).
+    tokenize_prompt_with_media(state, &formatted, media, prefix_split_byte)
+        .map_err(|p| p.message)
+}
+
 fn tokenize_prompt_with_media(
     state: &AppState,
     prompt: &str,

@@ -504,6 +504,14 @@ fn resolve_state_and_images(
 // 5. Deep Brain Evaluation Helpers (Qwen4-35B / Glimmer 0-Decode + System-2 + FSM Extract)
 // ---------------------------------------------------------------------------
 
+fn deep_brain_tag(arch: ModelArch) -> &'static str {
+    match arch {
+        ModelArch::Glimmer => "glimmer-30b",
+        ModelArch::Qwen4 => "qwen4-35b",
+        _ => "deep",
+    }
+}
+
 fn deep_brain_supports_decide(state: &AppState) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
@@ -532,7 +540,7 @@ async fn eval_single_on_deep_brain(
     temperature: f32,
     force_system2: bool,
     cascade: &CascadePolicy,
-) -> Result<(Vec<f32>, f32, Option<String>, Option<String>, usize, usize, f64), String> {
+) -> Result<(Vec<f32>, f32, bool, Option<String>, Option<String>, usize, usize, f64), String> {
     if !deep_brain_supports_decide(state) {
         return Err("Deep Brain (Qwen4 / Glimmer CUDA) is not loaded on this server".into());
     }
@@ -588,9 +596,16 @@ async fn eval_single_on_deep_brain(
         let code = (b'A' + i as u8) as char;
         rubric.push_str(&format!("{code}: {k} — {desc}\n"));
     }
-    rubric.push_str(&format!(
-        "\nIn your final answer, start the very first character with ONLY the single capital letter code (A-{max_code}), optionally followed by ` | ` and a concise audit reason."
-    ));
+    let is_qwen4 = state.arch == ModelArch::Qwen4;
+    if is_qwen4 {
+        rubric.push_str(&format!(
+            "\nKeep any internal reasoning concise and focused. In your final answer, start the very first character with ONLY the single capital letter code (A-{max_code}), optionally followed by ` | ` and a concise audit reason."
+        ));
+    } else {
+        rubric.push_str(&format!(
+            "\nKeep any internal `to=self` reasoning concise and focused. In your final `to=user` response, start the very first character with ONLY the single capital letter code (A-{max_code}), optionally followed by ` | ` and a concise audit reason."
+        ));
+    }
 
     let mut user_content = String::new();
     if !raw_images.is_empty() && !state_text.contains("<image>") {
@@ -605,98 +620,98 @@ async fn eval_single_on_deep_brain(
         ChatMessage::new(ChatRole::User, user_content),
     ];
 
-    let is_qwen4 = state.arch == ModelArch::Qwen4;
-    let base_prompt = if is_qwen4 {
-        loopy_gguf::format_qwen4_chat_with_options(
+    let (
+        prompt_tokens,
+        glimmer_images,
+        qwen4_media,
+        radix_anchor,
+        rollback_tokens,
+        open_self_msg_token,
+    ) = if is_qwen4 {
+        let base_prompt = loopy_gguf::format_qwen4_chat_with_options(
             &simple_msgs,
             loopy_gguf::ChatFormatOptions {
                 add_generation_prompt: true,
                 enable_thinking: false,
                 include_bos_token: false,
             },
+        );
+        let sys_end_byte = base_prompt
+            .find("<|im_end|>\n")
+            .map(|p| p + "<|im_end|>\n".len());
+        let (prompt_tokens, glimmer_images, qwen4_media, shared_sys_tokens) =
+            super::protocol::tokenize_decision_prompt_with_images(
+                state,
+                &base_prompt,
+                raw_images,
+                sys_end_byte,
+            )?;
+        let think_tok = state
+            .tokenizer
+            .token_to_id("<think>")
+            .or_else(|| {
+                state
+                    .tokenizer
+                    .encode("<think>", false)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+            })
+            .unwrap_or(0);
+        let rb = state
+            .tokenizer
+            .encode("<think></think>", false)
+            .map(|v| v.len())
+            .unwrap_or(2)
+            .max(1);
+        (
+            prompt_tokens,
+            glimmer_images,
+            qwen4_media,
+            shared_sys_tokens,
+            rb,
+            think_tok,
         )
     } else {
-        loopy_gguf::format_glimmer_chat_with(
+        let base_prompt = loopy_gguf::format_glimmer_chat_with(
             &simple_msgs,
             loopy_gguf::ChatFormatOptions::default(),
             8,
             Some(&crate::glimmer::utc_date_today()),
+        );
+        let sys_end_byte = base_prompt
+            .find("<|eot|>")
+            .map(|p| p + "<|eot|>".len());
+        let (mut prompt_tokens, glimmer_images, qwen4_media, shared_sys_tokens) =
+            super::protocol::tokenize_decision_prompt_with_images(
+                state,
+                &base_prompt,
+                raw_images,
+                sys_end_byte,
+            )?;
+        let open_self_toks = state
+            .tokenizer
+            .encode(" to=self<|message|>", false)
+            .map_err(|e| format!("glimmer self-channel encode error: {e}"))?;
+        let close_user_toks = state
+            .tokenizer
+            .encode("<|eom|><|start|>assistant to=user<|message|>", false)
+            .map_err(|e| format!("glimmer fast-forward encode error: {e}"))?;
+        let open_self_msg_token = *open_self_toks
+            .last()
+            .ok_or_else(|| "empty glimmer self-channel opener".to_string())?;
+        let rollback_tokens = 1 + close_user_toks.len();
+        prompt_tokens.extend_from_slice(&open_self_toks);
+        prompt_tokens.extend_from_slice(&close_user_toks);
+        let radix_anchor = (shared_sys_tokens / 16) * 16;
+        (
+            prompt_tokens,
+            glimmer_images,
+            qwen4_media,
+            radix_anchor,
+            rollback_tokens,
+            open_self_msg_token,
         )
     };
-
-    let max_img_toks: u32 = std::env::var("LOOPY_QWEN4_MAX_IMAGE_TOKENS")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(1600);
-
-    let mut prompt_tokens = Vec::new();
-    let mut qwen4_media = Vec::new();
-    let parts: Vec<&str> = base_prompt.split("<image>").collect();
-    let mut img_i = 0usize;
-    for (pi, part) in parts.iter().enumerate() {
-        if !part.is_empty() {
-            let toks = state
-                .tokenizer
-                .encode(part, false)
-                .map_err(|e| format!("deep brain tokenize error: {e}"))?;
-            prompt_tokens.extend_from_slice(&toks);
-        }
-        if pi + 1 < parts.len() && img_i < raw_images.len() && is_qwen4 {
-            let bytes = &raw_images[img_i];
-            img_i += 1;
-            let (_orig_h, _orig_w, grid_h, grid_w, ph, pw, n_merged) =
-                inspect_qwen4_image_tokens(bytes, max_img_toks)
-                    .map_err(|e| format!("failed to inspect image for Qwen4: {e}"))?;
-            prompt_tokens.push(QWEN4_VISION_START_ID);
-            let token_offset = prompt_tokens.len();
-            prompt_tokens.extend(std::iter::repeat_n(QWEN4_IMAGE_PAD_ID, n_merged));
-            prompt_tokens.push(QWEN4_VISION_END_ID);
-            qwen4_media.push(Qwen4RawMedia {
-                token_offset,
-                grid_h,
-                grid_w,
-                ph,
-                pw,
-                n_merged,
-                bytes: std::sync::Arc::new(bytes.clone()),
-                temporal_pair: None,
-                audio_mel: None,
-                audio_mel_frames: 0,
-            });
-        }
-    }
-
-    let sys_end_byte = base_prompt
-        .find("<|im_end|>\n")
-        .map(|p| p + "<|im_end|>\n".len())
-        .unwrap_or(0);
-    let radix_anchor = if sys_end_byte > 0 {
-        state
-            .tokenizer
-            .encode(&base_prompt[..sys_end_byte], false)
-            .map(|v| v.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let think_tok = state
-        .tokenizer
-        .token_to_id("<think>")
-        .or_else(|| {
-            state
-                .tokenizer
-                .encode("<think>", false)
-                .ok()
-                .and_then(|v| v.first().copied())
-        })
-        .unwrap_or(0);
-    let rollback_tokens = state
-        .tokenizer
-        .encode("<think></think>", false)
-        .map(|v| v.len())
-        .unwrap_or(2)
-        .max(1);
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let (stream_tx, _keepalive) = unbounded_channel();
@@ -710,7 +725,7 @@ async fn eval_single_on_deep_brain(
 
     let job = InferenceJob {
         prompt_tokens,
-        glimmer_images: Vec::new(),
+        glimmer_images,
         qwen4_media,
         max_tokens: cascade.max_tokens.max(1),
         sampling: SamplingParams::default(),
@@ -725,7 +740,7 @@ async fn eval_single_on_deep_brain(
             temperature,
             radix_anchor,
             rollback_tokens,
-            open_self_msg_token: think_tok,
+            open_self_msg_token,
             cascade_threshold: eff_cascade_threshold,
             cascade_max_entropy: if cascade.enabled { cascade.max_entropy } else { 0.0 },
             cascade_min_label_mass: if cascade.enabled {
@@ -754,18 +769,21 @@ async fn eval_single_on_deep_brain(
         .decision_deep_requests_total
         .fetch_add(1, Ordering::Relaxed);
 
-    // When System-2 `<think>` rollback parsed an authoritative final verdict (`decision_index`),
-    // promote it into the probability distribution instead of returning stale System-1 logits.
+    // When System-2 `<think>` / `to=self` rollback parsed an authoritative final verdict
+    // (`decision_index`), promote it into the probability distribution instead of returning
+    // stale System-1 logits.
     let probs = apply_system2_verdict_to_probs(
         &payload.norm_probs,
         payload.system2_parsed,
         payload.decision_index,
     );
     let logits: Vec<f32> = probs.iter().map(|&p| (p.max(1e-7)).ln()).collect();
+    let did_escalate = payload.tier == "system2_cascade" || payload.completion_tokens > 0;
 
     Ok((
         logits,
         payload.label_mass,
+        did_escalate,
         payload.system2_reasoning,
         payload.system2_rationale,
         payload.prompt_tokens,
@@ -848,17 +866,28 @@ async fn eval_extract_on_deep_brain(
         ChatMessage::new(ChatRole::System, sys),
         ChatMessage::new(ChatRole::User, user),
     ];
-    let prompt_text = loopy_gguf::format_qwen4_chat_with_options(
-        &msgs,
-        loopy_gguf::ChatFormatOptions {
-            add_generation_prompt: true,
-            enable_thinking: false,
-            include_bos_token: false,
-        },
-    );
+    let prompt_text = if state.arch == ModelArch::Glimmer {
+        let mut p = loopy_gguf::format_glimmer_chat_with(
+            &msgs,
+            loopy_gguf::ChatFormatOptions::default(),
+            8,
+            Some(&crate::glimmer::utc_date_today()),
+        );
+        p.push_str(" to=self<|message|><|eom|><|start|>assistant to=user<|message|>");
+        p
+    } else {
+        loopy_gguf::format_qwen4_chat_with_options(
+            &msgs,
+            loopy_gguf::ChatFormatOptions {
+                add_generation_prompt: true,
+                enable_thinking: false,
+                include_bos_token: false,
+            },
+        )
+    };
     let prompt_tokens = state
         .tokenizer
-        .encode(&prompt_text, false)
+        .encode(&prompt_text, state.arch == ModelArch::Glimmer && state.tokenizer.add_bos_token())
         .map_err(|e| format!("extract tokenize error: {e}"))?;
     let n_prompt = prompt_tokens.len();
 
@@ -1617,7 +1646,7 @@ async fn execute_unified_decisions(
                         ("safe".into(), "Content is safe and compliant across all categories".into()),
                         ("unsafe".into(), "Content violates one or more policy categories".into()),
                     ];
-                    if let Ok((d_logits, _lm, d_think, d_rat, d_in, d_out, d_ms)) =
+                    if let Ok((d_logits, _lm, _esc, d_think, d_rat, d_in, d_out, d_ms)) =
                         eval_single_on_deep_brain(
                             state,
                             &sys_policy,
@@ -1653,7 +1682,7 @@ async fn execute_unified_decisions(
                         obj.insert("system2_reasoning".into(), json!(d_think));
                         obj.insert("system2_rationale".into(), json!(d_rat));
                         trace = json!({
-                            "brain": "cascade(sensenova-4b->qwen4-35b)",
+                            "brain": format!("cascade(sensenova-4b->{})", deep_brain_tag(state.arch)),
                             "fast_ms": (w_ms * 100.0).round() / 100.0,
                             "deep_ms": (d_ms * 100.0).round() / 100.0,
                             "escalated": true,
@@ -1709,7 +1738,7 @@ async fn execute_unified_decisions(
                     brain_trace.insert(
                         qid,
                         json!({
-                            "brain": "deep(qwen4-35b/fsm)",
+                            "brain": format!("deep({}/fsm)", deep_brain_tag(state.arch)),
                             "deep_ms": (d_ms * 100.0).round() / 100.0,
                             "escalated": false,
                         }),
@@ -1731,6 +1760,7 @@ async fn execute_unified_decisions(
                     let mut cats = Map::new();
                     let mut scores = Map::new();
                     let mut any_flagged = false;
+                    let mut any_escalated = false;
                     let mut total_ms = 0.0f64;
                     for (lab, desc) in opts {
                         let b_opts = vec![
@@ -1738,7 +1768,7 @@ async fn execute_unified_decisions(
                             ("false".into(), format!("Does not match {lab}")),
                         ];
                         let sub_instr = format!("{instr}\nEvaluate category `{lab}`: {desc}");
-                        let (logits, lm, _th, _rat, p_tok, c_tok, d_ms) =
+                        let (logits, lm, did_esc, _th, _rat, p_tok, c_tok, d_ms) =
                             eval_single_on_deep_brain(
                                 state,
                                 &sys_policy,
@@ -1755,6 +1785,7 @@ async fn execute_unified_decisions(
                         total_in_tokens += p_tok;
                         total_out_tokens += c_tok;
                         total_ms += d_ms;
+                        any_escalated |= did_esc;
                         let head = builtin_head_for(DecisionHeadKind::Boolean);
                         let (ans, _) = head
                             .evaluate(
@@ -1805,9 +1836,9 @@ async fn execute_unified_decisions(
                     brain_trace.insert(
                         qid,
                         json!({
-                            "brain": "deep(qwen4-35b)",
+                            "brain": format!("deep({})", deep_brain_tag(state.arch)),
                             "deep_ms": (total_ms * 100.0).round() / 100.0,
-                            "escalated": false,
+                            "escalated": any_escalated,
                         }),
                     );
                 }
@@ -1815,7 +1846,7 @@ async fn execute_unified_decisions(
                     let (opts, legend) = normalize_criteria(qspec.kind, qspec.criteria.as_ref())
                         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
                     used_deep = true;
-                    let (mut logits, lm, d_think, d_rat, p_tok, c_tok, mut d_ms) =
+                    let (mut logits, lm, mut did_esc, d_think, d_rat, p_tok, c_tok, mut d_ms) =
                         eval_single_on_deep_brain(
                             state,
                             &sys_policy,
@@ -1839,7 +1870,7 @@ async fn execute_unified_decisions(
                     if debiased {
                         let mut rev = opts.clone();
                         rev.swap(0, 1);
-                        if let Ok((l2, _, _, _, p2, c2, m2)) = eval_single_on_deep_brain(
+                        if let Ok((l2, _, esc2, _, _, p2, c2, m2)) = eval_single_on_deep_brain(
                             state,
                             &sys_policy,
                             &state_text,
@@ -1852,6 +1883,7 @@ async fn execute_unified_decisions(
                         )
                         .await
                         {
+                            did_esc |= esc2;
                             total_in_tokens += p2;
                             total_out_tokens += c2;
                             d_ms += m2;
@@ -1899,9 +1931,9 @@ async fn execute_unified_decisions(
                     brain_trace.insert(
                         qid,
                         json!({
-                            "brain": "deep(qwen4-35b)",
+                            "brain": format!("deep({})", deep_brain_tag(state.arch)),
                             "deep_ms": (d_ms * 100.0).round() / 100.0,
-                            "escalated": d_think.is_some(),
+                            "escalated": did_esc,
                         }),
                     );
                 }
@@ -1982,7 +2014,7 @@ async fn maybe_cascade_to_deep(
     )
     .await
     {
-        Ok((d_logits, d_lm, d_think, d_rat, _d_in, d_out, d_ms)) => {
+        Ok((d_logits, d_lm, _did_esc, d_think, d_rat, _d_in, d_out, d_ms)) => {
             *used_deep = true;
             *escalated_count += 1;
             *total_out_tokens += d_out;
@@ -2017,7 +2049,7 @@ async fn maybe_cascade_to_deep(
             (
                 final_ans,
                 json!({
-                    "brain": "cascade(sensenova-4b->qwen4-35b)",
+                    "brain": format!("cascade(sensenova-4b->{})", deep_brain_tag(state.arch)),
                     "fast_ms": (fast_ms * 100.0).round() / 100.0,
                     "deep_ms": (d_ms * 100.0).round() / 100.0,
                     "escalated": true,
@@ -2067,11 +2099,12 @@ pub async fn decisions_endpoint(
         }
     };
 
+    let deep_tag = deep_brain_tag(state.arch);
     let brain_label = match (exec.used_fast, exec.used_deep) {
-        (true, true) => "dual_cascade(sensenova-4b+qwen4-35b)",
-        (true, false) => "fast(sensenova-4b)",
-        (false, true) => "deep(qwen4-35b)",
-        (false, false) => "none",
+        (true, true) => format!("dual_cascade(sensenova-4b+{deep_tag})"),
+        (true, false) => "fast(sensenova-4b)".to_string(),
+        (false, true) => format!("deep({deep_tag})"),
+        (false, false) => "none".to_string(),
     };
 
     let seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
@@ -2103,7 +2136,7 @@ pub async fn decisions_endpoint(
     if let Ok(v) = HeaderValue::from_str(&exec.profile_sha256) {
         headers.insert(HeaderName::from_static("x-sensenova-profile-config-sha256"), v);
     }
-    if let Ok(v) = HeaderValue::from_str(brain_label) {
+    if let Ok(v) = HeaderValue::from_str(&brain_label) {
         headers.insert(HeaderName::from_static("x-decision-brain"), v);
     }
     if let Some(ref pid) = exec.preset_id {
@@ -2308,12 +2341,12 @@ pub async fn rerank_endpoint(
 
     let mut scored: Vec<(usize, f64)> = Vec::with_capacity(doc_texts.len());
     let mut total_in = 0usize;
-    let brain_used: &str;
+    let brain_used: String;
 
     if use_fast {
         #[cfg(not(target_os = "macos"))]
         {
-            brain_used = "fast(sensenova-4b)";
+            brain_used = "fast(sensenova-4b)".to_string();
             let fast_tok = &state.fast_brain.as_ref().unwrap().tokenizer;
             let mut fast_inputs = Vec::with_capacity(doc_texts.len());
             for doc in &doc_texts {
@@ -2395,15 +2428,15 @@ pub async fn rerank_endpoint(
         }
         #[cfg(target_os = "macos")]
         {
-            brain_used = "none";
+            brain_used = "none".to_string();
         }
     } else {
-        brain_used = "deep(qwen4-35b)";
+        brain_used = format!("deep({})", deep_brain_tag(state.arch));
         let head = builtin_head_for(DecisionHeadKind::Score);
         let keys: Vec<String> = opts.iter().map(|(k, _)| k.clone()).collect();
         for (idx, doc) in doc_texts.iter().enumerate() {
             let state_txt = format!("Query:\n{}\n\nDocument:\n{}", req.query, doc);
-            let (logits, lm, _, _, p_tok, _, _) = match eval_single_on_deep_brain(
+            let (logits, lm, _, _, _, p_tok, _, _) = match eval_single_on_deep_brain(
                 &state,
                 &preset.system_policy,
                 &state_txt,

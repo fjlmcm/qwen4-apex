@@ -112,21 +112,23 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   - **视觉与视频**：`vision.gui_ground.v1`（GUI 定位）、`vision.defect_inspect.v1`（质检缺陷定位）、`video.event_clip.v1`（视频事件切段）
 - **多协议零改造直连网关**：`POST /v1/decisions`（兼容别名 `/v1/systemone`）、`GET /v1/decisions/presets`、`POST /v1/moderations`（OpenAI Moderation 直连）、`POST /v1/rerank`（Cohere/Jina Rerank 直连）及原有 `POST /v1/decide`（详见 [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)）。
 
-### 双脑决策智力全维度对比（`DecisionBench v1` · 160 题 · 12 大领域 · `L1–L4`）
+### 决策模型标准基准评测（`DecisionBench v2` · 244 题 · 7 模式 · `Qwen4-35B` vs `Glimmer-1.5-30B` vs `SenseNova-4B`）
 
-![Qwen4-Apex DecisionBench v1 双脑决策智力对比](docs/assets/dual_brain_iq_zh.svg)
+![Qwen4-Apex DecisionBench v2 7 模式决策智力对比](docs/assets/dual_brain_iq_zh.svg)
 
-在单张 RTX 4090 48 GB 上**双脑 + 双 CUDA 视觉 ViT 同驻（`42.03 GiB`）**完成 **150 题同题盲测**（每模式 236 次原子决策）+ **10 题独占能力验证**（`2` 原生 `bbox` + `8` 复杂衍生算术 `extract`）。**零共同失误（`0/150`，双脑理论互补上限 `100%`）** — 完整评测报告见 [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md)，开源复现脚本 [`benchmarks/decision_iq_bench.py`](benchmarks/decision_iq_bench.py) 与[原始 JSON](benchmarks/results/dual_brain_iq_4090_48g.json)：
+冻结 SHA-256 指纹的可复用标准决策题库（`228` 题同台盲测 / 每模式 `372` 次原子决策 + `16` 题独占能力，覆盖 12 领域与 `L1–L4` 难度），在单张 RTX 4090 48 GB 上同套题目实测 **`Qwen4-35B-A3B` + `SenseNova-4B`（`40.80 GiB`）** 与 **`Muse-Glimmer-1.5-30B` + `SenseNova-4B`（`26.91 GiB`）** 全部 **7 种模式**。**三脑零共同错题（`0/228`）** — 完整报告见 [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md)，官方榜单 [`benchmarks/decision_bench/LEADERBOARD.md`](benchmarks/decision_bench/LEADERBOARD.md)，可复用评测脚本（同时支持 `--adapter loopy` / `--adapter openai`）见 [`benchmarks/decision_bench/runner.py`](benchmarks/decision_bench/runner.py)：
 
-| 决策模式 | 150 题总准确率 | 均延迟 / P50 | 升级率 | 校准 `ECE` (↓) | 多跳逻辑 (`16`) | 规则算术 (`16`) | 安全 `误杀 / 漏杀` | 成对位置一致性 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **独立快脑 (`SenseNova-4B`)** | `137/150` (**`91.33%`**) | **`52.4` / `34.2 ms`** | `0.0%` | `0.0577` | `62%` | `81%` | **`0/16` · `0/16`** | **`100.0%` (`16/16`)** |
-| **深脑 S1 (`Qwen4-35B 0-Decode`)** | `112/150` (`74.67%`) | `101.7` / `97.2 ms` | `0.0%` | `0.1293` | `56%` | `62%` | `3/16` · `2/16` | `50.0%` (`8/16`) |
-| **深脑 S2 (`Qwen4-35B <think>`)** | **`145/150` (`96.67%`)** | `1,469.8` / `907.0 ms` | `86.0%` | `0.0391` | **`100%`** | **`100%`** | **`0/16` · `0/16`** | `50.0%*` (去偏 `100%`) |
-| **实测双脑级联 (`4B→35B`, `conf<0.92`)** | **`143/150` (`95.33%`)** | **`397.0` / `45.8 ms`** (`3.7×`/`20×`) | **`22.7%`** | **`0.0147`** | **`94%`** | **`100%`** | **`0/16` · `0/16`** | **`93.8%` (`15/16`)** |
-| **双脑级联帕累托最优 (`conf<0.97`)** | **`146/150` (`97.33%`)** *(反超双单脑!)* | **`604.5 ms`** (`2.4×` 加速) | `31.3%` | — | — | — | — | — |
+| 决策模型 / 模式 | 228 题总准确率 | 纯文本 (`212`) | 加噪视觉 (`16`) | P50 / 均延迟 | 校准 `ECE` (↓) | 成对位置一致性 | 双脑显存 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **帕累托级联 (`4B→Glimmer`, `conf<0.97`)** | **`225/228` (`98.68%`)** *(全场最高!)* | — | — | `1,631.8 ms` 均 | — | — | **`26.91 GiB`** |
+| **实测级联 (`4B→Glimmer-30B to=self`)** | **`223/228` (`97.81%`)** | `98.58%` | `87.5%` | **`47.6`** / `982.6 ms` | `0.0127` | **`95.0%`** | **`26.91 GiB`** |
+| **深脑 S2 (`Qwen4-35B <think>`)** | **`223/228` (`97.81%`)** | `97.64%` | **`100.0%`** | `769.1` / `1,271.4 ms` | `0.0186` | `70.0%` | `40.80 GiB` |
+| **深脑 S2 (`Glimmer-1.5-30B to=self`)** | **`223/228` (`97.81%`)** | **`99.53%`** | `75.0%` | `3,241.3` / `4,247.8 ms` | `0.0151` | **`95.0%`** | **`26.91 GiB`** |
+| **实测级联 (`4B→Qwen4-35B <think>`)** | **`222/228` (`97.37%`)** *(帕累托 `97.81%` @ `218ms`!)* | `97.17%` | **`100.0%`** | **`47.9`** / **`352.3 ms`** | **`0.0051`** | `90.0%` | `40.80 GiB` |
+| **独立快脑 (`SenseNova-4B`, 零 KV)** | `209/228` (**`91.67%`**) | `91.04%` | **`100.0%`** | **`34.6`** / **`55.1 ms`** | `0.0436` | **`100.0%`** | **`5.50 GiB`** |
+| **深脑 0-Decode S1 (`Glimmer` / `Qwen4`)** | `78.51%` / `72.37%` | `81.1%` / `71.7%` | `43.8%` / `81.2%` | `92.8` / `92.5 ms` | `0.100` / `0.150` | `70%` / `55%` | `26.9` / `40.8 GiB` |
 
-*独占超能力实测：`4B` 原生 `bbox` **`2/2 PASS`（均 IoU `0.9046`）**；`35B` 联合 FSM+DFlash2 衍生算术 JSON 抽取 **`8/8 (100%)` Schema 合规 & `39/39 (100%)` 字段与算术全对**（均耗时 `248.6 ms`）。*
+*独占能力实测（`16` 题）：`4B` 原生 `bbox` **`4/4 PASS`（均 IoU `0.9357`，`predicted_iou` 严格单调）**；严格 JSON 抽取 **`12/12 (100%)`** 双脑全对（**`Qwen4-35B` 均 `236.1 ms`，比 `Glimmer-30B` `1,198.0 ms` 快 `5.1×`**）。*
 
 ### 方式 C — Docker / GitHub Container Registry（内置 `ffmpeg` 开箱解析 MP4/WebM 与音频）
 

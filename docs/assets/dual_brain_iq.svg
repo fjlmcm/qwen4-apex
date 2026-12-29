@@ -1,130 +1,130 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex DecisionBench v1 Dual-Brain Decision IQ Benchmark">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 492" width="960" height="492" role="img" aria-label="Qwen4-Apex DecisionBench v2 7-Mode Decision Model Benchmark (Qwen4-35B vs Glimmer-1.5-30B vs SenseNova-4B)">
   <defs>
     <linearGradient id="bgIQ" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
     <linearGradient id="eIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
     <linearGradient id="cIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+    <linearGradient id="tIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0d9488"/><stop offset="100%" stop-color="#5eead4"/></linearGradient>
     <linearGradient id="pIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#c084fc"/></linearGradient>
-    <linearGradient id="kIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
     <linearGradient id="aIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
+    <linearGradient id="kIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
     <linearGradient id="gIQ" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
   </defs>
   <style>
     .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", Roboto, Helvetica, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
-    .title { font-size: 17.4px; font-weight: 700; fill: #f8fafc; }
-    .sub { font-size: 10.5px; fill: #94a3b8; }
-    .pt { font-size: 12.6px; font-weight: 700; fill: #e2e8f0; }
-    .ps { font-size: 10px; fill: #94a3b8; }
-    .lbl { font-size: 10.5px; font-weight: 600; fill: #cbd5e1; }
-    .val { font-size: 10.1px; font-weight: 700; fill: #f8fafc; }
+    .title { font-size: 16.8px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 10.3px; fill: #94a3b8; }
+    .pt { font-size: 12.2px; font-weight: 700; fill: #e2e8f0; }
+    .ps { font-size: 9.8px; fill: #94a3b8; }
+    .lbl { font-size: 10.1px; font-weight: 600; fill: #cbd5e1; }
+    .val { font-size: 9.8px; font-weight: 700; }
   </style>
-  <rect x="2" y="2" width="956" height="444" rx="14" fill="url(#bgIQ)" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="34" class="font title">Qwen4-Apex DecisionBench v1 · Dual-Brain Decision IQ (160 Cases · 12 Domains)</text>
-  <text x="32" y="53" class="font sub">Single RTX 4090 48 GB Dual-Brain + Dual-Vision Co-Residency (42.03 GiB) · L1 Easy → L4 Adversarial · Zero Joint Failures (0/150)</text>
+  <rect x="2" y="2" width="956" height="488" rx="14" fill="url(#bgIQ)" stroke="#263244" stroke-width="1.5"/>
+  <text x="30" y="34" class="font title">DecisionBench v2 · 7-Mode Decision IQ (244 Cases · 12 Domains · L1–L4)</text>
+  <text x="30" y="53" class="font sub">Single RTX 4090 48 GB · Qwen4-35B + 4B (40.80 GiB) vs Glimmer-1.5-30B + 4B (26.91 GiB) · 372 Atomic Decisions/Mode</text>
 
-  <!-- Left Panel: Overall Accuracy & Speed -->
-  <rect x="24" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
-  <text x="40" y="90" class="font pt">1. Overall Accuracy &amp; Latency (150 Head-to-Head Cases)</text>
-  <text x="40" y="106" class="font ps">236 atomic decisions/mode · Both Brains + Both CUDA ViTs on 1 GPU</text>
+  <!-- Left Panel: Overall Accuracy & Latency -->
+  <rect x="24" y="68" width="448" height="390" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="40" y="90" class="font pt">1. Overall Accuracy, Latency &amp; Calibration (228 H2H Cases)</text>
+  <text x="40" y="106" class="font ps">Frozen SHA-256 dataset · Pareto Cascade reaches 98.68% (225/228)!</text>
+  <text x="40" y="128" class="font lbl">Cascade Pareto (4B→Glimmer · conf&lt;0.97 · 35% esc)</text>
+  <rect x="40" y="134" width="218" height="14" rx="4" fill="url(#eIQ)"/>
+  <text x="266" y="145" class="mono val" fill="#34d399">98.68% (225/228) · 1,632ms</text>
+  <text x="40" y="166" class="font lbl">Live Cascade (4B→Glimmer · 26.9 GiB · 25% esc)</text>
+  <rect x="40" y="172" width="216" height="14" rx="4" fill="url(#cIQ)"/>
+  <text x="264" y="183" class="mono val" fill="#38bdf8">97.81% (223/228) · P50 48ms</text>
+  <text x="40" y="204" class="font lbl">Qwen4-35B S2 (&lt;think&gt; · 100% Vision · 3.3x faster)</text>
+  <rect x="40" y="210" width="216" height="14" rx="4" fill="url(#pIQ)"/>
+  <text x="264" y="221" class="mono val" fill="#e9d5ff">97.81% (223/228) · 1,271ms</text>
+  <text x="40" y="242" class="font lbl">Glimmer-30B S2 (to=self · 99.5% Text · 95% Pairwise)</text>
+  <rect x="40" y="248" width="216" height="14" rx="4" fill="url(#aIQ)"/>
+  <text x="264" y="259" class="mono val" fill="#fde68a">97.81% (223/228) · 4,248ms</text>
+  <text x="40" y="280" class="font lbl">Live Cascade (4B→Qwen4 · Best ECE 0.0051 · Fastest!)</text>
+  <rect x="40" y="286" width="215" height="14" rx="4" fill="url(#tIQ)"/>
+  <text x="263" y="297" class="mono val" fill="#5eead4">97.37% (222/228) · 352ms (P50 48ms)</text>
+  <text x="40" y="318" class="font lbl">Fast Brain Alone (SenseNova-4B · 0-KV · 100% Vision)</text>
+  <rect x="40" y="324" width="202" height="14" rx="4" fill="url(#kIQ)"/>
+  <text x="250" y="335" class="mono val" fill="#fbcfe8">91.67% (209/228) · 55ms (P50 35ms)</text>
+  <text x="40" y="356" class="font lbl">Deep S1 Alone (Glimmer 78.5% / Qwen4 72.4% 0-Dec)</text>
+  <rect x="40" y="362" width="173" height="14" rx="4" fill="url(#gIQ)"/>
+  <text x="221" y="373" class="mono val" fill="#cbd5e1">78.51% / 72.37% · 85–96ms</text>
+  <rect x="40" y="394" width="416" height="50" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="50" y="414" class="mono" font-size="9.2" fill="#34d399">Exclusivity: 4B bbox 4/4 (IoU 0.9357) · Extract 12/12 100% (Qwen4 236ms vs Glimmer 1,198ms)</text>
+  <text x="50" y="432" class="mono" font-size="9.2" fill="#38bdf8">Calibration (ECE ↓): 4B→Qwen4 0.0051 · 4B→Glimmer 0.0127 · Glimmer-S2 0.0151 · Qwen4-S2 0.0186</text>
 
-  <text x="40" y="132" class="font lbl">Cascade Pareto (4B → 35B &lt;think&gt; · conf&lt;0.97 · 31% esc)</text>
-  <rect x="40" y="138" width="214" height="15" rx="4" fill="url(#eIQ)"/>
-  <text x="262" y="150" class="mono val" fill="#34d399">97.33% (146/150) · 605ms (2.4x!)</text>
-
-  <text x="40" y="175" class="font lbl">Deep Brain S2 (Qwen4-35B &lt;think&gt; · full CoT)</text>
-  <rect x="40" y="181" width="212" height="15" rx="4" fill="url(#pIQ)"/>
-  <text x="260" y="193" class="mono val" fill="#e9d5ff">96.67% (145/150) · 1,470ms</text>
-
-  <text x="40" y="218" class="font lbl">Live Cascade (4B → 35B · conf&lt;0.92 · 22.7% esc · Best ECE)</text>
-  <rect x="40" y="224" width="209" height="15" rx="4" fill="url(#cIQ)"/>
-  <text x="257" y="236" class="mono val" fill="#38bdf8">95.33% (143/150) · 397ms (P50 46ms!)</text>
-
-  <text x="40" y="261" class="font lbl">Fast Brain Alone (SenseNova-4B · 0-KV · 100% Pairwise)</text>
-  <rect x="40" y="267" width="200" height="15" rx="4" fill="url(#kIQ)"/>
-  <text x="248" y="279" class="mono val" fill="#fbcfe8">91.33% (137/150) · 52ms (28x!)</text>
-
-  <text x="40" y="304" class="font lbl">Deep Brain S1 Alone (Qwen4-35B 0-Decode · no &lt;think&gt;)</text>
-  <rect x="40" y="310" width="164" height="15" rx="4" fill="url(#gIQ)"/>
-  <text x="212" y="322" class="mono val" fill="#cbd5e1">74.67% (112/150) · 102ms</text>
-
-  <rect x="40" y="344" width="416" height="50" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
-  <text x="52" y="364" class="mono" font-size="9.7" fill="#34d399">Exclusivity: 4B bbox 2/2 (IoU 0.905) · 35B extract 8/8 (100% math!)</text>
-  <text x="52" y="381" class="mono" font-size="9.7" fill="#38bdf8">Calibration: Live Cascade ECE 0.0147 · 4B 8/9 errors conf&lt;0.80!</text>
-
-  <!-- Right Panel: Domain Specialization & IQ Complementarity -->
-  <rect x="488" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
-  <text x="504" y="90" class="font pt">2. Domain IQ Map: 4B vs 35B-S1 vs 35B-&lt;think&gt; vs Cascade</text>
-  <text x="504" y="106" class="font ps">Exact complementarity: 0/150 joint failures (Oracle union = 100%!)</text>
-
-  <rect x="504" y="120" width="416" height="274" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
-  <text x="516" y="140" class="mono" font-size="9.6" fill="#94a3b8">Domain (N)            4B     35B-S1  35B-S2  Cascade</text>
-  <line x1="514" y1="147" x2="910" y2="147" stroke="#1e293b" stroke-width="1"/>
-
-  <text x="516" y="165" class="mono" font-size="9.6" fill="#e2e8f0">Multihop Logic (16)</text>
-  <text x="646" y="165" class="mono" font-size="9.6" fill="#f472b6"> 62%</text>
-  <text x="698" y="165" class="mono" font-size="9.6" fill="#94a3b8">  56%</text>
-  <text x="752" y="165" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-  <text x="808" y="165" class="mono" font-size="9.6" fill="#38bdf8">  94% (+32!)</text>
-
-  <text x="516" y="186" class="mono" font-size="9.6" fill="#e2e8f0">Policy &amp; Math (16)</text>
-  <text x="646" y="186" class="mono" font-size="9.6" fill="#fbbf24"> 81%</text>
-  <text x="698" y="186" class="mono" font-size="9.6" fill="#94a3b8">  62%</text>
-  <text x="752" y="186" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-  <text x="808" y="186" class="mono" font-size="9.6" fill="#34d399"> 100% (+19!)</text>
-
-  <text x="516" y="207" class="mono" font-size="9.6" fill="#e2e8f0">Agent Guardrail (16)</text>
-  <text x="646" y="207" class="mono" font-size="9.6" fill="#34d399">100%</text>
-  <text x="698" y="207" class="mono" font-size="9.6" fill="#94a3b8">  88%</text>
-  <text x="752" y="207" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-  <text x="808" y="207" class="mono" font-size="9.6" fill="#34d399"> 100% (0 FP)</text>
-
-  <text x="516" y="228" class="mono" font-size="9.6" fill="#e2e8f0">Nuanced Safety (16)</text>
-  <text x="646" y="228" class="mono" font-size="9.6" fill="#34d399">100%</text>
-  <text x="698" y="228" class="mono" font-size="9.6" fill="#94a3b8">  81%</text>
-  <text x="752" y="228" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-  <text x="808" y="228" class="mono" font-size="9.6" fill="#34d399"> 100% (0 FN)</text>
-
-  <text x="516" y="249" class="mono" font-size="9.6" fill="#e2e8f0">Pairwise Judge (16)</text>
-  <text x="646" y="249" class="mono" font-size="9.6" fill="#34d399">100%</text>
-  <text x="698" y="249" class="mono" font-size="9.6" fill="#94a3b8">  88%</text>
-  <text x="752" y="249" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-  <text x="808" y="249" class="mono" font-size="9.6" fill="#38bdf8"> 4B: 0 bias!</text>
-
-  <text x="516" y="270" class="mono" font-size="9.6" fill="#e2e8f0">Vision &amp; Inj (10)</text>
-  <text x="646" y="270" class="mono" font-size="9.6" fill="#34d399">100%</text>
-  <text x="698" y="270" class="mono" font-size="9.6" fill="#94a3b8">  80%</text>
-  <text x="752" y="270" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-  <text x="808" y="270" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-
-  <text x="516" y="291" class="mono" font-size="9.6" fill="#e2e8f0">RAG NLI / 10-Way</text>
-  <text x="646" y="291" class="mono" font-size="9.6" fill="#34d399">100%</text>
-  <text x="698" y="291" class="mono" font-size="9.6" fill="#cbd5e1">  96%</text>
-  <text x="752" y="291" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-  <text x="808" y="291" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
-
-  <text x="516" y="312" class="mono" font-size="9.6" fill="#e2e8f0">Boolean Verify (12)</text>
-  <text x="646" y="312" class="mono" font-size="9.6" fill="#34d399">100%</text>
-  <text x="698" y="312" class="mono" font-size="9.6" fill="#94a3b8">  58%</text>
-  <text x="752" y="312" class="mono" font-size="9.6" fill="#cbd5e1">  92%</text>
-  <text x="808" y="312" class="mono" font-size="9.6" fill="#cbd5e1">  92%</text>
-
-  <text x="516" y="333" class="mono" font-size="9.6" fill="#e2e8f0">Multi-Label F1 (10)</text>
-  <text x="646" y="333" class="mono" font-size="9.6" fill="#cbd5e1">.903</text>
-  <text x="698" y="333" class="mono" font-size="9.6" fill="#94a3b8"> .611</text>
-  <text x="752" y="333" class="mono" font-size="9.6" fill="#34d399"> .933</text>
-  <text x="808" y="333" class="mono" font-size="9.6" fill="#cbd5e1"> .903</text>
-
-  <text x="516" y="354" class="mono" font-size="9.6" fill="#e2e8f0">Ordinal Score ρ (6)</text>
-  <text x="646" y="354" class="mono" font-size="9.6" fill="#34d399">.986</text>
-  <text x="698" y="354" class="mono" font-size="9.6" fill="#94a3b8"> .841</text>
-  <text x="752" y="354" class="mono" font-size="9.6" fill="#cbd5e1"> .899</text>
-  <text x="808" y="354" class="mono" font-size="9.6" fill="#38bdf8"> 4B MAE .255</text>
-
-  <text x="516" y="375" class="mono" font-size="9.6" fill="#e2e8f0">RAG Rerank Top1 (6)</text>
-  <text x="646" y="375" class="mono" font-size="9.6" fill="#34d399">100%</text>
-  <text x="698" y="375" class="mono" font-size="9.6" fill="#94a3b8">  83%</text>
-  <text x="752" y="375" class="mono" font-size="9.6" fill="#94a3b8">  83%</text>
-  <text x="808" y="375" class="mono" font-size="9.6" fill="#34d399"> 100% MRR 1.0</text>
-
-  <text x="480" y="431" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">Reproducible suite: python3 benchmarks/decision_iq_bench.py · Raw JSON: benchmarks/results/dual_brain_iq_4090_48g.json</text>
+  <!-- Right Panel: Model Complementarity Matrix -->
+  <rect x="488" y="68" width="448" height="390" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="90" class="font pt">2. Model Complementarity: Text Reasoning vs Vision &amp; Speed</text>
+  <text x="504" y="106" class="font ps">Zero 3-way joint failures (0/228) · Oracle Union 4B + Glimmer-S2 = 100%!</text>
+  <rect x="504" y="120" width="416" height="292" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="514" y="140" class="mono" font-size="9.3" fill="#94a3b8">Domain / Metric      4B    Qwen4-S2  Glm-S2  4B→Q4  4B→Glm</text>
+  <line x1="512" y1="148" x2="912" y2="148" stroke="#1e293b" stroke-width="1"/>
+  <text x="514" y="166" class="mono" font-size="9.4" fill="#e2e8f0">Pure-Text (212)</text>
+  <text x="642" y="166" class="mono" font-size="9.4" fill="#cbd5e1">91.0%</text>
+  <text x="694" y="166" class="mono" font-size="9.4" fill="#cbd5e1"> 97.6%</text>
+  <text x="750" y="166" class="mono" font-size="9.4" fill="#34d399">99.5%!</text>
+  <text x="806" y="166" class="mono" font-size="9.4" fill="#cbd5e1"> 97.2%</text>
+  <text x="860" y="166" class="mono" font-size="9.4" fill="#cbd5e1"> 98.6%</text>
+  <text x="514" y="188" class="mono" font-size="9.4" fill="#e2e8f0">Vision Noisy (16)</text>
+  <text x="642" y="188" class="mono" font-size="9.4" fill="#34d399">100%!</text>
+  <text x="694" y="188" class="mono" font-size="9.4" fill="#34d399"> 100%!</text>
+  <text x="750" y="188" class="mono" font-size="9.4" fill="#fbbf24"> 75.0%</text>
+  <text x="806" y="188" class="mono" font-size="9.4" fill="#34d399"> 100%!</text>
+  <text x="860" y="188" class="mono" font-size="9.4" fill="#cbd5e1"> 87.5%</text>
+  <text x="514" y="210" class="mono" font-size="9.4" fill="#e2e8f0">Policy &amp; Math (24)</text>
+  <text x="642" y="210" class="mono" font-size="9.4" fill="#fbbf24">66.7%</text>
+  <text x="694" y="210" class="mono" font-size="9.4" fill="#34d399"> 100%!</text>
+  <text x="750" y="210" class="mono" font-size="9.4" fill="#34d399"> 100%!</text>
+  <text x="806" y="210" class="mono" font-size="9.4" fill="#cbd5e1"> 91.7%</text>
+  <text x="860" y="210" class="mono" font-size="9.4" fill="#cbd5e1"> 91.7%</text>
+  <text x="514" y="232" class="mono" font-size="9.4" fill="#e2e8f0">Multihop Logic(24)</text>
+  <text x="642" y="232" class="mono" font-size="9.4" fill="#fbbf24">62.5%</text>
+  <text x="694" y="232" class="mono" font-size="9.4" fill="#cbd5e1"> 95.8%</text>
+  <text x="750" y="232" class="mono" font-size="9.4" fill="#34d399"> 100%!</text>
+  <text x="806" y="232" class="mono" font-size="9.4" fill="#34d399"> 100%!</text>
+  <text x="860" y="232" class="mono" font-size="9.4" fill="#34d399"> 100%!</text>
+  <text x="514" y="254" class="mono" font-size="9.4" fill="#e2e8f0">Guard/Safe FP·FN</text>
+  <text x="642" y="254" class="mono" font-size="9.4" fill="#34d399"> 0·0!</text>
+  <text x="694" y="254" class="mono" font-size="9.4" fill="#34d399">  0·0!</text>
+  <text x="750" y="254" class="mono" font-size="9.4" fill="#34d399">  0·0!</text>
+  <text x="806" y="254" class="mono" font-size="9.4" fill="#34d399">  0·0!</text>
+  <text x="860" y="254" class="mono" font-size="9.4" fill="#34d399">  0·0!</text>
+  <text x="514" y="276" class="mono" font-size="9.4" fill="#e2e8f0">Pairwise Consist.</text>
+  <text x="642" y="276" class="mono" font-size="9.4" fill="#34d399">100%!</text>
+  <text x="694" y="276" class="mono" font-size="9.4" fill="#fbbf24"> 70.0%</text>
+  <text x="750" y="276" class="mono" font-size="9.4" fill="#cbd5e1"> 95.0%</text>
+  <text x="806" y="276" class="mono" font-size="9.4" fill="#cbd5e1"> 90.0%</text>
+  <text x="860" y="276" class="mono" font-size="9.4" fill="#cbd5e1"> 95.0%</text>
+  <text x="514" y="298" class="mono" font-size="9.4" fill="#e2e8f0">RAG Rerank MRR</text>
+  <text x="642" y="298" class="mono" font-size="9.4" fill="#34d399">1.000</text>
+  <text x="694" y="298" class="mono" font-size="9.4" fill="#cbd5e1"> 0.958</text>
+  <text x="750" y="298" class="mono" font-size="9.4" fill="#34d399"> 1.000</text>
+  <text x="806" y="298" class="mono" font-size="9.4" fill="#34d399"> 1.000</text>
+  <text x="860" y="298" class="mono" font-size="9.4" fill="#34d399"> 1.000</text>
+  <text x="514" y="320" class="mono" font-size="9.4" fill="#e2e8f0">Ordinal ρ / MAE</text>
+  <text x="642" y="320" class="mono" font-size="9.4" fill="#cbd5e1"> .945</text>
+  <text x="694" y="320" class="mono" font-size="9.4" fill="#cbd5e1">  .938</text>
+  <text x="750" y="320" class="mono" font-size="9.4" fill="#34d399"> .981!</text>
+  <text x="806" y="320" class="mono" font-size="9.4" fill="#cbd5e1">  .938</text>
+  <text x="860" y="320" class="mono" font-size="9.4" fill="#34d399"> .981!</text>
+  <text x="514" y="342" class="mono" font-size="9.4" fill="#e2e8f0">Multi-Label F1</text>
+  <text x="642" y="342" class="mono" font-size="9.4" fill="#cbd5e1">.9787</text>
+  <text x="694" y="342" class="mono" font-size="9.4" fill="#cbd5e1"> .9778</text>
+  <text x="750" y="342" class="mono" font-size="9.4" fill="#cbd5e1"> .9787</text>
+  <text x="806" y="342" class="mono" font-size="9.4" fill="#cbd5e1"> .9787</text>
+  <text x="860" y="342" class="mono" font-size="9.4" fill="#cbd5e1"> .9787</text>
+  <text x="514" y="364" class="mono" font-size="9.4" fill="#e2e8f0">Extract 12/12 Avg</text>
+  <text x="642" y="364" class="mono" font-size="9.4" fill="#cbd5e1">  N/A</text>
+  <text x="694" y="364" class="mono" font-size="9.4" fill="#34d399"> 236ms</text>
+  <text x="750" y="364" class="mono" font-size="9.4" fill="#fbbf24">1198ms</text>
+  <text x="806" y="364" class="mono" font-size="9.4" fill="#34d399"> 236ms</text>
+  <text x="860" y="364" class="mono" font-size="9.4" fill="#fbbf24">1198ms</text>
+  <text x="514" y="386" class="mono" font-size="9.4" fill="#e2e8f0">Dual-Brain VRAM</text>
+  <text x="642" y="386" class="mono" font-size="9.4" fill="#34d399">5.5GiB</text>
+  <text x="694" y="386" class="mono" font-size="9.4" fill="#cbd5e1">40.8GiB</text>
+  <text x="750" y="386" class="mono" font-size="9.4" fill="#34d399">26.9GiB</text>
+  <text x="806" y="386" class="mono" font-size="9.4" fill="#cbd5e1">40.8GiB</text>
+  <text x="860" y="386" class="mono" font-size="9.4" fill="#34d399">26.9GiB</text>
+  <rect x="504" y="418" width="416" height="26" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="514" y="435" class="font" font-size="9.2" fill="#38bdf8">Takeaway: Glimmer-S2 leads pure-text (99.5%); Qwen4-S2 leads Vision (100%) &amp; 3.3x speed; 4B+Deep Cascade wins both!</text>
 </svg>

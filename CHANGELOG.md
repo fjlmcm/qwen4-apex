@@ -2,6 +2,27 @@
 
 All notable changes to **`qwen4-apex`** are documented in this file.
 
+## [Unreleased]
+
+### Canonical Reusable `DecisionBench v2` (`244` Cases), Full Native `Glimmer-1.5-30B` Decision Engine & Engine Fixes
+
+- **Full Native `Muse-Glimmer-1.5-30B` Support in Unified `/v1/decisions` + `/v1/rerank` + Vision + `extract` (`serve/decision_api.rs`, `serve/protocol.rs`)**:
+  - Wired `ModelArch::Glimmer` natively into `eval_single_on_deep_brain` and `eval_extract_on_deep_brain` (`format_glimmer_chat_with`, `<|eot|>` prefix split, `to=self<|message|>` + `<|eom|><|start|>assistant to=user<|message|>` zero-re-prefill `<0.05 ms` rollback cascade, `(shared_sys_tokens / 16) * 16` radix anchor, native Vision via `tokenize_decision_prompt_with_images`, and Joint-FSM constrained JSON `extract`).
+  - Added dynamic `deep_brain_tag(state.arch)` (`deep(glimmer-30b)` vs `deep(qwen4-35b)`) across `brain_trace`, `X-Decision-Brain`, `/v1/decisions`, and `/v1/rerank`.
+- **Decision Telemetry, Grounding & Reasoning Fixes (`serve/decision.rs`, `serve/decision_api.rs`)**:
+  - Exposed explicit `"predicted_iou"` in `BboxHead` and `TemporalGroundingHead` JSON answers (fixing `null` `predicted_iou` in `v1` bbox rows; verified strictly monotonic across `4/4` `v2` grounding cases).
+  - Propagated accurate per-question `escalated` status (`payload.tier == "system2_cascade" || payload.completion_tokens > 0`) across `Choice`, `Boolean`, `Score`, `Pairwise`, and `MultiLabel` heads.
+  - Added concise-reasoning prompt guidance curbing `<think>` / `to=self` budget truncation on pairwise reviews (`Qwen4-35B S2` pairwise position consistency lifted `50.0% → 70.0%`).
+- **Canonical Reusable `DecisionBench v2` Suite & 7-Mode RTX 4090 48 GB Results (`benchmarks/decision_bench/`)**:
+  - Added frozen, SHA-256-fingerprinted `dataset_v2.json` (`228` H2H + `16` Exclusivity = `244` cases, `372` atomic decisions/mode, 12 domains, `L1–L4`, long-context SOP/RAG/stealth-injection, de-contaminated logic & pairwise, mutually orthogonal multi-label, sensor-noisy/cluttered visuals + 3 visual prompt injections), stdlib-only `runner.py` (`--adapter loopy` + `--adapter openai`), and SHA-256-verified `build_leaderboard.py` (`LEADERBOARD.md`).
+  - **7-Mode Single RTX 4090 48 GB Results**:
+    - `Dual-Brain Cascade (4B → Glimmer-30B to=self, 26.91 GiB VRAM)`: **`97.81%` (`223/228`)**, **`P50 47.6 ms`**, `ECE 0.0127`, `95.0%` pairwise consistency; Pareto `conf<0.97` **`98.68%` (`225/228`)** (`Oracle Union 4B + Glimmer-S2 = 228/228 = 100%`)!
+    - `Qwen4-35B-A3B S2 (<think>, 40.80 GiB Dual-Brain)`: **`97.81%` (`223/228`)**, **`100%` Vision (`16/16`)**, `1,271 ms` avg (`3.34×` faster than Glimmer S2).
+    - `Glimmer-1.5-30B S2 (to=self, 26.91 GiB Dual-Brain)`: **`97.81%` (`223/228`)**, **`99.53%` pure-text (`211/212`)**, `95.0%` pairwise consistency, `75.0%` noisy Vision.
+    - `Dual-Brain Cascade (4B → Qwen4-35B <think>)`: **`97.37%` (`222/228`)**, **`352.3 ms` avg / `P50 47.9 ms`**, **best `ECE = 0.0051`**; Pareto `conf<0.85` **`97.81%` in `218.1 ms`**.
+    - `SenseNova-Decision-4B (5.50 GiB)`: **`91.67%` (`209/228`)**, **`P50 34.6 ms`**, `100%` Vision & Pairwise consistency; beats both `Glimmer S1` (`78.51%`) & `Qwen4 S1` (`72.37%`).
+    - Exclusivity: `4B bbox` **`4/4 PASS` (`avg IoU = 0.9357`)**; `extract` **`12/12 (100%)`** on both `Qwen4-35B` (`236.1 ms`) & `Glimmer-1.5-30B` (`1,198.0 ms`).
+
 ## [0.4.0] - 2026-12-29
 
 ### Unified Dual-Brain Industry-Standard Decision Engine ("1 Engine, 2 Brains": `Qwen4-35B-A3B` + Native `SenseNova-Decision-4B`), 8 Head Primitives & 12 Built-In Presets

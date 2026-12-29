@@ -91,11 +91,11 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
 - **8 ヘッドプリミティブ + 拡張可能 `DecisionHead` Trait + 条件 DAG（`when`）**：`choice`、`boolean`/`noul`、`score`、`multi_label`、`pairwise`（対称位置バイアス除去）、`rank`、`bbox`（公式比 IoU `98.61%`）、`temporal_grounding`、`extract`（35B 厳密 JSON Schema）。
 - **12 業界標準プリセット + YAML/JSON ホットロード + SHA-256 監査ヘッダ**：Trust & Safety（`safety.mlcommons.v1` / `safety.openai_compat.v1` / `safety.cn_content.v1`）、Guardrails（`guardrail.owasp_llm.v1` / `guardrail.agent_action.v1`）、Judge & RAG（`judge.rubric_5pt.v1` / `judge.pairwise_arena.v1` / `rag.rerank.v1` / `rag.faithfulness.v1`）、Vision/Video（`vision.gui_ground.v1` / `vision.defect_inspect.v1` / `video.event_clip.v1`）。ドロップイン互換 `/v1/decisions`（`/v1/systemone`）、`/v1/moderations`、`/v1/rerank` 対応（[`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)）。
 
-### デュアルブレイン知能ベンチマーク（`DecisionBench v1` · 160 問 · 12 分野 · `L1–L4`）
+### 標準判定モデルベンチマーク（`DecisionBench v2` · 244 問 · 7 モード · `Qwen4-35B` vs `Glimmer-1.5-30B` vs `SenseNova-4B`）
 
-![Qwen4-Apex DecisionBench v1 デュアルブレイン知能ベンチマーク](docs/assets/dual_brain_iq_ja.svg)
+![Qwen4-Apex DecisionBench v2 7モード判定知能ベンチマーク](docs/assets/dual_brain_iq_ja.svg)
 
-単一 RTX 4090 48 GB 上で **両頭脳＋両 CUDA ViT 共存（`42.03 GiB`）** により **150 問直接対決 + 10 問専用能力テスト** を実施。**共通誤答 `0/150`**（完全相補）：`SenseNova-4B` **`91.33%`**（`52.4 ms`、成対位置一貫性 `100%`、Rerank `MRR 1.0`）、`Qwen4-35B 0-Decode` `74.67%`、`Qwen4-35B <think>` **`96.67%`**（`1,470 ms`、多段論理・財務計算 `100%`）、実測カスケード（`conf<0.92`、昇格 `22.7%`）**`95.33%`**（`397 ms` / P50 `45.8 ms`、最良 `ECE=0.0147`）、パレート最適点（`conf<0.97`）**`97.33%`（`146/150`、両単脳を上回る）**。専用能力も `4B bbox` `2/2`（平均 IoU `0.9046`）、`35B extract` **`8/8 (100%)`・`39/39` 全フィールド正解**。詳細は [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md) と [`benchmarks/decision_iq_bench.py`](benchmarks/decision_iq_bench.py) をご参照ください。
+凍結 SHA-256 指紋の再利用可能ベンチマーク（`228` 問直接対決・各モード `372` 原子判定 + `16` 問専用能力、12 分野・`L1–L4`）を単一 RTX 4090 48 GB 上で **`Qwen4-35B` + `SenseNova-4B`（`40.80 GiB`）** および **`Glimmer-1.5-30B` + `SenseNova-4B`（`26.91 GiB`）** の全 **7 モード** で実施。**3 モデル共通誤答 `0/228`**（`4B + Glimmer-S2` 理論相補上限 `100%`）：`4B→Glimmer` 実測カスケード **`97.81%`（`223/228`、P50 `47.6 ms`、`26.91 GiB`）**・パレート最適点（`conf<0.97`）**`98.68%`（`225/228`）**、`Qwen4-35B <think>` **`97.81%`**（視覚 `100%`、`1,271 ms` で Glimmer S2 比 `3.34×` 高速）、`Glimmer-1.5-30B to=self` **`97.81%`**（純テキスト **`99.53%`**、成対一貫性 `95%`）、`4B→Qwen4` 実測カスケード **`97.37%`**（平均 **`352.3 ms`**・最良 **`ECE=0.0051`**）、`SenseNova-4B` **`91.67%`**（P50 **`34.6 ms`**・視覚 `100%`・成対 `100%`）。専用能力も `4B bbox` **`4/4`（平均 IoU `0.9357`）**、`extract` は Qwen4（`236 ms`）・Glimmer（`1,198 ms`）双方 **`12/12 (100%)`**。詳細は [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md) と [`benchmarks/decision_bench/LEADERBOARD.md`](benchmarks/decision_bench/LEADERBOARD.md) をご参照ください。
 
 ### 方法 C — Docker / GitHub Container Registry（`ffmpeg` 同梱）
 

@@ -701,7 +701,7 @@ async fn eval_single_on_deep_brain(
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let (stream_tx, _keepalive) = unbounded_channel();
     let eff_cascade_threshold = if force_system2 {
-        1.0
+        1.01
     } else if cascade.enabled {
         cascade.min_confidence
     } else {
@@ -754,13 +754,14 @@ async fn eval_single_on_deep_brain(
         .decision_deep_requests_total
         .fetch_add(1, Ordering::Relaxed);
 
-    // Convert normalized probabilities back to log-probabilities so Head evaluators apply
-    // identical calibration & confidence formulas across Fast and Deep brains.
-    let logits: Vec<f32> = payload
-        .norm_probs
-        .iter()
-        .map(|&p| (p.max(1e-7)).ln())
-        .collect();
+    // When System-2 `<think>` rollback parsed an authoritative final verdict (`decision_index`),
+    // promote it into the probability distribution instead of returning stale System-1 logits.
+    let probs = apply_system2_verdict_to_probs(
+        &payload.norm_probs,
+        payload.system2_parsed,
+        payload.decision_index,
+    );
+    let logits: Vec<f32> = probs.iter().map(|&p| (p.max(1e-7)).ln()).collect();
 
     Ok((
         logits,
@@ -771,6 +772,38 @@ async fn eval_single_on_deep_brain(
         payload.completion_tokens,
         payload.latency_ms,
     ))
+}
+
+/// Merge a parsed System-2 `<think>` verdict (`decision_index`) into the normalized
+/// probability distribution so downstream `DecisionHead` evaluators honor the escalated
+/// verdict instead of stale System-1 0-decode probabilities.
+fn apply_system2_verdict_to_probs(
+    s1_probs: &[f32],
+    system2_parsed: bool,
+    decision_index: usize,
+) -> Vec<f32> {
+    let mut probs = s1_probs.to_vec();
+    if system2_parsed && decision_index < probs.len() && probs.len() >= 2 {
+        let win_p = probs[decision_index].clamp(0.99, 0.9995);
+        let rem = (1.0 - win_p).max(1e-4);
+        let other_sum: f32 = probs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != decision_index)
+            .map(|(_, &p)| p.max(1e-6))
+            .sum();
+        let n_other = (probs.len() - 1) as f32;
+        for (i, p) in probs.iter_mut().enumerate() {
+            if i == decision_index {
+                *p = win_p;
+            } else if other_sum > 0.0 {
+                *p = rem * (p.max(1e-6) / other_sum);
+            } else {
+                *p = rem / n_other;
+            }
+        }
+    }
+    probs
 }
 
 /// Evaluate an `extract` head on Deep Brain using Joint FSM + DFlash2 constrained JSON decoding!
@@ -1815,7 +1848,7 @@ async fn execute_unified_decisions(
                             &raw_images,
                             1.0,
                             false,
-                            &CascadePolicy::default(),
+                            &cascade,
                         )
                         .await
                         {
@@ -2540,5 +2573,16 @@ mod tests {
 
         let err = normalize_criteria(DecisionHeadKind::Score, Some(&json!([])));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn system2_verdict_overrides_stale_system1_probabilities() {
+        let s1 = vec![0.82, 0.13, 0.05];
+        assert_eq!(apply_system2_verdict_to_probs(&s1, false, 2), s1);
+        let s2 = apply_system2_verdict_to_probs(&s1, true, 2);
+        assert!(s2[2] >= 0.99 && s2[2] < 1.0);
+        assert!(s2[0] > s2[1]);
+        let sum: f32 = s2.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
     }
 }

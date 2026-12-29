@@ -112,6 +112,22 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   - **Vision & Video**: `vision.gui_ground.v1`, `vision.defect_inspect.v1`, `video.event_clip.v1`
 - **Multi-Protocol Drop-In Endpoints**: `POST /v1/decisions` (alias `/v1/systemone`), `GET /v1/decisions/presets`, `POST /v1/moderations` (OpenAI drop-in), `POST /v1/rerank` (Cohere/Jina drop-in), plus legacy `POST /v1/decide` (see [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)).
 
+### Dual-Brain Decision IQ Benchmark (`DecisionBench v1` · 160 Cases · 12 Domains · `L1–L4`)
+
+![Qwen4-Apex DecisionBench v1 Dual-Brain IQ](docs/assets/dual_brain_iq.svg)
+
+Evaluated head-to-head on ONE RTX 4090 48 GB with **both Brains + both CUDA ViTs co-resident (`42.03 GiB`)** across **150 head-to-head cases** (236 atomic decisions/mode) + **10 exclusivity cases** (`2` native `bbox` + `8` derived-arithmetic `extract`). **Zero joint failures (`0/150`)** — full report in [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md) & reproducible suite in [`benchmarks/decision_iq_bench.py`](benchmarks/decision_iq_bench.py) ([raw JSON](benchmarks/results/dual_brain_iq_4090_48g.json)):
+
+| Mode | Overall (`150` H2H) | Avg / P50 Latency | Escalated | `ECE` (↓) | `multihop_logic` | `policy_arithmetic` | Safety `FP / FN` | Pairwise Consistency |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Fast Brain (`SenseNova-4B`)** | `137/150` (**`91.33%`**) | **`52.4` / `34.2 ms`** | `0.0%` | `0.0577` | `62%` | `81%` | **`0/16` · `0/16`** | **`100.0%` (`16/16`)** |
+| **Deep Brain S1 (`Qwen4-35B 0-Decode`)** | `112/150` (`74.67%`) | `101.7` / `97.2 ms` | `0.0%` | `0.1293` | `56%` | `62%` | `3/16` · `2/16` | `50.0%` (`8/16`) |
+| **Deep Brain S2 (`Qwen4-35B <think>`)** | **`145/150` (`96.67%`)** | `1,469.8` / `907.0 ms` | `86.0%` | `0.0391` | **`100%`** | **`100%`** | **`0/16` · `0/16`** | `50.0%*` (`100%` debiased) |
+| **Live Cascade (`4B → 35B`, `conf<0.92`)** | **`143/150` (`95.33%`)** | **`397.0` / `45.8 ms`** (`3.7×`/`20×`) | **`22.7%`** | **`0.0147`** | **`94%`** | **`100%`** | **`0/16` · `0/16`** | **`93.8%` (`15/16`)** |
+| **Cascade Pareto (`conf<0.97`)** | **`146/150` (`97.33%`)** *(beats both!)* | **`604.5 ms`** (`2.4×` faster) | `31.3%` | — | — | — | — | — |
+
+*Exclusivity checks: `4B` native `bbox` **`2/2 PASS` (`avg IoU = 0.9046`)**; `35B` Joint FSM+DFlash2 derived-arithmetic `extract` **`8/8 (100%)` schema & `39/39 (100%)` field/math accuracy** (`248.6 ms` avg).*
+
 ### Option C — Docker / GitHub Container Registry (Includes `ffmpeg` for MP4/WebM Video & Audio)
 
 ```bash

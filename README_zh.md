@@ -112,6 +112,22 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   - **视觉与视频**：`vision.gui_ground.v1`（GUI 定位）、`vision.defect_inspect.v1`（质检缺陷定位）、`video.event_clip.v1`（视频事件切段）
 - **多协议零改造直连网关**：`POST /v1/decisions`（兼容别名 `/v1/systemone`）、`GET /v1/decisions/presets`、`POST /v1/moderations`（OpenAI Moderation 直连）、`POST /v1/rerank`（Cohere/Jina Rerank 直连）及原有 `POST /v1/decide`（详见 [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v040)）。
 
+### 双脑决策智力全维度对比（`DecisionBench v1` · 160 题 · 12 大领域 · `L1–L4`）
+
+![Qwen4-Apex DecisionBench v1 双脑决策智力对比](docs/assets/dual_brain_iq_zh.svg)
+
+在单张 RTX 4090 48 GB 上**双脑 + 双 CUDA 视觉 ViT 同驻（`42.03 GiB`）**完成 **150 题同题盲测**（每模式 236 次原子决策）+ **10 题独占能力验证**（`2` 原生 `bbox` + `8` 复杂衍生算术 `extract`）。**零共同失误（`0/150`，双脑理论互补上限 `100%`）** — 完整评测报告见 [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](docs/DUAL_BRAIN_IQ_BENCHMARK.md)，开源复现脚本 [`benchmarks/decision_iq_bench.py`](benchmarks/decision_iq_bench.py) 与[原始 JSON](benchmarks/results/dual_brain_iq_4090_48g.json)：
+
+| 决策模式 | 150 题总准确率 | 均延迟 / P50 | 升级率 | 校准 `ECE` (↓) | 多跳逻辑 (`16`) | 规则算术 (`16`) | 安全 `误杀 / 漏杀` | 成对位置一致性 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **独立快脑 (`SenseNova-4B`)** | `137/150` (**`91.33%`**) | **`52.4` / `34.2 ms`** | `0.0%` | `0.0577` | `62%` | `81%` | **`0/16` · `0/16`** | **`100.0%` (`16/16`)** |
+| **深脑 S1 (`Qwen4-35B 0-Decode`)** | `112/150` (`74.67%`) | `101.7` / `97.2 ms` | `0.0%` | `0.1293` | `56%` | `62%` | `3/16` · `2/16` | `50.0%` (`8/16`) |
+| **深脑 S2 (`Qwen4-35B <think>`)** | **`145/150` (`96.67%`)** | `1,469.8` / `907.0 ms` | `86.0%` | `0.0391` | **`100%`** | **`100%`** | **`0/16` · `0/16`** | `50.0%*` (去偏 `100%`) |
+| **实测双脑级联 (`4B→35B`, `conf<0.92`)** | **`143/150` (`95.33%`)** | **`397.0` / `45.8 ms`** (`3.7×`/`20×`) | **`22.7%`** | **`0.0147`** | **`94%`** | **`100%`** | **`0/16` · `0/16`** | **`93.8%` (`15/16`)** |
+| **双脑级联帕累托最优 (`conf<0.97`)** | **`146/150` (`97.33%`)** *(反超双单脑!)* | **`604.5 ms`** (`2.4×` 加速) | `31.3%` | — | — | — | — | — |
+
+*独占超能力实测：`4B` 原生 `bbox` **`2/2 PASS`（均 IoU `0.9046`）**；`35B` 联合 FSM+DFlash2 衍生算术 JSON 抽取 **`8/8 (100%)` Schema 合规 & `39/39 (100%)` 字段与算术全对**（均耗时 `248.6 ms`）。*
+
 ### 方式 C — Docker / GitHub Container Registry（内置 `ffmpeg` 开箱解析 MP4/WebM 与音频）
 
 ```bash

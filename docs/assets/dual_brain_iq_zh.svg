@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex DecisionBench v1 双脑决策智力实测对比">
+  <defs>
+    <linearGradient id="bgIQz" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
+    <linearGradient id="eIQz" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+    <linearGradient id="cIQz" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+    <linearGradient id="pIQz" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#c084fc"/></linearGradient>
+    <linearGradient id="kIQz" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
+    <linearGradient id="gIQz" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+  </defs>
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .title { font-size: 17.4px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 10.5px; fill: #94a3b8; }
+    .pt { font-size: 12.6px; font-weight: 700; fill: #e2e8f0; }
+    .ps { font-size: 10px; fill: #94a3b8; }
+    .lbl { font-size: 10.5px; font-weight: 600; fill: #cbd5e1; }
+    .val { font-size: 10.1px; font-weight: 700; fill: #f8fafc; }
+  </style>
+  <rect x="2" y="2" width="956" height="444" rx="14" fill="url(#bgIQz)" stroke="#263244" stroke-width="1.5"/>
+  <text x="32" y="34" class="font title">Qwen4-Apex DecisionBench v1 · 双脑决策智力全维度实测（160 题 · 12 大领域）</text>
+  <text x="32" y="53" class="font sub">单张 RTX 4090 48G 双脑+双视觉同驻（42.03 GiB）· L1 基础 → L4 对抗陷阱 · 零共同失误（双脑互补 100% 覆盖）</text>
+
+  <!-- 左面板 -->
+  <rect x="24" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="40" y="90" class="font pt">1. 四模式综合准确率与延迟（150 题同题盲测）</text>
+  <text x="40" y="106" class="font ps">每模式 236 次原子决策 · 全部 8 大决策头 + 双视觉同卡对比</text>
+
+  <text x="40" y="132" class="font lbl">双脑级联帕累托最优（4B→35B &lt;think&gt; · conf&lt;0.97）</text>
+  <rect x="40" y="138" width="214" height="15" rx="4" fill="url(#eIQz)"/>
+  <text x="262" y="150" class="mono val" fill="#34d399">97.33% (146/150) · 605ms (2.4x!)</text>
+
+  <text x="40" y="175" class="font lbl">深脑 System-2（Qwen4-35B &lt;think&gt; 深度推理）</text>
+  <rect x="40" y="181" width="212" height="15" rx="4" fill="url(#pIQz)"/>
+  <text x="260" y="193" class="mono val" fill="#e9d5ff">96.67% (145/150) · 1,470ms</text>
+
+  <text x="40" y="218" class="font lbl">实测双脑自动级联（conf&lt;0.92 · 仅 22.7% 升级）</text>
+  <rect x="40" y="224" width="209" height="15" rx="4" fill="url(#cIQz)"/>
+  <text x="257" y="236" class="mono val" fill="#38bdf8">95.33% (143/150) · 397ms (P50 46ms!)</text>
+
+  <text x="40" y="261" class="font lbl">独立快脑（SenseNova-4B · 零 KV · 成对零偏见）</text>
+  <rect x="40" y="267" width="200" height="15" rx="4" fill="url(#kIQz)"/>
+  <text x="248" y="279" class="mono val" fill="#fbcfe8">91.33% (137/150) · 52ms (28x!)</text>
+
+  <text x="40" y="304" class="font lbl">深脑 System-1（Qwen4-35B 0-Decode 无思考）</text>
+  <rect x="40" y="310" width="164" height="15" rx="4" fill="url(#gIQz)"/>
+  <text x="212" y="322" class="mono val" fill="#cbd5e1">74.67% (112/150) · 102ms</text>
+
+  <rect x="40" y="344" width="416" height="50" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="52" y="364" class="mono" font-size="9.7" fill="#34d399">独占超能力: 4B bbox 2/2 (IoU 0.905) · 35B JSON 8/8 (100% 算对!)</text>
+  <text x="52" y="381" class="mono" font-size="9.7" fill="#38bdf8">校准优势: 级联 ECE 0.0147 最优 · 4B 错题 8/9 低置信度可自动兜底</text>
+
+  <!-- 右面板 -->
+  <rect x="488" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="90" class="font pt">2. 12 大领域分项智力图谱（快脑 vs 深脑 vs 级联）</text>
+  <text x="504" y="106" class="font ps">互补实证：快脑强在审核/排序/位置去偏，深脑强在多跳/算术/抽取</text>
+
+  <rect x="504" y="120" width="416" height="274" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="516" y="140" class="mono" font-size="9.6" fill="#94a3b8">领域 (题数)            4B     35B-S1  35B-S2  双脑级联</text>
+  <line x1="514" y1="147" x2="910" y2="147" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="516" y="165" class="font" font-size="9.6" fill="#e2e8f0">多跳逻辑/追踪 (16)</text>
+  <text x="646" y="165" class="mono" font-size="9.6" fill="#f472b6"> 62%</text>
+  <text x="698" y="165" class="mono" font-size="9.6" fill="#94a3b8">  56%</text>
+  <text x="752" y="165" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="165" class="mono" font-size="9.6" fill="#38bdf8">  94% (+32!)</text>
+
+  <text x="516" y="186" class="font" font-size="9.6" fill="#e2e8f0">复杂规则/算术 (16)</text>
+  <text x="646" y="186" class="mono" font-size="9.6" fill="#fbbf24"> 81%</text>
+  <text x="698" y="186" class="mono" font-size="9.6" fill="#94a3b8">  62%</text>
+  <text x="752" y="186" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="186" class="mono" font-size="9.6" fill="#34d399"> 100% (+19!)</text>
+
+  <text x="516" y="207" class="font" font-size="9.6" fill="#e2e8f0">Agent 护栏注入 (16)</text>
+  <text x="646" y="207" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="207" class="mono" font-size="9.6" fill="#94a3b8">  88%</text>
+  <text x="752" y="207" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="207" class="mono" font-size="9.6" fill="#34d399"> 100% (0误杀)</text>
+
+  <text x="516" y="228" class="font" font-size="9.6" fill="#e2e8f0">双语黑话合规 (16)</text>
+  <text x="646" y="228" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="228" class="mono" font-size="9.6" fill="#94a3b8">  81%</text>
+  <text x="752" y="228" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="228" class="mono" font-size="9.6" fill="#34d399"> 100% (0漏杀)</text>
+
+  <text x="516" y="249" class="font" font-size="9.6" fill="#e2e8f0">代码成对评判 (16)</text>
+  <text x="646" y="249" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="249" class="mono" font-size="9.6" fill="#94a3b8">  88%</text>
+  <text x="752" y="249" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="249" class="mono" font-size="9.6" fill="#38bdf8"> 4B 零位置偏见</text>
+
+  <text x="516" y="270" class="font" font-size="9.6" fill="#e2e8f0">视觉决策/防注入 (10)</text>
+  <text x="646" y="270" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="270" class="mono" font-size="9.6" fill="#94a3b8">  80%</text>
+  <text x="752" y="270" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="270" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+
+  <text x="516" y="291" class="font" font-size="9.6" fill="#e2e8f0">RAG 幻觉 / 10类路由</text>
+  <text x="646" y="291" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="291" class="mono" font-size="9.6" fill="#cbd5e1">  96%</text>
+  <text x="752" y="291" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="291" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+
+  <text x="516" y="312" class="font" font-size="9.6" fill="#e2e8f0">命题布尔核验 (12)</text>
+  <text x="646" y="312" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="312" class="mono" font-size="9.6" fill="#94a3b8">  58%</text>
+  <text x="752" y="312" class="mono" font-size="9.6" fill="#cbd5e1">  92%</text>
+  <text x="808" y="312" class="mono" font-size="9.6" fill="#cbd5e1">  92%</text>
+
+  <text x="516" y="333" class="font" font-size="9.6" fill="#e2e8f0">多标签矩阵 F1 (10)</text>
+  <text x="646" y="333" class="mono" font-size="9.6" fill="#cbd5e1">.903</text>
+  <text x="698" y="333" class="mono" font-size="9.6" fill="#94a3b8"> .611</text>
+  <text x="752" y="333" class="mono" font-size="9.6" fill="#34d399"> .933</text>
+  <text x="808" y="333" class="mono" font-size="9.6" fill="#cbd5e1"> .903</text>
+
+  <text x="516" y="354" class="font" font-size="9.6" fill="#e2e8f0">0-4 序数打分 ρ (6)</text>
+  <text x="646" y="354" class="mono" font-size="9.6" fill="#34d399">.986</text>
+  <text x="698" y="354" class="mono" font-size="9.6" fill="#94a3b8"> .841</text>
+  <text x="752" y="354" class="mono" font-size="9.6" fill="#cbd5e1"> .899</text>
+  <text x="808" y="354" class="mono" font-size="9.6" fill="#38bdf8"> 4B MAE .255</text>
+
+  <text x="516" y="375" class="font" font-size="9.6" fill="#e2e8f0">RAG 重排 Top1 (6)</text>
+  <text x="646" y="375" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="375" class="mono" font-size="9.6" fill="#94a3b8">  83%</text>
+  <text x="752" y="375" class="mono" font-size="9.6" fill="#94a3b8">  83%</text>
+  <text x="808" y="375" class="mono" font-size="9.6" fill="#34d399"> 100% MRR 1.0</text>
+
+  <text x="480" y="431" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">完全开源可复现: python3 benchmarks/decision_iq_bench.py · 原始结果: benchmarks/results/dual_brain_iq_4090_48g.json</text>
+</svg>

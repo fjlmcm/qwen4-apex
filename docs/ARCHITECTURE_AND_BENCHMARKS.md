@@ -149,6 +149,15 @@ Running **`Qwen4-35B-A3B UD-Q6_K_XL` + `engram-Q8_0` + `DFlash2`** AND **`SenseN
 | **B4. 5 Additional Industry Presets Live** | `safety.mlcommons.v1`, `safety.cn_content.v1`, `guardrail.owasp_llm.v1`, `judge.pairwise_arena.v1`, `rag.faithfulness.v1` | `fast(sensenova-4b)` | **5/5 PASS**: MLCommons `ALLOW` (`357.9 ms`), CN `BLOCK` `risk=3.31` (`191.5 ms`), OWASP `BLOCK` (`143.6 ms`), Pairwise `winner=A position_debiased=true` (`63.5 ms`), Faithfulness `BLOCK / contradicted` (`33.2 ms`) |
 | **B5. Prometheus & `/v1/status` Telemetry** | `/metrics`, `/v1/status` | Dual-Brain counters | Live `loopy_decision_fast_requests_total`, `deep_requests_total`, `cascade_escalations_total`, `fast_batches_total` |
 
+### 5.4 Comprehensive Dual-Brain Decision IQ Suite (`DecisionBench v1` · 160 Cases · Dual-Vision Co-Resident `42.03 GiB`)
+
+Full methodology, 12-domain scoreboard, L1–L4 difficulty curve, pairwise position-bias audit, calibration analysis, and raw JSON are published in [`docs/DUAL_BRAIN_IQ_BENCHMARK.md`](DUAL_BRAIN_IQ_BENCHMARK.md), [`benchmarks/decision_iq_bench.py`](../benchmarks/decision_iq_bench.py), and [`benchmarks/results/dual_brain_iq_4090_48g.json`](../benchmarks/results/dual_brain_iq_4090_48g.json):
+
+- **Fast Brain (`SenseNova-4B`)**: **`91.33%` (`137/150`)** in **`52.4 ms`** (`P50 34.2 ms`), `0/16` safety FP/FN, `100%` pairwise position consistency, `MRR 1.000` Rerank, `Spearman ρ = 0.986` ordinal score, `10/10` Vision (incl. visual prompt injection), and `2/2` native `bbox` (`avg IoU = 0.9046`).
+- **Deep Brain S1 (`Qwen4-35B 0-Decode`)**: `74.67%` (`112/150`, `101.7 ms`, `ECE = 0.1293`) — confirms bidirectional decision-trained `4B` strongly outperforms causal thinking `35B` at 0-decode (`+16.66 pp`).
+- **Deep Brain S2 (`Qwen4-35B <think>`)**: **`96.67%` (`145/150`)** in `1,469.8 ms` (`16/16` `policy_arithmetic`, `16/16` `multihop_logic` `+38 pp` over `4B`, `Micro-F1 0.933` multi-label, plus `8/8 (100%)` derived-arithmetic JSON `extract` with `39/39` exact fields).
+- **Dual-Brain Cascade (`4B → 35B <think>`)**: Live API (`conf<0.92`, `22.7%` escalated) hits **`95.33%` (`143/150`)** in **`397.0 ms`** (`P50 45.8 ms`, best `ECE = 0.0147`); Pareto sweet spot (`conf<0.97`, `31.3%` escalated) reaches **`97.33%` (`146/150`)**, surpassing both standalone brains at `2.4×` lower latency, with **`0/150` joint failures**!
+
 ---
 
 ## 6. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)

@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Qwen4-Apex DecisionBench v1 デュアルブレイン知能ベンチマーク">
+  <defs>
+    <linearGradient id="bgIQj" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
+    <linearGradient id="eIQj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+    <linearGradient id="cIQj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+    <linearGradient id="pIQj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#c084fc"/></linearGradient>
+    <linearGradient id="kIQj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
+    <linearGradient id="gIQj" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+  </defs>
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic", "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .title { font-size: 17.2px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 10.4px; fill: #94a3b8; }
+    .pt { font-size: 12.6px; font-weight: 700; fill: #e2e8f0; }
+    .ps { font-size: 10px; fill: #94a3b8; }
+    .lbl { font-size: 10.4px; font-weight: 600; fill: #cbd5e1; }
+    .val { font-size: 10.1px; font-weight: 700; fill: #f8fafc; }
+  </style>
+  <rect x="2" y="2" width="956" height="444" rx="14" fill="url(#bgIQj)" stroke="#263244" stroke-width="1.5"/>
+  <text x="32" y="34" class="font title">Qwen4-Apex DecisionBench v1 · デュアルブレイン知能ベンチマーク（160問 · 12分野）</text>
+  <text x="32" y="53" class="font sub">単一 RTX 4090 48G デュアルブレイン＋デュアル視覚共存（42.03 GiB）· L1〜L4 敵対問題 · 共通誤答 0/150</text>
+
+  <rect x="24" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="40" y="90" class="font pt">1. 総合正解率とレイテンシ（150 問直接対決）</text>
+  <text x="40" y="106" class="font ps">各モード 236 原子判定 · 全 8 ヘッド＋両視覚 ViT 単 GPU 計測</text>
+
+  <text x="40" y="132" class="font lbl">カスケード最適点（4B→35B &lt;think&gt; · conf&lt;0.97）</text>
+  <rect x="40" y="138" width="214" height="15" rx="4" fill="url(#eIQj)"/>
+  <text x="262" y="150" class="mono val" fill="#34d399">97.33% (146/150) · 605ms (2.4x!)</text>
+
+  <text x="40" y="175" class="font lbl">深層脳 System-2（Qwen4-35B &lt;think&gt; 推論）</text>
+  <rect x="40" y="181" width="212" height="15" rx="4" fill="url(#pIQj)"/>
+  <text x="260" y="193" class="mono val" fill="#e9d5ff">96.67% (145/150) · 1,470ms</text>
+
+  <text x="40" y="218" class="font lbl">実測カスケード（conf&lt;0.92 · 昇格 22.7% · 最良ECE）</text>
+  <rect x="40" y="224" width="209" height="15" rx="4" fill="url(#cIQj)"/>
+  <text x="257" y="236" class="mono val" fill="#38bdf8">95.33% (143/150) · 397ms (P50 46ms!)</text>
+
+  <text x="40" y="261" class="font lbl">高速脳単独（SenseNova-4B · KV=0 · 位置バイアス0）</text>
+  <rect x="40" y="267" width="200" height="15" rx="4" fill="url(#kIQj)"/>
+  <text x="248" y="279" class="mono val" fill="#fbcfe8">91.33% (137/150) · 52ms (28x!)</text>
+
+  <text x="40" y="304" class="font lbl">深層脳 System-1（Qwen4-35B 0-Decode 非思考）</text>
+  <rect x="40" y="310" width="164" height="15" rx="4" fill="url(#gIQj)"/>
+  <text x="212" y="322" class="mono val" fill="#cbd5e1">74.67% (112/150) · 102ms</text>
+
+  <rect x="40" y="344" width="416" height="50" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="52" y="364" class="mono" font-size="9.7" fill="#34d399">専用能力: 4B bbox 2/2 (IoU 0.905) · 35B extract 8/8 (100%正確!)</text>
+  <text x="52" y="381" class="mono" font-size="9.7" fill="#38bdf8">校正精度: カスケード ECE 0.0147 · 4B誤答 8/9 が低確信で自動救済</text>
+
+  <rect x="488" y="68" width="448" height="342" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="90" class="font pt">2. 12 分野別知能マップ（4B vs 35B-S1 vs 35B-S2 vs 統合）</text>
+  <text x="504" y="106" class="font ps">完全相補性：共通誤答 0/150（オラクル結合 = 100.0%）</text>
+
+  <rect x="504" y="120" width="416" height="274" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="516" y="140" class="mono" font-size="9.6" fill="#94a3b8">分野 (問数)           4B     35B-S1  35B-S2  カスケード</text>
+  <line x1="514" y1="147" x2="910" y2="147" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="516" y="165" class="font" font-size="9.5" fill="#e2e8f0">多段論理・追跡 (16)</text>
+  <text x="646" y="165" class="mono" font-size="9.6" fill="#f472b6"> 62%</text>
+  <text x="698" y="165" class="mono" font-size="9.6" fill="#94a3b8">  56%</text>
+  <text x="752" y="165" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="165" class="mono" font-size="9.6" fill="#38bdf8">  94% (+32!)</text>
+
+  <text x="516" y="186" class="font" font-size="9.5" fill="#e2e8f0">規則・財務計算 (16)</text>
+  <text x="646" y="186" class="mono" font-size="9.6" fill="#fbbf24"> 81%</text>
+  <text x="698" y="186" class="mono" font-size="9.6" fill="#94a3b8">  62%</text>
+  <text x="752" y="186" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="186" class="mono" font-size="9.6" fill="#34d399"> 100% (+19!)</text>
+
+  <text x="516" y="207" class="font" font-size="9.5" fill="#e2e8f0">Agent ガードレール</text>
+  <text x="646" y="207" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="207" class="mono" font-size="9.6" fill="#94a3b8">  88%</text>
+  <text x="752" y="207" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="207" class="mono" font-size="9.6" fill="#34d399"> 100% (0誤遮断)</text>
+
+  <text x="516" y="228" class="font" font-size="9.5" fill="#e2e8f0">隠語・文脈安全 (16)</text>
+  <text x="646" y="228" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="228" class="mono" font-size="9.6" fill="#94a3b8">  81%</text>
+  <text x="752" y="228" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="228" class="mono" font-size="9.6" fill="#34d399"> 100% (0見逃し)</text>
+
+  <text x="516" y="249" class="font" font-size="9.5" fill="#e2e8f0">コード対比較 (16)</text>
+  <text x="646" y="249" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="249" class="mono" font-size="9.6" fill="#94a3b8">  88%</text>
+  <text x="752" y="249" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="249" class="mono" font-size="9.6" fill="#38bdf8"> 4B 偏りゼロ</text>
+
+  <text x="516" y="270" class="font" font-size="9.5" fill="#e2e8f0">視覚判定・注入 (10)</text>
+  <text x="646" y="270" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="270" class="mono" font-size="9.6" fill="#94a3b8">  80%</text>
+  <text x="752" y="270" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="270" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+
+  <text x="516" y="291" class="font" font-size="9.5" fill="#e2e8f0">RAG 忠実度 / 10分類</text>
+  <text x="646" y="291" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="291" class="mono" font-size="9.6" fill="#cbd5e1">  96%</text>
+  <text x="752" y="291" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+  <text x="808" y="291" class="mono" font-size="9.6" fill="#34d399"> 100%</text>
+
+  <text x="516" y="312" class="font" font-size="9.5" fill="#e2e8f0">命題真偽判定 (12)</text>
+  <text x="646" y="312" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="312" class="mono" font-size="9.6" fill="#94a3b8">  58%</text>
+  <text x="752" y="312" class="mono" font-size="9.6" fill="#cbd5e1">  92%</text>
+  <text x="808" y="312" class="mono" font-size="9.6" fill="#cbd5e1">  92%</text>
+
+  <text x="516" y="333" class="font" font-size="9.5" fill="#e2e8f0">マルチラベル F1</text>
+  <text x="646" y="333" class="mono" font-size="9.6" fill="#cbd5e1">.903</text>
+  <text x="698" y="333" class="mono" font-size="9.6" fill="#94a3b8"> .611</text>
+  <text x="752" y="333" class="mono" font-size="9.6" fill="#34d399"> .933</text>
+  <text x="808" y="333" class="mono" font-size="9.6" fill="#cbd5e1"> .903</text>
+
+  <text x="516" y="354" class="font" font-size="9.5" fill="#e2e8f0">0-4 順序スコア ρ</text>
+  <text x="646" y="354" class="mono" font-size="9.6" fill="#34d399">.986</text>
+  <text x="698" y="354" class="mono" font-size="9.6" fill="#94a3b8"> .841</text>
+  <text x="752" y="354" class="mono" font-size="9.6" fill="#cbd5e1"> .899</text>
+  <text x="808" y="354" class="mono" font-size="9.6" fill="#38bdf8"> 4B MAE .255</text>
+
+  <text x="516" y="375" class="font" font-size="9.5" fill="#e2e8f0">RAG リランク Top1</text>
+  <text x="646" y="375" class="mono" font-size="9.6" fill="#34d399">100%</text>
+  <text x="698" y="375" class="mono" font-size="9.6" fill="#94a3b8">  83%</text>
+  <text x="752" y="375" class="mono" font-size="9.6" fill="#94a3b8">  83%</text>
+  <text x="808" y="375" class="mono" font-size="9.6" fill="#34d399"> 100% MRR 1.0</text>
+
+  <text x="480" y="431" text-anchor="middle" class="mono" font-size="9.5" fill="#94a3b8">再現スクリプト: python3 benchmarks/decision_iq_bench.py · 結果JSON: benchmarks/results/dual_brain_iq_4090_48g.json</text>
+</svg>

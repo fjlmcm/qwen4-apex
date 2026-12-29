@@ -117,6 +117,9 @@ impl CudaQwen35DecisionEngine {
         let device = weights.device().clone();
         let stream = CudaStream::new()?;
         let kernels = CudaKernels::new();
+        // Pre-warm this stream's isolated cuBLAS handle, 96 MiB MMQ scratch, and dynamic SMEM
+        // attributes up front so concurrent execution alongside Qwen4-35B avoids live reallocations.
+        kernels.qwen4_quant_warmup(&stream)?;
         Ok(Self {
             weights,
             vision,

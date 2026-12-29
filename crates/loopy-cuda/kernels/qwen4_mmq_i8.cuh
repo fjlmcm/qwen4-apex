@@ -224,15 +224,20 @@ inline bool launch(
     uint32_t n_rows, uint32_t K, uint32_t n_tok, uint32_t ldo, float* out
 ) {
     const size_t smem = sizeof(Smem<BN>);
-    static bool configured[kQwen4MaxDevices] = {};
+    static std::atomic<uint32_t> configured_mask{0u};
+    static std::mutex configured_mu;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev >= 0 && dev < kQwen4MaxDevices && !configured[dev]) {
-        if (cudaFuncSetAttribute(q8_0_gemm_kernel<BN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem)) != cudaSuccess) {
-            return false;
+    const uint32_t bit = (dev >= 0 && dev < kQwen4MaxDevices) ? (1u << dev) : 0u;
+    if (bit != 0u && (configured_mask.load(std::memory_order_acquire) & bit) == 0u) {
+        std::lock_guard<std::mutex> lock(configured_mu);
+        if ((configured_mask.load(std::memory_order_relaxed) & bit) == 0u) {
+            if (cudaFuncSetAttribute(q8_0_gemm_kernel<BN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(smem)) != cudaSuccess) {
+                return false;
+            }
+            configured_mask.fetch_or(bit, std::memory_order_release);
         }
-        configured[dev] = true;
     }
     const dim3 grid((n_rows + BM - 1u) / BM, (n_tok + BN - 1u) / BN);
     q8_0_gemm_kernel<BN><<<grid, THREADS, smem, stream>>>(wq, wd, xq, xd, n_rows, K, n_tok, ldo, out);

@@ -288,18 +288,23 @@ inline bool launch(
 ) {
     const size_t smem = sizeof(Smem<BM, BN, NS>);
     constexpr uint32_t threads = WM * WN * 32u;
-    static bool configured[kQwen4MaxDevices] = {};
+    static std::atomic<uint32_t> configured_mask{0u};
+    static std::mutex configured_mu;
     // LOOPY_QWEN4_X16_EPI=0 selects the small_i2f epilogue (default 1: int32 combine + I2F).
     static const int epi = getenv("LOOPY_QWEN4_X16_EPI") ? atoi(getenv("LOOPY_QWEN4_X16_EPI")) : 1;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev >= 0 && dev < kQwen4MaxDevices && !configured[dev]) {
-        constexpr auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
-        if (cudaFuncSetAttribute(q8_0_gemm_x16_kernel<BM, BN, WM, WN, 0, NS>, attr, static_cast<int>(smem)) != cudaSuccess
-            || cudaFuncSetAttribute(q8_0_gemm_x16_kernel<BM, BN, WM, WN, 1, NS>, attr, static_cast<int>(smem)) != cudaSuccess) {
-            return false;
+    const uint32_t bit = (dev >= 0 && dev < kQwen4MaxDevices) ? (1u << dev) : 0u;
+    if (bit != 0u && (configured_mask.load(std::memory_order_acquire) & bit) == 0u) {
+        std::lock_guard<std::mutex> lock(configured_mu);
+        if ((configured_mask.load(std::memory_order_relaxed) & bit) == 0u) {
+            constexpr auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
+            if (cudaFuncSetAttribute(q8_0_gemm_x16_kernel<BM, BN, WM, WN, 0, NS>, attr, static_cast<int>(smem)) != cudaSuccess
+                || cudaFuncSetAttribute(q8_0_gemm_x16_kernel<BM, BN, WM, WN, 1, NS>, attr, static_cast<int>(smem)) != cudaSuccess) {
+                return false;
+            }
+            configured_mask.fetch_or(bit, std::memory_order_release);
         }
-        configured[dev] = true;
     }
     const uint32_t KT = K / BK;
     if (splits < 1u || partial == nullptr) splits = 1u;

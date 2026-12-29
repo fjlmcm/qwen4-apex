@@ -163,6 +163,16 @@ Full methodology, strictly separated Track A (Standalone Single Models) vs Track
   2. `4B → Glimmer-30B to=self` (`26.91 GiB` dual): **`95.41%` (`187/196`)** (Pareto `96.43%` @ `conf<0.90`), `P50 95.0 ms` (`37.8×` P50 / `3.44×` avg speedup), lifts Glimmer Vision `+12.5 pp`.
 - **Track C — Exclusivity (`16` cases)**: `4B` native `bbox` **`4/4 PASS` (`avg IoU = 0.9012`, GUI button `0.9179`)**; bilingual JSON `extract` **`12/12` schema, `10/12` exact (`93.6%` fields)** on both `Qwen4-35B` (**`223.4 ms`**, `4.3×` faster) and `Glimmer-30B` (`961.9 ms`). Zero 3-way joint misses (`0/196`).
 
+### 5.5 Single-Card Mixed-Concurrency & Cascade Tail-Latency Stress Test (`RTX 4090 48 GB`, `4,032` Reqs, `0` Errors)
+
+Measured under closed-loop concurrent `/v1/decisions` traffic (`C = 1..64`, `0% / 5% / 10% / 25% / 100%` real `cascade_auto` escalation, raw telemetry in [`dual_brain_concurrency_4090_48g.json`](../benchmarks/decision_bench/results/dual_brain_concurrency_4090_48g.json)) after isolating per-`(dev, stream)` cuBLAS/MMQ & GDN-WY GPU scratch buffers across concurrent CUDA streams (`qwen4_quant.cu`, `qwen4_ops.cu`):
+
+| Setup (VRAM) | `esc=0%` (`C=32`) | `esc=5%` (`C=32`) | `esc=10%` (`C=32`) | `esc=25%` (`C=16/32`) | `esc=100%` Deep S2 (`C=16`) | Fast-Path P99 Jitter (`5% / 10%` @ `C=32`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Standalone `SenseNova-4B`** (`5.50 GiB`) | `55.05/s` (`198.2K/h`)<br>*(`C=64`: `56.12/s` = `202.1K/h`)* | — | — | — | — | baseline (`597.3 ms`) |
+| **`Qwen4-35B + 4B`** (`40.97→42.30 GiB`) | **`56.30/s`** (`202.7K/h`) | **`27.33/s`** (`98.4K/h`)<br>*(`C=64`: `27.72/s` = `99.8K/h`)* | **`19.60/s`** (`70.6K/h`) | `9.93` / **`10.34/s`** (`37.2K/h`) | **`3.00/s`** (`10.8K/h`, `mt=384`) | **`+5.0%`** / **`+8.8%`** (`0` err) |
+| **`Glimmer-30B + 4B`** (`26.91 GiB`) | **`56.29/s`** (`202.6K/h`) | `25.18/s` (`90.6K/h`) | `19.22/s` (`69.2K/h`) | `8.80/s` (`31.7K/h`) | `2.87/s` (`10.3K/h`, `mt=512`) | **`+2.3%`** / **`+6.7%`** (`0` err) |
+
 ---
 
 ## 6. Baseline vs `qwen4-apex` Head-to-Head (RTX 5090 32 GB, `Q4_K_M`)

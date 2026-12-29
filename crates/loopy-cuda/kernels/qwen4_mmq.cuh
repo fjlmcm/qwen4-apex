@@ -604,21 +604,26 @@ inline bool launch_kh(
         || getenv("LOOPY_QWEN4_MMQ_PREFETCH")[0] != '0';
     static const bool prefetch_q6 = getenv("LOOPY_QWEN4_MMQ_PREFETCH_Q6") == nullptr
         || getenv("LOOPY_QWEN4_MMQ_PREFETCH_Q6")[0] != '0';
-    static bool configured[kQwen4MaxDevices] = {};
+    static std::atomic<uint32_t> configured_mask{0u};
+    static std::mutex configured_mu;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev >= 0 && dev < kQwen4MaxDevices && !configured[dev]) {
-        const int s = static_cast<int>(smem);
-        constexpr auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
-        if (cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, -1, -1, KH>, attr, s) != cudaSuccess
-            || cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q4_K, LOOPY_QTYPE_Q4_K, KH>, attr, s) != cudaSuccess
-            || cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q6_K, LOOPY_QTYPE_Q6_K, KH>, attr, s) != cudaSuccess
-            || (MODE == MODE_MOE_GU
-                && (cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q4_K, LOOPY_QTYPE_Q6_K, KH>, attr, s) != cudaSuccess
-                    || cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q6_K, LOOPY_QTYPE_Q4_K, KH>, attr, s) != cudaSuccess))) {
-            return false;
+    const uint32_t bit = (dev >= 0 && dev < kQwen4MaxDevices) ? (1u << dev) : 0u;
+    if (bit != 0u && (configured_mask.load(std::memory_order_acquire) & bit) == 0u) {
+        std::lock_guard<std::mutex> lock(configured_mu);
+        if ((configured_mask.load(std::memory_order_relaxed) & bit) == 0u) {
+            const int s = static_cast<int>(smem);
+            constexpr auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
+            if (cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, -1, -1, KH>, attr, s) != cudaSuccess
+                || cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q4_K, LOOPY_QTYPE_Q4_K, KH>, attr, s) != cudaSuccess
+                || cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q6_K, LOOPY_QTYPE_Q6_K, KH>, attr, s) != cudaSuccess
+                || (MODE == MODE_MOE_GU
+                    && (cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q4_K, LOOPY_QTYPE_Q6_K, KH>, attr, s) != cudaSuccess
+                        || cudaFuncSetAttribute(qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q6_K, LOOPY_QTYPE_Q4_K, KH>, attr, s) != cudaSuccess))) {
+                return false;
+            }
+            configured_mask.fetch_or(bit, std::memory_order_release);
         }
-        configured[dev] = true;
     }
     // LOOPY_QWEN4_MMQ_PREFETCH_MIXED=0 sends mixed Q4_K / Q6_K gate+up pairs to the plain loop.
     static const bool prefetch_mixed = getenv("LOOPY_QWEN4_MMQ_PREFETCH_MIXED") == nullptr

@@ -51,6 +51,7 @@ static_assert(sizeof(Qwen4MoePlan) <= 200704u, "Qwen4MoePlan exceeds 200704-byte
 namespace {
 
 constexpr int kQwen4MaxDevices = 16;
+constexpr int kQwen4MaxStreamSlots = 256;
 
 struct Qwen4MoePlanHeaderHost {
     int32_t n_active_experts;
@@ -64,16 +65,27 @@ static_assert(
     "Qwen4MoePlanHeaderHost must match prefix of Qwen4MoePlan"
 );
 
+// Per-(device, stream) cuBLAS handle + device scratch + pinned MoE host buffers.
+// Isolating scratch by CUDA stream eliminates cross-stream corruption and use-after-free
+// when multiple engines (e.g. Qwen4-35B Deep Brain + SenseNova-Decision-4B Fast Brain)
+// execute concurrently on independent non-blocking CUDA streams on the same GPU.
 struct Qwen4CublasState {
+    cudaStream_t stream = nullptr;
+    std::mutex mu;
     cublasHandle_t handle = nullptr;
-    void* scratch = nullptr;
-    size_t scratch_bytes = 0;
+    std::atomic<void*> scratch{nullptr};
+    std::atomic<size_t> scratch_bytes{0u};
     Qwen4MoePlanHeaderHost* h_plan_hdr = nullptr;
     void** h_ptrs = nullptr; // 6 * QWEN4_MOE_MAX_EXPERTS pinned host pointers
 };
 
-std::mutex g_qwen4_cublas_mu;
-Qwen4CublasState g_qwen4_cublas_states[kQwen4MaxDevices];
+struct Qwen4DeviceCublasTable {
+    std::mutex alloc_mu;
+    std::atomic<int> count{0};
+    Qwen4CublasState slots[kQwen4MaxStreamSlots];
+};
+
+Qwen4DeviceCublasTable g_qwen4_cublas_tables[kQwen4MaxDevices];
 
 inline size_t qwen4_align256(size_t n) {
     return (n + 255u) & ~static_cast<size_t>(255u);
@@ -95,69 +107,147 @@ inline bool qwen4_is_stream_capturing(cudaStream_t stream) {
     return false;
 }
 
-Qwen4CublasState* qwen4_acquire_cublas_locked(size_t need_bytes, bool need_moe_host) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kQwen4MaxDevices) {
-        return nullptr;
-    }
-    Qwen4CublasState& st = g_qwen4_cublas_states[dev];
-    if (st.handle == nullptr) {
-        if (cublasCreate(&st.handle) != CUBLAS_STATUS_SUCCESS) {
-            st.handle = nullptr;
-            return nullptr;
-        }
-        cublasSetMathMode(st.handle, CUBLAS_DEFAULT_MATH);
-    }
-    if (need_bytes > st.scratch_bytes) {
-        if (st.scratch != nullptr) {
-            cudaFree(st.scratch);
-            st.scratch = nullptr;
-            st.scratch_bytes = 0;
-        }
-        const size_t alloc_bytes = qwen4_align256(need_bytes);
-        if (cudaMalloc(&st.scratch, alloc_bytes) != cudaSuccess) {
-            st.scratch = nullptr;
-            st.scratch_bytes = 0;
-            return nullptr;
-        }
-        st.scratch_bytes = alloc_bytes;
-    }
-    if (need_moe_host) {
-        if (st.h_plan_hdr == nullptr) {
-            if (cudaMallocHost(
-                    reinterpret_cast<void**>(&st.h_plan_hdr),
-                    sizeof(Qwen4MoePlanHeaderHost)) != cudaSuccess) {
-                st.h_plan_hdr = nullptr;
-                return nullptr;
-            }
-        }
-        if (st.h_ptrs == nullptr) {
-            const size_t ptr_bytes = 6u * QWEN4_MOE_MAX_EXPERTS * sizeof(void*);
-            if (cudaMallocHost(reinterpret_cast<void**>(&st.h_ptrs), ptr_bytes) != cudaSuccess) {
-                st.h_ptrs = nullptr;
-                return nullptr;
-            }
+inline Qwen4CublasState* qwen4_find_cublas_slot(int dev, cudaStream_t stream) {
+    Qwen4DeviceCublasTable& tbl = g_qwen4_cublas_tables[dev];
+    const int n = tbl.count.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (tbl.slots[i].stream == stream) {
+            return &tbl.slots[i];
         }
     }
-    return &st;
+    return nullptr;
 }
 
-// Graph-capture-safe scratch lookup: returns preallocated cuBLAS workspace directly when large enough.
+inline Qwen4CublasState* qwen4_get_or_create_cublas_slot(int dev, cudaStream_t stream) {
+    if (Qwen4CublasState* hit = qwen4_find_cublas_slot(dev, stream)) {
+        return hit;
+    }
+    Qwen4DeviceCublasTable& tbl = g_qwen4_cublas_tables[dev];
+    std::lock_guard<std::mutex> lock(tbl.alloc_mu);
+    const int n = tbl.count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        if (tbl.slots[i].stream == stream) {
+            return &tbl.slots[i];
+        }
+    }
+    if (n >= kQwen4MaxStreamSlots) {
+        return &tbl.slots[0];
+    }
+    tbl.slots[n].stream = stream;
+    tbl.count.store(n + 1, std::memory_order_release);
+    return &tbl.slots[n];
+}
+
+bool qwen4_ensure_slot_scratch_locked(
+    Qwen4CublasState* st, cudaStream_t stream, size_t need_bytes, bool need_moe_host
+) {
+    if (st->handle == nullptr) {
+        if (cublasCreate(&st->handle) != CUBLAS_STATUS_SUCCESS) {
+            st->handle = nullptr;
+            return false;
+        }
+        cublasSetMathMode(st->handle, CUBLAS_DEFAULT_MATH);
+    }
+    const size_t cur_bytes = st->scratch_bytes.load(std::memory_order_relaxed);
+    void* cur_ptr = st->scratch.load(std::memory_order_relaxed);
+    if (need_bytes > cur_bytes) {
+        if (cur_ptr != nullptr) {
+            // Drain any in-flight kernels on THIS stream before releasing its old workspace.
+            (void)cudaStreamSynchronize(stream);
+            cudaFree(cur_ptr);
+            st->scratch.store(nullptr, std::memory_order_relaxed);
+            st->scratch_bytes.store(0u, std::memory_order_release);
+        }
+        size_t alloc_bytes = qwen4_align256(need_bytes);
+        if (cur_bytes > 0u) {
+            const size_t grown = qwen4_align256(cur_bytes + (cur_bytes >> 1));
+            if (grown > alloc_bytes) alloc_bytes = grown;
+        }
+        void* next_ptr = nullptr;
+        if (cudaMalloc(&next_ptr, alloc_bytes) != cudaSuccess) {
+            alloc_bytes = qwen4_align256(need_bytes);
+            if (cudaMalloc(&next_ptr, alloc_bytes) != cudaSuccess) {
+                return false;
+            }
+        }
+        st->scratch.store(next_ptr, std::memory_order_release);
+        st->scratch_bytes.store(alloc_bytes, std::memory_order_release);
+    }
+    if (need_moe_host) {
+        if (st->h_plan_hdr == nullptr) {
+            if (cudaMallocHost(
+                    reinterpret_cast<void**>(&st->h_plan_hdr),
+                    sizeof(Qwen4MoePlanHeaderHost)) != cudaSuccess) {
+                st->h_plan_hdr = nullptr;
+                return false;
+            }
+        }
+        if (st->h_ptrs == nullptr) {
+            const size_t ptr_bytes = 6u * QWEN4_MOE_MAX_EXPERTS * sizeof(void*);
+            if (cudaMallocHost(reinterpret_cast<void**>(&st->h_ptrs), ptr_bytes) != cudaSuccess) {
+                st->h_ptrs = nullptr;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct Qwen4StreamCublasGuard {
+    Qwen4CublasState* st = nullptr;
+    std::unique_lock<std::mutex> lock;
+    void* scratch = nullptr;
+
+    Qwen4StreamCublasGuard(cudaStream_t stream, size_t need_bytes, bool need_moe_host) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kQwen4MaxDevices) {
+            return;
+        }
+        Qwen4CublasState* slot = qwen4_get_or_create_cublas_slot(dev, stream);
+        if (slot == nullptr) return;
+        std::unique_lock<std::mutex> lk(slot->mu);
+        if (!qwen4_ensure_slot_scratch_locked(slot, stream, need_bytes, need_moe_host)) {
+            return;
+        }
+        st = slot;
+        scratch = slot->scratch.load(std::memory_order_relaxed);
+        lock = std::move(lk);
+    }
+
+    bool grow(cudaStream_t stream, size_t need_bytes, bool need_moe_host) {
+        if (st == nullptr) return false;
+        if (!qwen4_ensure_slot_scratch_locked(st, stream, need_bytes, need_moe_host)) {
+            return false;
+        }
+        scratch = st->scratch.load(std::memory_order_relaxed);
+        return true;
+    }
+
+    explicit operator bool() const { return st != nullptr; }
+};
+
+// Graph-capture-safe per-stream scratch lookup: lock-free fast path when preallocated workspace fits.
 inline void* qwen4_get_graph_scratch(cudaStream_t stream, size_t need_bytes) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kQwen4MaxDevices) {
         return nullptr;
     }
-    Qwen4CublasState& st = g_qwen4_cublas_states[dev];
-    if (st.scratch != nullptr && st.scratch_bytes >= need_bytes) {
-        return st.scratch;
+    if (Qwen4CublasState* st = qwen4_find_cublas_slot(dev, stream)) {
+        const size_t cap = st->scratch_bytes.load(std::memory_order_acquire);
+        void* ptr = st->scratch.load(std::memory_order_acquire);
+        if (ptr != nullptr && cap >= need_bytes) {
+            return ptr;
+        }
     }
     if (qwen4_is_stream_capturing(stream)) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-    Qwen4CublasState* locked = qwen4_acquire_cublas_locked(need_bytes, false);
-    return (locked != nullptr) ? locked->scratch : nullptr;
+    Qwen4CublasState* slot = qwen4_get_or_create_cublas_slot(dev, stream);
+    if (slot == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(slot->mu);
+    return qwen4_ensure_slot_scratch_locked(slot, stream, need_bytes, false)
+        ? slot->scratch.load(std::memory_order_relaxed)
+        : nullptr;
 }
 
 void qwen4_run_grouped_gemm_chunk(
@@ -17881,14 +17971,13 @@ bool qwen4_try_dense_cublas_prefill(
     const size_t K = n_cols;
 
     if (qtype == LOOPY_QTYPE_F32) {
-        std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-        Qwen4CublasState* st = qwen4_acquire_cublas_locked(0u, false);
-        if (st == nullptr) return false;
-        cublasSetStream(st->handle, stream);
+        Qwen4StreamCublasGuard guard(stream, 0u, false);
+        if (!guard) return false;
+        cublasSetStream(guard.st->handle, stream);
         const float alpha = 1.0f;
         const float beta = 0.0f;
         return cublasGemmEx(
-            st->handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            guard.st->handle, CUBLAS_OP_T, CUBLAS_OP_N,
             static_cast<int>(n_rows), static_cast<int>(M), static_cast<int>(K),
             &alpha,
             p0, CUDA_R_32F, static_cast<int>(K),
@@ -17902,30 +17991,26 @@ bool qwen4_try_dense_cublas_prefill(
     if (qtype == LOOPY_QTYPE_BF16) {
         if (qwen4_mmq_fp8::hardware_enabled() && n_tok >= 32u && (n_cols % 64u) == 0u
             && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
-            std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-            Qwen4CublasState* st = qwen4_acquire_cublas_locked(
-                qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols), false
-            );
-            if (st != nullptr
-                && qwen4_mmq_fp8::dense_bf16(stream, p0, n_rows, n_cols, x, n_tok, out, st->scratch)) {
+            Qwen4StreamCublasGuard guard(stream, qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols), false);
+            if (guard
+                && qwen4_mmq_fp8::dense_bf16(stream, p0, n_rows, n_cols, x, n_tok, out, guard.scratch)) {
                 return true;
             }
         }
         const size_t x_bf16_bytes = qwen4_align256(M * K * sizeof(uint16_t));
-        std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-        Qwen4CublasState* st = qwen4_acquire_cublas_locked(x_bf16_bytes, false);
-        if (st == nullptr) return false;
-        uint16_t* x_bf16 = reinterpret_cast<uint16_t*>(st->scratch);
+        Qwen4StreamCublasGuard guard(stream, x_bf16_bytes, false);
+        if (!guard) return false;
+        uint16_t* x_bf16 = reinterpret_cast<uint16_t*>(guard.scratch);
         const size_t x_elems = M * K;
         const size_t x_vec4 = (x_elems + 3u) / 4u;
         qwen4_cast_f32_to_bf16_kernel<<<static_cast<uint32_t>((x_vec4 + 255u) / 256u), 256, 0, stream>>>(
             x, x_bf16, x_elems
         );
-        cublasSetStream(st->handle, stream);
+        cublasSetStream(guard.st->handle, stream);
         const float alpha = 1.0f;
         const float beta = 0.0f;
         return cublasGemmEx(
-            st->handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            guard.st->handle, CUBLAS_OP_T, CUBLAS_OP_N,
             static_cast<int>(n_rows), static_cast<int>(M), static_cast<int>(K),
             &alpha,
             p0,     CUDA_R_16BF, static_cast<int>(K),
@@ -17940,18 +18025,16 @@ bool qwen4_try_dense_cublas_prefill(
 
     if (qwen4_mmq::enabled(1) && qwen4_mmq_x16::enabled() && qwen4_mmq_x16::supported(qtype, n_cols)
         && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
-        std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-        Qwen4CublasState* st = qwen4_acquire_cublas_locked(qwen4_mmq_x16::scratch_bytes(n_tok, n_cols, n_rows), false);
-        if (st != nullptr && qwen4_mmq_x16::dense(stream, p0, p1, n_rows, n_cols, x, n_tok, out, 0u, st->scratch)) {
+        Qwen4StreamCublasGuard guard(stream, qwen4_mmq_x16::scratch_bytes(n_tok, n_cols, n_rows), false);
+        if (guard && qwen4_mmq_x16::dense(stream, p0, p1, n_rows, n_cols, x, n_tok, out, 0u, guard.scratch)) {
             return true;
         }
     }
 
     if (qwen4_mmq::enabled(1) && qwen4_mmq_i8::enabled() && qwen4_mmq_i8::supported(qtype, n_cols)
         && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
-        std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-        Qwen4CublasState* st = qwen4_acquire_cublas_locked(qwen4_mmq_i8::scratch_bytes(n_tok, n_cols), false);
-        if (st != nullptr && qwen4_mmq_i8::dense(stream, p0, p1, n_rows, n_cols, x, n_tok, out, 0u, st->scratch)) {
+        Qwen4StreamCublasGuard guard(stream, qwen4_mmq_i8::scratch_bytes(n_tok, n_cols), false);
+        if (guard && qwen4_mmq_i8::dense(stream, p0, p1, n_rows, n_cols, x, n_tok, out, 0u, guard.scratch)) {
             static const bool check = getenv("LOOPY_QWEN4_MMQ_I8_CHECK") != nullptr;
             if (check) {
                 // Debug: compare against the fp16 dequant MMQ on the same inputs.
@@ -17994,11 +18077,11 @@ bool qwen4_try_dense_cublas_prefill(
     const size_t w_f16_bytes = qwen4_align256(chunk_rows_cap * K * sizeof(__half));
     const size_t need_bytes = x_f16_bytes + w_f16_bytes;
 
-    std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-    Qwen4CublasState* st = qwen4_acquire_cublas_locked(need_bytes, false);
-    if (st == nullptr) return false;
+    Qwen4StreamCublasGuard guard(stream, need_bytes, false);
+    if (!guard) return false;
+    Qwen4CublasState* st = guard.st;
 
-    uint8_t* base = reinterpret_cast<uint8_t*>(st->scratch);
+    uint8_t* base = reinterpret_cast<uint8_t*>(guard.scratch);
     __half* x_f16 = reinterpret_cast<__half*>(base);
     __half* w_f16 = reinterpret_cast<__half*>(base + x_f16_bytes);
 
@@ -18118,9 +18201,9 @@ bool qwen4_try_moe_cublas_prefill(
 ) {
     if ((d & 3u) != 0u || n_tok * top_k > QWEN4_MOE_MAX_PAIRS) return false;
 
-    std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-    Qwen4CublasState* st = qwen4_acquire_cublas_locked(0u, true);
-    if (st == nullptr) return false;
+    Qwen4StreamCublasGuard guard(stream, 0u, true);
+    if (!guard) return false;
+    Qwen4CublasState* st = guard.st;
 
     qwen4_moe_build_plan_kernel<<<1, 256, 0, stream>>>(
         topk_experts, topk_weights, n_tok, top_k, n_experts, plan
@@ -18168,10 +18251,9 @@ bool qwen4_try_moe_cublas_prefill(
     const size_t act_f32_bytes = qwen4_max_sz(gu_f32_bytes, dn_f32_bytes);
     const size_t need_bytes = x_grp_bytes + w_buf_bytes + act_f32_bytes + inter_f16_bytes + ptrs_bytes;
 
-    st = qwen4_acquire_cublas_locked(need_bytes, true);
-    if (st == nullptr) return false;
+    if (!guard.grow(stream, need_bytes, true)) return false;
 
-    uint8_t* base = reinterpret_cast<uint8_t*>(st->scratch);
+    uint8_t* base = reinterpret_cast<uint8_t*>(guard.scratch);
     __half* x_grp_f16 = reinterpret_cast<__half*>(base);
     __half* w_buf_f16 = reinterpret_cast<__half*>(base + x_grp_bytes);
     float* act_f32 = reinterpret_cast<float*>(base + x_grp_bytes + w_buf_bytes);
@@ -18308,16 +18390,15 @@ bool qwen4_try_moe_mmq_prefill(
     const uint32_t n_pairs = n_tok * top_k;
     if (gate_qtype == LOOPY_QTYPE_NVFP4 && up_qtype == LOOPY_QTYPE_NVFP4 && down_qtype == LOOPY_QTYPE_NVFP4
         && qwen4_mmq_nvfp4::hardware_enabled()) {
-        std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-        Qwen4CublasState* st = qwen4_acquire_cublas_locked(
-            qwen4_mmq_nvfp4::scratch_bytes(n_tok, n_pairs, n_experts, d, moe_ff), false
+        Qwen4StreamCublasGuard guard(
+            stream, qwen4_mmq_nvfp4::scratch_bytes(n_tok, n_pairs, n_experts, d, moe_ff), false
         );
-        if (st != nullptr && qwen4_mmq_nvfp4::moe_graph_safe(
+        if (guard && qwen4_mmq_nvfp4::moe_graph_safe(
                 stream, topk_experts, topk_weights, n_tok, top_k, n_experts, d, moe_ff, x,
                 gate_qtype, gate_p0, gate_p1, gate_p2,
                 up_qtype, up_p0, up_p1, up_p2,
                 down_qtype, down_p0, down_p1, down_p2,
-                plan, slot_out, moe_out, st->scratch)) {
+                plan, slot_out, moe_out, guard.scratch)) {
             return true;
         }
     }
@@ -18334,10 +18415,9 @@ bool qwen4_try_moe_mmq_prefill(
     const size_t tiles_bytes = qwen4_mmq::moe_tiles_bytes(n_pairs, n_experts);
 
     {
-    std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-    Qwen4CublasState* st = qwen4_acquire_cublas_locked(x_f16_bytes + inter_bytes + tiles_bytes, false);
-    if (st == nullptr) return false;
-    uint8_t* base = reinterpret_cast<uint8_t*>(st->scratch);
+    Qwen4StreamCublasGuard guard(stream, x_f16_bytes + inter_bytes + tiles_bytes, false);
+    if (!guard) return false;
+    uint8_t* base = reinterpret_cast<uint8_t*>(guard.scratch);
     __half* x_f16 = reinterpret_cast<__half*>(base);
     __half* inter_f16 = reinterpret_cast<__half*>(base + x_f16_bytes);
     uint2* moe_tiles = reinterpret_cast<uint2*>(base + x_f16_bytes + inter_bytes);
@@ -18577,10 +18657,9 @@ bool qwen4_try_shexp_cublas_prefill(
         const size_t act_b = qwen4_max_sz(qwen4_mmq_x16::act_bytes(n_tok, d), qwen4_mmq_x16::act_bytes(n_tok, shexp_ff));
         const size_t part_b = qwen4_max_sz(qwen4_mmq_x16::partial_bytes(shexp_ff, d, n_tok),
                                            qwen4_mmq_x16::partial_bytes(d, shexp_ff, n_tok));
-        std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-        Qwen4CublasState* st = qwen4_acquire_cublas_locked(tmp_b + inter_b + act_b + part_b, false);
-        if (st == nullptr) return false;
-        uint8_t* base = reinterpret_cast<uint8_t*>(st->scratch);
+        Qwen4StreamCublasGuard guard(stream, tmp_b + inter_b + act_b + part_b, false);
+        if (!guard) return false;
+        uint8_t* base = reinterpret_cast<uint8_t*>(guard.scratch);
         float* tmp = reinterpret_cast<float*>(base);
         __half* inter_h = reinterpret_cast<__half*>(base + tmp_b);
         void* act_s = base + tmp_b + inter_b;
@@ -18609,11 +18688,11 @@ bool qwen4_try_shexp_cublas_prefill(
     const size_t tmp_bytes = qwen4_max_sz(gu_f32_bytes, out_f32_bytes);
     const size_t need_bytes = x_f16_bytes + w_f16_bytes + inter_f16_bytes + tmp_bytes;
 
-    std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
-    Qwen4CublasState* st = qwen4_acquire_cublas_locked(need_bytes, false);
-    if (st == nullptr) return false;
+    Qwen4StreamCublasGuard guard(stream, need_bytes, false);
+    if (!guard) return false;
+    Qwen4CublasState* st = guard.st;
 
-    uint8_t* base = reinterpret_cast<uint8_t*>(st->scratch);
+    uint8_t* base = reinterpret_cast<uint8_t*>(guard.scratch);
     __half* x_f16 = reinterpret_cast<__half*>(base);
     __half* w_f16 = reinterpret_cast<__half*>(base + x_f16_bytes);
     __half* inter_f16 = reinterpret_cast<__half*>(base + x_f16_bytes + w_f16_bytes);
@@ -18795,12 +18874,12 @@ void launch_repack_q4_k_raw_to_cuda(
 void launch_qwen4_quant_warmup(cudaStream_t stream) {
     if (qwen4_is_stream_capturing(stream)) return;
     qwen4_batch_smem_init_attrs();
-    std::lock_guard<std::mutex> lock(g_qwen4_cublas_mu);
     constexpr size_t kPreallocBytes = 96u * 1024u * 1024u;
-    Qwen4CublasState* st = qwen4_acquire_cublas_locked(kPreallocBytes, true);
-    if (st == nullptr || st->handle == nullptr || st->scratch == nullptr) return;
+    Qwen4StreamCublasGuard guard(stream, kPreallocBytes, true);
+    if (!guard || guard.st->handle == nullptr || guard.scratch == nullptr) return;
+    Qwen4CublasState* st = guard.st;
     cublasSetStream(st->handle, stream);
-    __half* a = reinterpret_cast<__half*>(st->scratch);
+    __half* a = reinterpret_cast<__half*>(guard.scratch);
     __half* b = a + 64u * 64u;
     float* c = reinterpret_cast<float*>(b + 64u * 64u);
     cudaMemsetAsync(a, 0, 2u * 64u * 64u * sizeof(__half), stream);
@@ -18821,10 +18900,10 @@ void launch_qwen4_quant_warmup(cudaStream_t stream) {
     // (64 x 2048) GEMMs across prefill sizes so the first real prompt doesn't pay it.
     {
         constexpr uint32_t K = 2048u;
-        float* w = reinterpret_cast<float*>(st->scratch);
+        float* w = reinterpret_cast<float*>(guard.scratch);
         float* xs = w + 256u * K;
         float* o = xs + 4096u * K;
-        cudaMemsetAsync(st->scratch, 0, (256u * K + 4096u * K) * sizeof(float), stream);
+        cudaMemsetAsync(guard.scratch, 0, (256u * K + 4096u * K) * sizeof(float), stream);
         for (uint32_t rows : {64u, 256u}) {
             for (uint32_t m : {17u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u}) {
                 cublasGemmEx(

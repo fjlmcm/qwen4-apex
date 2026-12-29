@@ -4,6 +4,17 @@ All notable changes to **`qwen4-apex`** are documented in this file.
 
 ## [Unreleased]
 
+### Per-Stream CUDA Scratch Isolation Fix & RTX 4090 48 GB Dual-Brain Mixed-Concurrency Stress Benchmark
+
+- **Fixed Multi-Stream CUDA Scratch Race for Concurrent `Qwen4-35B + SenseNova-4B` Execution (`crates/loopy-cuda/kernels/qwen4_quant.cu`, `qwen4_ops.cu`, `qwen4_mmq*.cuh`, `crates/loopy-engine/src/cuda/qwen35_decision.rs`)**:
+  - Migrated `g_qwen4_cublas_states[dev]` (`qwen4_quant.cu`) and `g_gdn_wy_scratch[dev]` (`qwen4_ops.cu`) from process-global per-device buffers to isolated per-`(dev, stream)` tables with lock-free fast-path lookup (`qwen4_get_graph_scratch`), per-stream `cublasHandle_t` / workspace / pinned MoE host buffers, and stream-synchronized reallocation (`cudaStreamSynchronize(stream)` before `cudaFree`).
+  - Made dynamic SMEM attribute initialization thread-safe (`std::atomic<uint32_t>` + `std::mutex`) across `qwen4_mmq_x16.cuh`, `qwen4_mmq_i8.cuh`, and `qwen4_mmq.cuh`, and pre-warmed `SenseNova-4B`'s dedicated CUDA stream (`qwen4_quant_warmup`) at `CudaQwen35DecisionEngine::new()`.
+  - Eliminated the `cudaErrorIllegalAddress` crash previously triggered when `Qwen4-35B` and `SenseNova-4B` concurrently ran `qwen4_quant.cu` kernels on independent non-blocking CUDA streams.
+- **Physical RTX 4090 48 GB Mixed-Concurrency & Tail-Latency Stress Sweep (`benchmarks/decision_bench/results/dual_brain_concurrency_4090_48g.json`, `4,032` requests, `0` errors)**:
+  - **Standalone `SenseNova-4B`** (`5.50 GiB`): `36.02 req/s` (`C=1`, `27.2 ms` P50) → `54.51` (`C=16`) → **`56.12 req/s` (`202.1K req/h`)** at `C=64`.
+  - **Co-Resident `Qwen4-35B + 4B`** (`40.97→42.30 GiB`, `2,184` reqs, `0` errors): **`56.30 req/s`** (`0%` idle tax), **`27.33–27.72 req/s` (`98.4K–99.8K/h`, `+5.0%` Fast P99 jitter @ `C=32`)** at `5%` escalation, **`19.60 req/s` (`70.6K/h`, `+8.8%` Fast P99 jitter)** at `10%`, **`10.34 req/s` (`37.2K/h`)** at `25%`, and **`3.00 req/s` (`10.8K/h`)** at `100%` Deep S2 (`C=16`, `max_tokens=384`).
+  - **Co-Resident `Glimmer-1.5-30B + 4B`** (`26.91 GiB`, `1,072` reqs, `0` errors): **`56.29 req/s`** (`0%` idle tax), **`25.18 req/s` (`90.6K/h`, `+2.3%` Fast P99 jitter)** at `5%` escalation, **`19.22 req/s` (`69.2K/h`, `+6.7%` Fast P99 jitter)** at `10%`, **`8.80 req/s` (`31.7K/h`)** at `25%` (`C=16`), and **`2.87 req/s` (`10.3K/h`)** at `100%` Deep S2 (`C=16`, `max_tokens=512`).
+
 ### Canonical `DecisionBench v3-Hard` (`212` Bilingual Cases, Strict Single-Model vs Cascade Tracks), `DecisionBench v2-Core` (`244` Cases), Full Native `Glimmer-1.5-30B` Decision Engine & Engine Fixes
 
 - **Hard Bilingual `DecisionBench v3-Hard` & Strict Single-Model vs Cascade Separation (`benchmarks/decision_bench/dataset_v3.json`, `LEADERBOARD_V3.md`)**:

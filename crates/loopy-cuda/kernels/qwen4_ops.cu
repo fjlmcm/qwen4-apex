@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include <atomic>
 #include <mutex>
 #include <stdlib.h>
 
@@ -3477,19 +3478,45 @@ static __device__ __forceinline__ float wy_bf16_to_f32(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
 
+constexpr int kWyMaxStreamSlots = 64;
+
 struct Qwen4GdnWyScratch {
+    cudaStream_t stream = nullptr;
     std::mutex mu;
     float* ptr = nullptr;
     size_t cap_bytes = 0;
 };
 
-static Qwen4GdnWyScratch g_gdn_wy_scratch[kWyMaxDevices];
+struct Qwen4GdnWyDeviceTable {
+    std::mutex alloc_mu;
+    std::atomic<int> count{0};
+    Qwen4GdnWyScratch slots[kWyMaxStreamSlots];
+};
+
+static Qwen4GdnWyDeviceTable g_gdn_wy_tables[kWyMaxDevices];
 
 static inline size_t wy_align256(size_t n) {
     return (n + 255u) & ~size_t(255u);
 }
 
-static inline bool acquire_scratch(uint32_t n_chunks, uint32_t h_v, float*& w_buf, float*& u_buf,
+static inline Qwen4GdnWyScratch* wy_get_or_create_slot(int dev, cudaStream_t stream) {
+    Qwen4GdnWyDeviceTable& tbl = g_gdn_wy_tables[dev];
+    const int n = tbl.count.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (tbl.slots[i].stream == stream) return &tbl.slots[i];
+    }
+    std::lock_guard<std::mutex> lock(tbl.alloc_mu);
+    const int n2 = tbl.count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n2; ++i) {
+        if (tbl.slots[i].stream == stream) return &tbl.slots[i];
+    }
+    if (n2 >= kWyMaxStreamSlots) return &tbl.slots[0];
+    tbl.slots[n2].stream = stream;
+    tbl.count.store(n2 + 1, std::memory_order_release);
+    return &tbl.slots[n2];
+}
+
+static inline bool acquire_scratch(cudaStream_t stream, uint32_t n_chunks, uint32_t h_v, float*& w_buf, float*& u_buf,
                                    float*& q_sc, float*& k_sc, float*& qk_buf, float*& g_end) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kWyMaxDevices) return false;
@@ -3498,21 +3525,23 @@ static inline bool acquire_scratch(uint32_t n_chunks, uint32_t h_v, float*& w_bu
     const size_t chunk_qk  = wy_align256(n_ch * kChunk * kChunk * sizeof(float));
     const size_t chunk_ge  = wy_align256(n_ch * sizeof(float));
     const size_t need = 4u * chunk_vec + chunk_qk + chunk_ge;
-    Qwen4GdnWyScratch& st = g_gdn_wy_scratch[dev];
-    std::lock_guard<std::mutex> lock(st.mu);
-    if (need > st.cap_bytes) {
-        if (st.ptr != nullptr) {
-            cudaFree(st.ptr);
-            st.ptr = nullptr;
-            st.cap_bytes = 0;
+    Qwen4GdnWyScratch* st = wy_get_or_create_slot(dev, stream);
+    if (st == nullptr) return false;
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (need > st->cap_bytes) {
+        if (st->ptr != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            cudaFree(st->ptr);
+            st->ptr = nullptr;
+            st->cap_bytes = 0;
         }
-        if (cudaMalloc(&st.ptr, need) != cudaSuccess) {
-            st.ptr = nullptr;
+        if (cudaMalloc(&st->ptr, need) != cudaSuccess) {
+            st->ptr = nullptr;
             return false;
         }
-        st.cap_bytes = need;
+        st->cap_bytes = need;
     }
-    uint8_t* base = reinterpret_cast<uint8_t*>(st.ptr);
+    uint8_t* base = reinterpret_cast<uint8_t*>(st->ptr);
     w_buf  = reinterpret_cast<float*>(base);
     u_buf  = reinterpret_cast<float*>(base + chunk_vec);
     q_sc   = reinterpret_cast<float*>(base + 2u * chunk_vec);
@@ -6780,7 +6809,7 @@ extern "C" bool loopy_cuda_qwen4_gdn_wy_tc_prefill(
     float* k_sc = nullptr;
     float* qk_buf = nullptr;
     float* g_end = nullptr;
-    if (!gdn_wy::acquire_scratch(n_chunks, h_v, w_buf, u_buf, q_sc, k_sc, qk_buf, g_end)) {
+    if (!gdn_wy::acquire_scratch(stream, n_chunks, h_v, w_buf, u_buf, q_sc, k_sc, qk_buf, g_end)) {
         return false;
     }
     dim3 g_prep(n_chunks, h_v, 1u);
@@ -6832,7 +6861,7 @@ bool launch_qwen4_gdn_wy_prefill_impl(
     float* k_sc = nullptr;
     float* qk_buf = nullptr;
     float* g_end = nullptr;
-    if (!gdn_wy::acquire_scratch(n_chunks, h_v, w_buf, u_buf, q_sc, k_sc, qk_buf, g_end)) {
+    if (!gdn_wy::acquire_scratch(stream, n_chunks, h_v, w_buf, u_buf, q_sc, k_sc, qk_buf, g_end)) {
         return false;
     }
     dim3 g_prep(n_chunks, h_v, 1u);

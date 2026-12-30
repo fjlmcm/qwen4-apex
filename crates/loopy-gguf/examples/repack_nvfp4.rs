@@ -127,8 +127,8 @@ fn is_fp8_dense_candidate(name: &str) -> bool {
         || name.contains(".ffn_gate_shexp.")
         || name.contains(".ffn_up_shexp.")
         || name.contains(".ffn_down_shexp.")
-        || name.contains(".indexer.q_proj.")
-        || name.contains(".indexer.k_proj.")
+    // Keep `.indexer.q_proj.` / `.indexer.k_proj.` (<40 MiB total across 10 QSA layers) in
+    // source Q8_0/BF16 precision to preserve QSA block-selection outlier fidelity.
 }
 
 fn read_u32(b: &[u8], p: &mut usize) -> u32 {

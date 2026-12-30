@@ -296,6 +296,43 @@ static inline cudaError_t loopy_launch_pdl_or_plain(
 #define LOOPY_QTYPE_Q3_K 7
 #define LOOPY_QTYPE_BF16 8
 #define LOOPY_QTYPE_NVFP4 9
+#define LOOPY_QTYPE_FP8 10
+
+// Multi-arch OCP FP8 E4M3 (finite [-448, 448]) -> __half2 unpack helper (sm_89+ hardware cvt, sm_80..86 exact IEEE shift).
+__device__ __forceinline__ uint16_t loopy_e4m3_byte_to_f16_bits(uint32_t b) {
+    const uint32_t m = b & 0x7Fu;
+    if (m == 0x7Fu || m == 0u) return 0u;
+    if (m >= 8u) {
+        return static_cast<uint16_t>(((b & 0x80u) << 8) | ((m + 0x40u) << 7));
+    }
+    const uint16_t h = __half_as_ushort(__float2half_rn(static_cast<float>(m) * (1.0f / 512.0f)));
+    return static_cast<uint16_t>(h | ((b & 0x80u) << 8));
+}
+
+__device__ __forceinline__ uint2 loopy_unpack_e4m3x4_h2u2(uint32_t w, __half2 sc2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t a_u, b_u;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(a_u) : "h"(static_cast<uint16_t>(w & 0xFFFFu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(b_u) : "h"(static_cast<uint16_t>(w >> 16)));
+    __half2 ha, hb;
+    __builtin_memcpy(&ha, &a_u, 4);
+    __builtin_memcpy(&hb, &b_u, 4);
+#else
+    const uint32_t a_u = static_cast<uint32_t>(loopy_e4m3_byte_to_f16_bits(w & 0xFFu))
+        | (static_cast<uint32_t>(loopy_e4m3_byte_to_f16_bits((w >> 8) & 0xFFu)) << 16);
+    const uint32_t b_u = static_cast<uint32_t>(loopy_e4m3_byte_to_f16_bits((w >> 16) & 0xFFu))
+        | (static_cast<uint32_t>(loopy_e4m3_byte_to_f16_bits(w >> 24)) << 16);
+    __half2 ha, hb;
+    __builtin_memcpy(&ha, &a_u, 4);
+    __builtin_memcpy(&hb, &b_u, 4);
+#endif
+    ha = __hmul2(ha, sc2);
+    hb = __hmul2(hb, sc2);
+    uint32_t oa, ob;
+    __builtin_memcpy(&oa, &ha, 4);
+    __builtin_memcpy(&ob, &hb, 4);
+    return make_uint2(oa, ob);
+}
 
 // Packed Q4_0 matrix view in device memory.
 struct CudaPackedQ4ViewD {

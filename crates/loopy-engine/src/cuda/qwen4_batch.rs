@@ -4210,6 +4210,9 @@ impl BatchQwen4Engine {
         let mut total_gpu_ms = 0.0f64;
         let mut first_token = 0u32;
         let mut last_logits = None;
+        let h2d_done_ev = CudaEvent::new()?;
+        let mut h2d_pending = false;
+        let mut timing_open = false;
 
         let mut offset = 0usize;
         while offset < tokens.len() {
@@ -4248,6 +4251,10 @@ impl BatchQwen4Engine {
                 (0, 0, 0)
             };
 
+        if h2d_pending {
+                h2d_done_ev.synchronize()?;
+                h2d_pending = false;
+            }
             self.scratch.host_tok_ids.write_pod(chunk)?;
             self.scratch.tok_ids.upload_from_pinned_async(
                 &self.stream,
@@ -4304,6 +4311,10 @@ impl BatchQwen4Engine {
                 )?;
                 dev_buf.upload_from_pinned_async(&self.stream, host_buf, elems * 4)?;
             }
+            if !is_last_chunk {
+                h2d_done_ev.record(&self.stream)?;
+                h2d_pending = true;
+            }
 
             let attn_splits = if chunk_len <= 16 && end_pos > 256 {
                 Self::attn_splits_for_toks(chunk_len, self.batch_bucket_for_pos(end_pos))
@@ -4311,7 +4322,10 @@ impl BatchQwen4Engine {
                 1
             };
 
-            self.scratch.ev_start.record(&self.stream)?;
+            if !timing_open {
+                self.scratch.ev_start.record(&self.stream)?;
+                timing_open = true;
+            }
             self.encode_layers_with_mode(
                 chunk_len as u32,
                 Some((slot, abs_pos as u32)),
@@ -4433,27 +4447,36 @@ impl BatchQwen4Engine {
                 }
             }
 
-            self.scratch.ev_end.record(&self.stream)?;
-            self.stream.synchronize()?;
-            total_gpu_ms += CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
+            if is_last_chunk {
+                self.scratch.ev_end.record(&self.stream)?;
+                self.stream.synchronize()?;
+                total_gpu_ms +=
+                    CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
+                timing_open = false;
+                h2d_pending = false;
 
-            if is_last_chunk && run_head {
-                if gpu_sample.is_some() || matches!(sampling_mode, SamplingMode::Greedy) {
-                    first_token = self.scratch.host_out_tokens.read_pod::<u32>()?;
-                } else {
-                    let v = self
-                        .scratch
-                        .logits
-                        .as_ref()
-                        .unwrap()
-                        .read_f32(&self.stream, cfg.vocab_size)?;
-                    first_token = loopy_core::greedy_argmax(&v);
-                    last_logits = Some(v);
+                if run_head {
+                    if gpu_sample.is_some() || matches!(sampling_mode, SamplingMode::Greedy) {
+                        first_token = self.scratch.host_out_tokens.read_pod::<u32>()?;
+                    } else {
+                        let v = self
+                            .scratch
+                            .logits
+                            .as_ref()
+                            .unwrap()
+                            .read_f32(&self.stream, cfg.vocab_size)?;
+                        first_token = loopy_core::greedy_argmax(&v);
+                        last_logits = Some(v);
+                    }
                 }
             }
 
             // Populate Layer-40 MTP KV cache + slot_last_res_hc for pure-text chat prefills!
             if run_head && vision_spans.is_empty() && self.has_batch_mtp() && total_end <= 16_384 {
+                if h2d_pending {
+                    h2d_done_ev.synchronize()?;
+                    h2d_pending = false;
+                }
                 self.populate_mtp_from_single_chunk(slot, abs_pos, chunk)?;
             } else if let Some(bm) = self.batch_mtp.as_mut() {
                 bm.slot_ready[slot] = false;

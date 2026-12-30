@@ -39,6 +39,7 @@ pub enum CudaQuantType {
     Q2_K,
     Q3_K,
     NVFP4,
+    FP8,
 }
 
 impl CudaQuantType {
@@ -54,6 +55,7 @@ impl CudaQuantType {
             GgmlType::Q2_K => Ok(Self::Q2_K),
             GgmlType::Q3_K => Ok(Self::Q3_K),
             GgmlType::NVFP4 => Ok(Self::NVFP4),
+            GgmlType::F8_E4M3 => Ok(Self::FP8),
             _ => Err(CudaError::Unsupported(format!("GGML type {ty:?}"))),
         }
     }
@@ -70,6 +72,7 @@ impl CudaQuantType {
             Self::Q3_K => 7,
             Self::BF16 => 8,
             Self::NVFP4 => 9,
+            Self::FP8 => 10,
         }
     }
 
@@ -84,6 +87,7 @@ impl CudaQuantType {
             Self::Q2_K => (cols / 256) * 84,
             Self::Q3_K => (cols / 256) * 110,
             Self::NVFP4 => (cols / 64) * 36,
+            Self::FP8 => cols,
         }
     }
 }
@@ -1926,6 +1930,60 @@ impl CudaKernels {
     ) -> Result<()> {
         ffi::check_cuda(unsafe {
             ffi::loopy_cuda_f32_gemm(stream.raw(), w_f32, n_rows, n_cols, x, n_tok, out)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_gemm_packed(
+        &self,
+        stream: &CudaStream,
+        w_e4m3: u64,
+        w_scales: u64,
+        n_rows: u32,
+        n_cols: u32,
+        x: u64,
+        n_tok: u32,
+        out: u64,
+    ) -> Result<()> {
+        ffi::check_cuda(unsafe {
+            ffi::loopy_cuda_fp8_gemm_packed(
+                stream.raw(),
+                w_e4m3,
+                w_scales,
+                n_rows,
+                n_cols,
+                x,
+                n_tok,
+                out,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_gemm_packed(
+        &self,
+        stream: &CudaStream,
+        w_qs: u64,
+        w_scales: u64,
+        w_tensor_scale: u64,
+        n_rows: u32,
+        n_cols: u32,
+        x: u64,
+        n_tok: u32,
+        out: u64,
+    ) -> Result<()> {
+        ffi::check_cuda(unsafe {
+            ffi::loopy_cuda_nvfp4_gemm_packed(
+                stream.raw(),
+                w_qs,
+                w_scales,
+                w_tensor_scale,
+                n_rows,
+                n_cols,
+                x,
+                n_tok,
+                out,
+            )
         })
     }
 

@@ -49,6 +49,15 @@ pub struct CudaPackedNvfp4Parts {
     pub byte_size: usize,
 }
 
+#[derive(Clone)]
+pub struct CudaPackedFp8Parts {
+    pub qs: CudaBufferView,
+    pub scales: Option<CudaBufferView>,
+    pub n_rows: usize,
+    pub n_cols: usize,
+    pub byte_size: usize,
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Clone)]
 pub enum Qwen4MatrixWeight {
@@ -57,6 +66,7 @@ pub enum Qwen4MatrixWeight {
     Q6_K(CudaPackedQ6KParts),
     Q4_0(CudaPackedQ4Parts),
     NVFP4(CudaPackedNvfp4Parts),
+    FP8(CudaPackedFp8Parts),
     BF16 {
         view: CudaBufferView,
         n_rows: usize,
@@ -86,6 +96,7 @@ impl Qwen4MatrixWeight {
             Self::Q6_K(p) => p.n_rows,
             Self::Q4_0(p) => p.n_rows,
             Self::NVFP4(p) => p.n_rows,
+            Self::FP8(p) => p.n_rows,
             Self::BF16 { n_rows, .. } | Self::F32 { n_rows, .. } | Self::Raw { n_rows, .. } => {
                 *n_rows
             }
@@ -99,6 +110,7 @@ impl Qwen4MatrixWeight {
             Self::Q6_K(p) => p.n_cols,
             Self::Q4_0(p) => p.n_cols,
             Self::NVFP4(p) => p.n_cols,
+            Self::FP8(p) => p.n_cols,
             Self::BF16 { n_cols, .. } | Self::F32 { n_cols, .. } | Self::Raw { n_cols, .. } => {
                 *n_cols
             }
@@ -112,6 +124,7 @@ impl Qwen4MatrixWeight {
             Self::Q6_K(p) => p.byte_size,
             Self::Q4_0(p) => p.byte_size,
             Self::NVFP4(p) => p.byte_size,
+            Self::FP8(p) => p.byte_size,
             Self::BF16 { byte_size, .. }
             | Self::F32 { byte_size, .. }
             | Self::Raw { byte_size, .. } => *byte_size,
@@ -125,6 +138,7 @@ impl Qwen4MatrixWeight {
             Self::Q6_K(_) => CudaQuantType::Q6_K,
             Self::Q4_0(_) => CudaQuantType::Q4_0,
             Self::NVFP4(_) => CudaQuantType::NVFP4,
+            Self::FP8(_) => CudaQuantType::FP8,
             Self::BF16 { .. } => CudaQuantType::BF16,
             Self::F32 { .. } => CudaQuantType::F32,
             Self::Raw { qtype, .. } => *qtype,
@@ -195,11 +209,27 @@ impl Qwen4MatrixWeight {
                 n_tok,
                 out,
             )?,
-            Self::NVFP4(_) => {
-                return Err(EngineError::Unsupported(
-                    "NVFP4 dense encode_gemm not wired (used via routed MoE)".into(),
-                ));
-            }
+            Self::NVFP4(p) => kernels.nvfp4_gemm_packed(
+                stream,
+                p.qs.dev_ptr(),
+                p.scales.dev_ptr(),
+                p.tensor_scales.as_ref().map_or(0, CudaBufferView::dev_ptr),
+                p.n_rows as u32,
+                p.n_cols as u32,
+                x,
+                n_tok,
+                out,
+            )?,
+            Self::FP8(p) => kernels.fp8_gemm_packed(
+                stream,
+                p.qs.dev_ptr(),
+                p.scales.as_ref().map_or(0, CudaBufferView::dev_ptr),
+                p.n_rows as u32,
+                p.n_cols as u32,
+                x,
+                n_tok,
+                out,
+            )?,
             Self::F32 {
                 view,
                 n_rows,
@@ -298,8 +328,15 @@ impl Qwen4MatrixWeight {
                 p2: p.tensor_scales.as_ref().map_or(0, CudaBufferView::dev_ptr),
                 p3: p.rows_per_exp as u64,
             }),
+            Self::FP8(p) => Ok(CudaQwen4MoeWeightView {
+                qtype: CudaQuantType::FP8,
+                p0: p.qs.dev_ptr(),
+                p1: p.scales.as_ref().map_or(0, CudaBufferView::dev_ptr),
+                p2: 0,
+                p3: 0,
+            }),
             other => Err(EngineError::Unsupported(format!(
-                "Qwen4 routed MoE experts require Q4_K/Q6_K/Q8_0/Q4_0/BF16/NVFP4, got {:?}",
+                "Qwen4 routed MoE experts require Q4_K/Q6_K/Q8_0/Q4_0/BF16/NVFP4/FP8, got {:?}",
                 other.qtype()
             ))),
         }
@@ -310,6 +347,14 @@ impl Qwen4MatrixWeight {
             Self::Q8_0(p) => Some((CudaQuantType::Q8_0, p.qs.dev_ptr(), p.scales.dev_ptr())),
             Self::Q4_0(p) => Some((CudaQuantType::Q4_0, p.qs.dev_ptr(), p.scales.dev_ptr())),
             Self::BF16 { view, .. } => Some((CudaQuantType::BF16, view.dev_ptr(), 0)),
+            Self::FP8(p) => Some((
+                CudaQuantType::FP8,
+                p.qs.dev_ptr(),
+                p.scales.as_ref().map_or(0, CudaBufferView::dev_ptr),
+            )),
+            Self::NVFP4(p) if p.tensor_scales.is_none() => {
+                Some((CudaQuantType::NVFP4, p.qs.dev_ptr(), p.scales.dev_ptr()))
+            }
             _ => None,
         }
     }
@@ -638,6 +683,74 @@ impl Qwen4Uploader {
             )));
         }
         let raw = gguf.tensor_data(info);
+        if info.ggml_type == GgmlType::F8_E4M3 {
+            if expected_cols % 16 != 0 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "FP8 tensor '{name}' n_cols={expected_cols} must be a multiple of 16"
+                )));
+            }
+            let qs_view = self.upload_bytes(raw, name)?;
+            let scale_name = name
+                .strip_suffix(".weight")
+                .map(|stem| format!("{stem}.scale"));
+            let scales = if let Some(ref sn) = scale_name {
+                if gguf.tensor(sn).is_some() {
+                    if expected_cols % 64 != 0 {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "block-64 FP8 tensor '{name}' n_cols={expected_cols} must be a multiple of 64"
+                        )));
+                    }
+                    let expected_sc = expected_rows * (expected_cols / 64);
+                    let s_info = gguf.require_tensor(sn)?;
+                    if s_info.n_elements() != expected_sc {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "tensor '{sn}' element count {} != expected {expected_sc}",
+                            s_info.n_elements()
+                        )));
+                    }
+                    let f32s = gguf.dequantize_tensor(sn)?;
+                    Some(self.upload_f32_slice(&f32s, sn)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let sc_bytes = scales.as_ref().map_or(0, |v| v.len);
+            self.evict_tensor_pages(gguf, raw);
+            return Ok(Qwen4MatrixWeight::FP8(CudaPackedFp8Parts {
+                qs: qs_view,
+                scales,
+                n_rows: expected_rows,
+                n_cols: expected_cols,
+                byte_size: raw.len() + sc_bytes,
+            }));
+        }
+        if info.ggml_type == GgmlType::NVFP4 {
+            let scale_name = name
+                .strip_suffix(".weight")
+                .map(|stem| format!("{stem}.scale"));
+            let tensor_scales = if let Some(ref sn) = scale_name {
+                if gguf.tensor(sn).is_some() {
+                    let f32s = gguf.dequantize_tensor(sn)?;
+                    Some(self.upload_f32_slice(&f32s, sn)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mat = self.upload_nvfp4_moe_rows(
+                raw,
+                expected_rows,
+                expected_cols,
+                expected_rows,
+                tensor_scales,
+                name,
+            )?;
+            self.evict_tensor_pages(gguf, raw);
+            return Ok(mat);
+        }
         let mat = self.upload_matrix_rows(info.ggml_type, raw, expected_rows, expected_cols, name)?;
         self.evict_tensor_pages(gguf, raw);
         Ok(mat)

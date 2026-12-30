@@ -10271,6 +10271,12 @@ impl CudaQwen4Engine {
             self.mtp_kv_len = start_offset;
         }
 
+        let h2d_done_ev = CudaEvent::new()?;
+        let mtp_h2d_done_ev = CudaEvent::new()?;
+        let mut h2d_pending = false;
+        let mut mtp_h2d_pending = false;
+        let mut timing_open = false;
+
         let mut offset = start_offset;
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(chunk_cap);
@@ -10312,6 +10318,10 @@ impl CudaQwen4Engine {
                 (0, 0, 0)
             };
 
+            if h2d_pending {
+                h2d_done_ev.synchronize()?;
+                h2d_pending = false;
+            }
             self.scratch.host_tok_ids.write_pod(chunk)?;
             self.scratch.tok_ids.upload_from_pinned_async(
                 &self.stream,
@@ -10319,8 +10329,15 @@ impl CudaQwen4Engine {
                 chunk_len * 4,
             )?;
             self.upload_ple_for_range(offset, chunk_len)?;
+            if !is_last_chunk {
+                h2d_done_ev.record(&self.stream)?;
+                h2d_pending = true;
+            }
 
-            self.scratch.ev_start.record(&self.stream)?;
+            if !timing_open {
+                self.scratch.ev_start.record(&self.stream)?;
+                timing_open = true;
+            }
 
             self.encode_trunk_layers_inner(
                 chunk_len as u32,
@@ -10410,6 +10427,9 @@ impl CudaQwen4Engine {
                 self.scratch.ev_end.record(&self.stream)?;
                 self.stream.synchronize()?;
                 total_gpu_ms += CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
+                timing_open = false;
+                h2d_pending = false;
+                mtp_h2d_pending = false;
 
                 match sampling {
                     SamplingMode::Greedy => {
@@ -10435,6 +10455,10 @@ impl CudaQwen4Engine {
                     chunk_len
                 };
                 if n_pairs > 0 {
+                    if mtp_h2d_pending {
+                        mtp_h2d_done_ev.synchronize()?;
+                        mtp_h2d_pending = false;
+                    }
                     let next_toks = &tokens[offset + 1..offset + 1 + n_pairs];
                     let mtp_toks_dev = self.scratch.mtp_tok_ids.as_ref().unwrap();
                     let host_mtp = self.scratch.host_mtp_tok_ids.as_mut().unwrap();
@@ -10444,6 +10468,10 @@ impl CudaQwen4Engine {
                         host_mtp,
                         n_pairs * 4,
                     )?;
+                    if !is_last_chunk {
+                        mtp_h2d_done_ev.record(&self.stream)?;
+                        mtp_h2d_pending = true;
+                    }
                     let mtp_end_pos = offset + n_pairs - 1;
                     let mtp_sparse = kpool > 0 && (mtp_end_pos + 1) > dense_limit;
                     let (mtp_mb, mtp_sp, mtp_tp) = if mtp_sparse {
@@ -10465,8 +10493,9 @@ impl CudaQwen4Engine {
                     };
                     let h_saved_ptr = self.scratch.mtp_h_saved.as_ref().unwrap().dev_ptr();
                     let mtp_tok_ptr = self.scratch.mtp_tok_ids.as_ref().unwrap().dev_ptr();
-                    if is_last_chunk {
+                    if is_last_chunk && !timing_open {
                         self.scratch.ev_start.record(&self.stream)?;
+                        timing_open = true;
                     }
                     if mtp_kv_refresh_enabled() {
                         self.encode_mtp_kv_refresh_vision(
@@ -10496,22 +10525,15 @@ impl CudaQwen4Engine {
                             vision_spans,
                         )?;
                     }
-                    self.scratch.ev_end.record(&self.stream)?;
-                    self.stream.synchronize()?;
-                    total_gpu_ms +=
-                        CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
+                    if is_last_chunk && timing_open {
+                        self.scratch.ev_end.record(&self.stream)?;
+                        self.stream.synchronize()?;
+                        total_gpu_ms +=
+                            CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
+                        timing_open = false;
+                    }
                     self.mtp_kv_len = offset + n_pairs;
-                } else if !is_last_chunk {
-                    self.scratch.ev_end.record(&self.stream)?;
-                    self.stream.synchronize()?;
-                    total_gpu_ms +=
-                        CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
                 }
-            } else if !is_last_chunk {
-                self.scratch.ev_end.record(&self.stream)?;
-                self.stream.synchronize()?;
-                total_gpu_ms +=
-                    CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
             }
 
             offset += chunk_len;

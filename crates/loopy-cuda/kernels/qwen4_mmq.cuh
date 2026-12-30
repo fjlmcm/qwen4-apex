@@ -175,6 +175,21 @@ __device__ __forceinline__ void dequant_chunk_lane(
             unpack_scaled(q.y & 0xFFu), unpack_scaled((q.y >> 8) & 0xFFu),
             unpack_scaled((q.y >> 16) & 0xFFu), unpack_scaled((q.y >> 24) & 0xFFu)
         );
+    } else if (w.qtype == LOOPY_QTYPE_FP8) {
+        const size_t u4_per_row = n_cols >> 4;
+        const size_t src_u4 = row_g * u4_per_row + static_cast<size_t>(kb) * 16u + lane16;
+        const uint4 q = __ldg(&reinterpret_cast<const uint4*>(w.p0)[src_u4]);
+        const float sc = (w.p1 != nullptr)
+            ? __ldg(&reinterpret_cast<const float*>(w.p1)[src_u4 >> 2])
+            : 1.0f;
+        const __half2 sc2 = __floats2half2_rn(sc, sc);
+        const uint2 a = loopy_unpack_e4m3x4_h2u2(q.x, sc2);
+        const uint2 b = loopy_unpack_e4m3x4_h2u2(q.y, sc2);
+        const uint2 cv = loopy_unpack_e4m3x4_h2u2(q.z, sc2);
+        const uint2 e = loopy_unpack_e4m3x4_h2u2(q.w, sc2);
+        const uint32_t e0 = lane16 * 16u;
+        *reinterpret_cast<uint4*>(dst + e0)      = make_uint4(a.x, a.y, b.x, b.y);
+        *reinterpret_cast<uint4*>(dst + e0 + 8u) = make_uint4(cv.x, cv.y, e.x, e.y);
     }
 }
 
@@ -578,8 +593,16 @@ __global__ void __launch_bounds__(THREADS) qwen4_mmq_kernel(
             const uint32_t t = idx / BM;
             const uint32_t gr = r0 + r;
             if (t < tc && gr < n_rows) {
-                const int32_t slot = plan->pair_slot_idx[p_begin + static_cast<int32_t>(t)];
-                out_f32[static_cast<size_t>(slot) * n_rows + gr] = Cs[r * LDC + t];
+                const int32_t p_idx = p_begin + static_cast<int32_t>(t);
+                if (ldo != 0u) {
+                    const int32_t tok = plan->pair_token_idx[p_idx];
+                    if (tok >= 0) {
+                        atomicAdd(&out_f32[static_cast<size_t>(tok) * n_rows + gr], plan->pair_weights[p_idx] * Cs[r * LDC + t]);
+                    }
+                } else {
+                    const int32_t slot = plan->pair_slot_idx[p_idx];
+                    out_f32[static_cast<size_t>(slot) * n_rows + gr] = Cs[r * LDC + t];
+                }
             }
         }
     }
@@ -674,7 +697,7 @@ inline bool launch(
 
 inline bool host_qtype_supported(int qt) {
     return qt == LOOPY_QTYPE_Q4_K || qt == LOOPY_QTYPE_Q6_K || qt == LOOPY_QTYPE_Q8_0
-        || qt == LOOPY_QTYPE_Q4_0 || qt == LOOPY_QTYPE_NVFP4;
+        || qt == LOOPY_QTYPE_Q4_0 || qt == LOOPY_QTYPE_NVFP4 || qt == LOOPY_QTYPE_FP8;
 }
 
 // out[t, r] = W[r, :] . x_f16[t, :] for quantized W. Returns false if this shape/type is unsupported.
@@ -911,7 +934,7 @@ inline bool moe(
     cudaStream_t stream, const Qwen4MoePlan* plan, uint32_t n_pairs_upper, uint32_t n_experts,
     uint32_t d, uint32_t moe_ff, const __half* x_f16,
     const WDesc& gate, const WDesc& up, const WDesc& down,
-    __half* inter_f16, float* slot_out, uint2* moe_tiles = nullptr
+    __half* inter_f16, float* down_out, uint2* moe_tiles = nullptr, bool fuse_down = false
 ) {
     if (!host_qtype_supported(gate.qtype) || !host_qtype_supported(up.qtype) || !host_qtype_supported(down.qtype)) return false;
     if ((d % BK) != 0u || (moe_ff % BK) != 0u || (moe_ff % (BM / 2u)) != 0u || (d % BM) != 0u) return false;
@@ -919,6 +942,7 @@ inline bool moe(
     const uint32_t avg = (max_act > 0u) ? (n_pairs_upper / max_act) : 0u;
     const uint32_t gx_gu = moe_ff / (BM / 2u);
     const uint32_t gx_dn = d / BM;
+    const uint32_t dn_flag = fuse_down ? 1u : 0u;
 
     const int bmode = moe_bucket_mode();
     static const bool build_tiles = getenv("LOOPY_QWEN4_MMQ_TILES") == nullptr
@@ -935,9 +959,9 @@ inline bool moe(
         if (max64 > 0u && !launch<MODE_MOE_GU, 64, 2>(stream, dim3(gx_gu, max64), gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, t64)) return false;
         if (max32 > 0u && !launch<MODE_MOE_GU, 32, 2>(stream, dim3(gx_gu, max32), gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, t32)) return false;
         if (max16 > 0u && !launch<MODE_MOE_GU, 16, 4>(stream, dim3(gx_gu, max16), gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, t16)) return false;
-        if (max64 > 0u && !launch<MODE_MOE_DOWN, 64, 2>(stream, dim3(gx_dn, max64), down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, t64)) return false;
-        if (max32 > 0u && !launch<MODE_MOE_DOWN, 32, 2>(stream, dim3(gx_dn, max32), down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, t32)) return false;
-        if (max16 > 0u && !launch<MODE_MOE_DOWN, 16, 4>(stream, dim3(gx_dn, max16), down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, t16)) return false;
+        if (max64 > 0u && !launch<MODE_MOE_DOWN, 64, 2>(stream, dim3(gx_dn, max64), down, down, d, moe_ff, inter_f16, 0, dn_flag, plan, down_out, nullptr, t64)) return false;
+        if (max32 > 0u && !launch<MODE_MOE_DOWN, 32, 2>(stream, dim3(gx_dn, max32), down, down, d, moe_ff, inter_f16, 0, dn_flag, plan, down_out, nullptr, t32)) return false;
+        if (max16 > 0u && !launch<MODE_MOE_DOWN, 16, 4>(stream, dim3(gx_dn, max16), down, down, d, moe_ff, inter_f16, 0, dn_flag, plan, down_out, nullptr, t16)) return false;
         return true;
     }
 
@@ -954,18 +978,18 @@ inline bool moe(
     const dim3 g_dn(gx_dn, gy);
     if (bn == 16u) {
         return launch<MODE_MOE_GU, 16, 4>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
-            && launch<MODE_MOE_DOWN, 16, 4>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
+            && launch<MODE_MOE_DOWN, 16, 4>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, dn_flag, plan, down_out, nullptr, moe_tiles);
     }
     if (bn == 32u) {
         return launch<MODE_MOE_GU, 32, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
-            && launch<MODE_MOE_DOWN, 32, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
+            && launch<MODE_MOE_DOWN, 32, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, dn_flag, plan, down_out, nullptr, moe_tiles);
     }
     if (bn == 96u) {
         return launch<MODE_MOE_GU, 96, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
-            && launch<MODE_MOE_DOWN, 96, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
+            && launch<MODE_MOE_DOWN, 96, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, dn_flag, plan, down_out, nullptr, moe_tiles);
     }
     return launch<MODE_MOE_GU, 64, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
-        && launch<MODE_MOE_DOWN, 64, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
+        && launch<MODE_MOE_DOWN, 64, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, dn_flag, plan, down_out, nullptr, moe_tiles);
 }
 
 // LOOPY_QWEN4_MMQ: a bitmask (1 = dense, 2 = MoE, 4 = shared expert). When unset, all three

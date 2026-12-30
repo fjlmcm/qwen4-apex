@@ -552,6 +552,14 @@ extern "C" {
     pub fn loopy_cuda_f32_gemm(
         stream: u64, w_f32: u64, n_rows: u32, n_cols: u32, x: u64, n_tok: u32, out: u64,
     ) -> i32;
+    pub fn loopy_cuda_fp8_gemm_packed(
+        stream: u64, w_e4m3: u64, w_scales: u64, n_rows: u32, n_cols: u32,
+        x: u64, n_tok: u32, out: u64,
+    ) -> i32;
+    pub fn loopy_cuda_nvfp4_gemm_packed(
+        stream: u64, w_qs: u64, w_scales: u64, w_tensor_scale: u64,
+        n_rows: u32, n_cols: u32, x: u64, n_tok: u32, out: u64,
+    ) -> i32;
     pub fn loopy_cuda_qwen4_moe_routed_forward(
         stream: u64, topk_experts: u64, topk_weights: u64,
         n_tok: u32, top_k: u32, n_experts: u32, d: u32, moe_ff: u32,

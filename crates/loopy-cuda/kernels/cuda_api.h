@@ -357,6 +357,14 @@ int32_t loopy_cuda_f32_gemm(
     uint64_t stream, uint64_t w_f32, uint32_t n_rows, uint32_t n_cols,
     uint64_t x, uint32_t n_tok, uint64_t out
 );
+int32_t loopy_cuda_fp8_gemm_packed(
+    uint64_t stream, uint64_t w_e4m3, uint64_t w_scales, uint32_t n_rows, uint32_t n_cols,
+    uint64_t x, uint32_t n_tok, uint64_t out
+);
+int32_t loopy_cuda_nvfp4_gemm_packed(
+    uint64_t stream, uint64_t w_qs, uint64_t w_scales, uint64_t w_tensor_scale,
+    uint32_t n_rows, uint32_t n_cols, uint64_t x, uint32_t n_tok, uint64_t out
+);
 int32_t loopy_cuda_qwen4_moe_routed_forward(
     uint64_t stream, uint64_t topk_experts, uint64_t topk_weights,
     uint32_t n_tok, uint32_t top_k, uint32_t n_experts, uint32_t d, uint32_t moe_ff,

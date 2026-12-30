@@ -13063,6 +13063,35 @@ __device__ __forceinline__ float qwen4_moe_dot_row_warp_px(
             const size_t exp_id = (rpe > 0u) ? (row_idx / rpe) : 0u;
             acc *= __ldg(&reinterpret_cast<const float*>(p2)[exp_id]);
         }
+    } else if (qtype == LOOPY_QTYPE_FP8) {
+        const uint32_t n_u4 = cols >> 4;
+        const uint32_t n_blk64 = cols >> 6;
+        const uint4* r_qs = reinterpret_cast<const uint4*>(p0) + row_idx * n_u4;
+        const float* r_sc = (p1 != nullptr) ? (reinterpret_cast<const float*>(p1) + row_idx * n_blk64) : nullptr;
+        const float4* xs4 = reinterpret_cast<const float4*>(xs);
+        const __half2 one2 = __floats2half2_rn(1.0f, 1.0f);
+        for (uint32_t j = lane; j < n_u4; j += 32u) {
+            const uint4 q = __ldg(&r_qs[j]);
+            const float sc = (r_sc != nullptr) ? __ldg(&r_sc[j >> 2]) : 1.0f;
+            const uint2 a01 = loopy_unpack_e4m3x4_h2u2(q.x, one2);
+            const uint2 a23 = loopy_unpack_e4m3x4_h2u2(q.y, one2);
+            const uint2 b01 = loopy_unpack_e4m3x4_h2u2(q.z, one2);
+            const uint2 b23 = loopy_unpack_e4m3x4_h2u2(q.w, one2);
+            Half2U32 h0, h1, h2, h3, h4, h5, h6, h7;
+            h0.u32 = a01.x; h1.u32 = a01.y; h2.u32 = a23.x; h3.u32 = a23.y;
+            h4.u32 = b01.x; h5.u32 = b01.y; h6.u32 = b23.x; h7.u32 = b23.y;
+            const float2 f0 = __half22float2(h0.h2), f1 = __half22float2(h1.h2);
+            const float2 f2 = __half22float2(h2.h2), f3 = __half22float2(h3.h2);
+            const float2 f4 = __half22float2(h4.h2), f5 = __half22float2(h5.h2);
+            const float2 f6 = __half22float2(h6.h2), f7 = __half22float2(h7.h2);
+            const float4 x0 = xs4[j * 4u + 0u], x1 = xs4[j * 4u + 1u];
+            const float4 x2 = xs4[j * 4u + 2u], x3 = xs4[j * 4u + 3u];
+            const float s0 = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, f1.y * x0.w)));
+            const float s1 = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, f3.y * x1.w)));
+            const float s2 = fmaf(f4.x, x2.x, fmaf(f4.y, x2.y, fmaf(f5.x, x2.z, f5.y * x2.w)));
+            const float s3 = fmaf(f6.x, x3.x, fmaf(f6.y, x3.y, fmaf(f7.x, x3.z, f7.y * x3.w)));
+            acc = fmaf(sc, (s0 + s1) + (s2 + s3), acc);
+        }
     }
     return warp_reduce_sum(acc);
 }
@@ -13200,6 +13229,26 @@ __device__ __forceinline__ float qwen4_moe_dot_row_warp_h2(
             const size_t rpe = static_cast<size_t>(reinterpret_cast<uintptr_t>(p3));
             const size_t exp_id = (rpe > 0u) ? (row_idx / rpe) : 0u;
             acc *= __ldg(&reinterpret_cast<const float*>(p2)[exp_id]);
+        }
+    } else if (qtype == LOOPY_QTYPE_FP8) {
+        const uint32_t n_u4 = cols >> 4;
+        const uint32_t n_blk64 = cols >> 6;
+        const uint4* r_qs = reinterpret_cast<const uint4*>(p0) + row_idx * n_u4;
+        const float* r_sc = (p1 != nullptr) ? (reinterpret_cast<const float*>(p1) + row_idx * n_blk64) : nullptr;
+        const __half2 one2 = __floats2half2_rn(1.0f, 1.0f);
+        for (uint32_t j = lane; j < n_u4; j += 32u) {
+            const uint4 q = __ldg(&r_qs[j]);
+            const float sc = (r_sc != nullptr) ? __ldg(&r_sc[j >> 2]) : 1.0f;
+            const uint2 a01 = loopy_unpack_e4m3x4_h2u2(q.x, one2);
+            const uint2 a23 = loopy_unpack_e4m3x4_h2u2(q.y, one2);
+            const uint2 b01 = loopy_unpack_e4m3x4_h2u2(q.z, one2);
+            const uint2 b23 = loopy_unpack_e4m3x4_h2u2(q.w, one2);
+            Half2U32 h0, h1, h2, h3, h4, h5, h6, h7;
+            h0.u32 = a01.x; h1.u32 = a01.y; h2.u32 = a23.x; h3.u32 = a23.y;
+            h4.u32 = b01.x; h5.u32 = b01.y; h6.u32 = b23.x; h7.u32 = b23.y;
+            const float p = qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, x_u4[j * 2u])
+                          + qwen4_dot_h2x4_u4(h4.h2, h5.h2, h6.h2, h7.h2, x_u4[j * 2u + 1u]);
+            acc = fmaf(sc, p, acc);
         }
     }
     return warp_reduce_sum(acc);
@@ -13419,6 +13468,32 @@ __device__ __forceinline__ void qwen4_moe_accum_row_ktile_warp_h2(
                 const float p = qwen4_dot_h2x4_u4(w0, w1, w2, w3, sm_u4[ti * tu4 + b0])
                               + qwen4_dot_h2x4_u4(w4, w5, w6, w7, sm_u4[ti * tu4 + b0 + 1u]);
                 a[ti] = fmaf(d_sub, p, a[ti]);
+            }
+        }
+    } else if (qtype == LOOPY_QTYPE_FP8) {
+        const uint32_t nu4_tot = total_cols >> 4;
+        const uint32_t u4_off = k_off >> 4;
+        const uint32_t tu4_tile = tile_cols >> 4;
+        const uint4* r_qs = reinterpret_cast<const uint4*>(p0) + row_idx * nu4_tot + u4_off;
+        const float* r_sc = (p1 != nullptr)
+            ? (reinterpret_cast<const float*>(p1) + row_idx * (total_cols >> 6) + (k_off >> 6))
+            : nullptr;
+        const __half2 one2 = __floats2half2_rn(1.0f, 1.0f);
+        for (uint32_t j = lane; j < tu4_tile; j += 32u) {
+            const uint4 q = __ldg(&r_qs[j]);
+            const float sc = (r_sc != nullptr) ? __ldg(&r_sc[j >> 2]) : 1.0f;
+            const uint2 a01 = loopy_unpack_e4m3x4_h2u2(q.x, one2);
+            const uint2 a23 = loopy_unpack_e4m3x4_h2u2(q.y, one2);
+            const uint2 b01 = loopy_unpack_e4m3x4_h2u2(q.z, one2);
+            const uint2 b23 = loopy_unpack_e4m3x4_h2u2(q.w, one2);
+            Half2U32 h0, h1, h2, h3, h4, h5, h6, h7;
+            h0.u32 = a01.x; h1.u32 = a01.y; h2.u32 = a23.x; h3.u32 = a23.y;
+            h4.u32 = b01.x; h5.u32 = b01.y; h6.u32 = b23.x; h7.u32 = b23.y;
+            const uint32_t b0 = j * 2u;
+            for (uint32_t ti = 0u; ti < tc; ++ti) {
+                const float p = qwen4_dot_h2x4_u4(h0.h2, h1.h2, h2.h2, h3.h2, sm_u4[ti * tu4 + b0])
+                              + qwen4_dot_h2x4_u4(h4.h2, h5.h2, h6.h2, h7.h2, sm_u4[ti * tu4 + b0 + 1u]);
+                a[ti] = fmaf(sc, p, a[ti]);
             }
         }
     }
@@ -18021,7 +18096,36 @@ bool qwen4_try_dense_cublas_prefill(
         ) == CUBLAS_STATUS_SUCCESS;
     }
 
-    if (qtype == LOOPY_QTYPE_Q8_0) qwen4_dense_q8_0_check(stream, p0, p1, n_rows, n_cols, x, n_tok);
+    if (qtype == LOOPY_QTYPE_FP8) {
+        if (qwen4_mmq_fp8::hardware_enabled() && n_tok >= 16u && (n_cols % 64u) == 0u
+            && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            Qwen4StreamCublasGuard guard(stream, qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols), false);
+            if (guard && qwen4_mmq_fp8::dense_fp8(stream, p0, p1, n_rows, n_cols, x, n_tok, out, guard.scratch)) {
+                return true;
+            }
+        }
+    }
+
+    if (qtype == LOOPY_QTYPE_NVFP4) {
+        if (qwen4_mmq_nvfp4::hardware_enabled() && n_tok >= 16u && (n_cols % 64u) == 0u
+            && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            Qwen4StreamCublasGuard guard(stream, qwen4_mmq_nvfp4::w4a8_dense_scratch_bytes(n_tok, n_cols), false);
+            if (guard && qwen4_mmq_nvfp4::dense_w4a8(stream, p0, p1, p2, n_rows, n_cols, x, n_tok, out, guard.scratch)) {
+                return true;
+            }
+        }
+    }
+
+    if (qtype == LOOPY_QTYPE_Q8_0) {
+        qwen4_dense_q8_0_check(stream, p0, p1, n_rows, n_cols, x, n_tok);
+        if (qwen4_mmq_fp8::q8_fp8_tc_enabled() && n_tok >= 32u && (n_cols % 64u) == 0u
+            && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            Qwen4StreamCublasGuard guard(stream, qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols), false);
+            if (guard && qwen4_mmq_fp8::dense_q8_0(stream, p0, p1, n_rows, n_cols, x, n_tok, out, guard.scratch)) {
+                return true;
+            }
+        }
+    }
 
     if (qwen4_mmq::enabled(1) && qwen4_mmq_x16::enabled() && qwen4_mmq_x16::supported(qtype, n_cols)
         && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
@@ -18414,6 +18518,13 @@ bool qwen4_try_moe_mmq_prefill(
     const size_t inter_bytes = qwen4_align256(static_cast<size_t>(n_pairs) * moe_ff * sizeof(__half));
     const size_t tiles_bytes = qwen4_mmq::moe_tiles_bytes(n_pairs, n_experts);
 
+    static const bool check = getenv("LOOPY_QWEN4_MMQ_CHECK") != nullptr;
+    static const bool fused_down_on = [] {
+        const char* v = getenv("LOOPY_QWEN4_MOE_FUSED_DOWN");
+        return v == nullptr || v[0] != '0';
+    }();
+    const bool fuse_down = fused_down_on && !check && (n_tok > 16u);
+
     {
     Qwen4StreamCublasGuard guard(stream, x_f16_bytes + inter_bytes + tiles_bytes, false);
     if (!guard) return false;
@@ -18430,16 +18541,21 @@ bool qwen4_try_moe_mmq_prefill(
     qwen4_cast_f32_to_f16_kernel<<<static_cast<uint32_t>((x_vec4 + 255u) / 256u), 256, 0, stream>>>(
         x, x_f16, x_elems
     );
-    if (!qwen4_mmq::moe(stream, plan, n_pairs, n_experts, d, moe_ff, x_f16, wg, wu, wd, inter_f16, slot_out, moe_tiles)) {
+    if (fuse_down) {
+        cudaMemsetAsync(moe_out, 0, static_cast<size_t>(n_tok) * d * sizeof(float), stream);
+    }
+    if (!qwen4_mmq::moe(
+            stream, plan, n_pairs, n_experts, d, moe_ff, x_f16, wg, wu, wd,
+            inter_f16, fuse_down ? moe_out : slot_out, moe_tiles, fuse_down)) {
         return false;
     }
-    const uint32_t gx = (d / 4u + 255u) / 256u;
-    qwen4_moe_scatter_reduce_kernel<<<dim3(gx, n_tok), 256, 0, stream>>>(
-        topk_experts, topk_weights, slot_out, n_tok, top_k, n_experts, d, moe_out
-    );
+    if (!fuse_down) {
+        const uint32_t gx = (d / 4u + 255u) / 256u;
+        qwen4_moe_scatter_reduce_kernel<<<dim3(gx, n_tok), 256, 0, stream>>>(
+            topk_experts, topk_weights, slot_out, n_tok, top_k, n_experts, d, moe_out
+        );
     }
-
-    static const bool check = getenv("LOOPY_QWEN4_MMQ_CHECK") != nullptr;
+    }
     if (check) {
         const size_t n = static_cast<size_t>(n_tok) * d;
         std::vector<float> a(n), b(n);
@@ -18536,13 +18652,25 @@ bool qwen4_try_moe_mmq_graph_safe(
     qwen4_cast_f32_to_f16_kernel<<<static_cast<uint32_t>((x_vec4 + 255u) / 256u), 256, 0, stream>>>(
         x, x_f16, x_elems
     );
-    if (!qwen4_mmq::moe(stream, plan, n_pairs, n_experts, d, moe_ff, x_f16, wg, wu, wd, inter_f16, slot_out, moe_tiles)) {
+    static const bool fused_down_gs = [] {
+        const char* v = getenv("LOOPY_QWEN4_MOE_FUSED_DOWN");
+        return v == nullptr || v[0] != '0';
+    }();
+    const bool fuse_down = fused_down_gs && (n_tok > 16u);
+    if (fuse_down) {
+        cudaMemsetAsync(moe_out, 0, static_cast<size_t>(n_tok) * d * sizeof(float), stream);
+    }
+    if (!qwen4_mmq::moe(
+            stream, plan, n_pairs, n_experts, d, moe_ff, x_f16, wg, wu, wd,
+            inter_f16, fuse_down ? moe_out : slot_out, moe_tiles, fuse_down)) {
         return false;
     }
-    const uint32_t gx = (d / 4u + 255u) / 256u;
-    qwen4_moe_scatter_reduce_kernel<<<dim3(gx, n_tok), 256, 0, stream>>>(
-        topk_experts, topk_weights, slot_out, n_tok, top_k, n_experts, d, moe_out
-    );
+    if (!fuse_down) {
+        const uint32_t gx = (d / 4u + 255u) / 256u;
+        qwen4_moe_scatter_reduce_kernel<<<dim3(gx, n_tok), 256, 0, stream>>>(
+            topk_experts, topk_weights, slot_out, n_tok, top_k, n_experts, d, moe_out
+        );
+    }
     return true;
 }
 
@@ -18646,6 +18774,79 @@ bool qwen4_try_shexp_cublas_prefill(
     float* out_accum
 ) {
     const size_t M = n_tok;
+    // sm_120a 2-Term W4A8 (`mxf4nvf4`) Shared-Expert fast path for NVFP4 weights:
+    if (qtype == LOOPY_QTYPE_NVFP4 && qwen4_mmq_nvfp4::hardware_enabled()
+        && n_tok >= 16u && (d % 64u) == 0u && (shexp_ff % 64u) == 0u
+        && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u
+        && (reinterpret_cast<uintptr_t>(shexp_inter) & 15u) == 0u) {
+        const size_t tmp_b = qwen4_max_sz(qwen4_align256(M * 2u * shexp_ff * sizeof(float)),
+                                          qwen4_align256(M * d * sizeof(float)));
+        const size_t inter_b = qwen4_align256(M * shexp_ff * sizeof(__half));
+        const size_t act_b = qwen4_max_sz(qwen4_mmq_nvfp4::w4a8_dense_scratch_bytes(n_tok, d),
+                                          qwen4_mmq_nvfp4::w4a8_dense_scratch_bytes(n_tok, shexp_ff));
+        Qwen4StreamCublasGuard guard(stream, tmp_b + inter_b + act_b, false);
+        if (guard) {
+            uint8_t* base = reinterpret_cast<uint8_t*>(guard.scratch);
+            float* tmp = reinterpret_cast<float*>(base);
+            __half* inter_h = reinterpret_cast<__half*>(base + tmp_b);
+            void* act_s = base + tmp_b + inter_b;
+            if (qwen4_mmq_nvfp4::dense_w4a8(stream, g_p0, g_p1, nullptr, shexp_ff, d, x, n_tok, tmp, act_s, 2u * shexp_ff)
+                && qwen4_mmq_nvfp4::dense_w4a8(stream, u_p0, u_p1, nullptr, shexp_ff, d, x, n_tok, tmp + shexp_ff, act_s, 2u * shexp_ff)) {
+                const size_t n_inter = M * shexp_ff;
+                qwen4_shexp_prefill_fused_swiglu_kernel<<<static_cast<uint32_t>((n_inter + 255u) / 256u), 256, 0, stream>>>(
+                    tmp, n_tok, shexp_ff, shexp_inter, inter_h
+                );
+                if (qwen4_mmq_nvfp4::dense_w4a8(stream, d_p0, d_p1, nullptr, d, shexp_ff, shexp_inter, n_tok, tmp, act_s, d)) {
+                    qwen4_shexp_prefill_sigmoid_add_kernel<<<n_tok, 256, 0, stream>>>(
+                        x, gate_inp_shexp, tmp, d, n_tok, out_accum
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+
+    // sm_89+ FP8 (`mma.m16n8k32...e4m3`) Shared-Expert fast path for FP8, BF16, and opt-in Q8_0:
+    const bool use_shexp_fp8_tc = qwen4_mmq_fp8::hardware_enabled()
+        && (d % 64u) == 0u && (shexp_ff % 64u) == 0u
+        && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u
+        && (reinterpret_cast<uintptr_t>(shexp_inter) & 15u) == 0u
+        && ((qtype == LOOPY_QTYPE_FP8 && n_tok >= 16u)
+            || (qtype == LOOPY_QTYPE_BF16 && n_tok >= 32u)
+            || (qtype == LOOPY_QTYPE_Q8_0 && qwen4_mmq_fp8::q8_fp8_tc_enabled() && n_tok >= 32u));
+    if (use_shexp_fp8_tc) {
+        const size_t tmp_b = qwen4_max_sz(qwen4_align256(M * 2u * shexp_ff * sizeof(float)),
+                                          qwen4_align256(M * d * sizeof(float)));
+        const size_t inter_b = qwen4_align256(M * shexp_ff * sizeof(__half));
+        const size_t act_b = qwen4_max_sz(qwen4_mmq_fp8::scratch_bytes(n_tok, d),
+                                          qwen4_mmq_fp8::scratch_bytes(n_tok, shexp_ff));
+        Qwen4StreamCublasGuard guard(stream, tmp_b + inter_b + act_b, false);
+        if (guard) {
+            uint8_t* base = reinterpret_cast<uint8_t*>(guard.scratch);
+            float* tmp = reinterpret_cast<float*>(base);
+            __half* inter_h = reinterpret_cast<__half*>(base + tmp_b);
+            void* act_s = base + tmp_b + inter_b;
+            auto run_1 = [&](const void* p0, const void* p1, uint32_t rows, uint32_t cols, const float* xin, float* yout, uint32_t ldo) {
+                if (qtype == LOOPY_QTYPE_FP8) return qwen4_mmq_fp8::dense_fp8(stream, p0, p1, rows, cols, xin, n_tok, yout, act_s, ldo);
+                if (qtype == LOOPY_QTYPE_BF16) return qwen4_mmq_fp8::dense_bf16(stream, p0, rows, cols, xin, n_tok, yout, act_s, ldo);
+                return qwen4_mmq_fp8::dense_q8_0(stream, p0, p1, rows, cols, xin, n_tok, yout, act_s, ldo);
+            };
+            if (run_1(g_p0, g_p1, shexp_ff, d, x, tmp, 2u * shexp_ff)
+                && run_1(u_p0, u_p1, shexp_ff, d, x, tmp + shexp_ff, 2u * shexp_ff)) {
+                const size_t n_inter = M * shexp_ff;
+                qwen4_shexp_prefill_fused_swiglu_kernel<<<static_cast<uint32_t>((n_inter + 255u) / 256u), 256, 0, stream>>>(
+                    tmp, n_tok, shexp_ff, shexp_inter, inter_h
+                );
+                if (run_1(d_p0, d_p1, d, shexp_ff, shexp_inter, tmp, d)) {
+                    qwen4_shexp_prefill_sigmoid_add_kernel<<<n_tok, 256, 0, stream>>>(
+                        x, gate_inp_shexp, tmp, d, n_tok, out_accum
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+
     // Q8_0 shared expert: 16-bit activation tensor-core path (same as the dense projections).
     if (qwen4_mmq::enabled(4) && qwen4_mmq_x16::enabled() && qwen4_mmq_x16::supported(qtype, d)
         && qwen4_mmq_x16::supported(qtype, shexp_ff)
@@ -19624,6 +19825,153 @@ void launch_f32_gemm(
     qwen4_gemm_f32_ntok_kernel<<<dim3((n_rows + n_warps - 1u) / n_warps, n_tiles), n_warps * 32u, smem_bytes, stream>>>(
         w_f32, n_rows, n_cols, x, n_tok, out
     );
+}
+
+namespace {
+
+// Universal 1..16-token (and sm_80..86 fallback) FP16-SMEM tiled GEMM for FP8 & NVFP4 dense matrices.
+__global__ void qwen4_gemm_qtype_ktile_ntok_kernel(
+    int qtype,
+    const void* p0,
+    const void* p1,
+    const void* p2,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    const float* __restrict__ x,
+    uint32_t n_tok,
+    float* __restrict__ out
+) {
+    extern __shared__ float qwen4_smem_f32[];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t n_warps = blockDim.x >> 5;
+    const uint32_t r = blockIdx.x * n_warps + warp;
+    const uint32_t t_base = blockIdx.y * 8u;
+    if (t_base >= n_tok) return;
+    const uint32_t tc = min(8u, n_tok - t_base);
+
+    const uint32_t c4 = n_cols >> 2;
+    const float4* x_base4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t_base) * n_cols);
+    uint2* sm2 = reinterpret_cast<uint2*>(qwen4_smem_f32);
+    float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (uint32_t k_off = 0u; k_off < n_cols; k_off += QWEN4_KTILE_FLOATS) {
+        const uint32_t tile_cols = min(QWEN4_KTILE_FLOATS, n_cols - k_off);
+        const uint32_t tf4 = tile_cols >> 2;
+        qwen4_load_ktile_h2_cta(x_base4, c4, k_off >> 2, tf4, tc, sm2);
+        __syncthreads();
+        if (r < n_rows) {
+            qwen4_moe_accum_row_ktile_warp_h2(
+                qtype, p0, p1, p2, reinterpret_cast<const void*>(static_cast<uintptr_t>(n_rows)),
+                r, n_cols, k_off, tile_cols, sm2, tc, lane, a
+            );
+        }
+        __syncthreads();
+    }
+
+    if (r < n_rows) {
+        for (uint32_t ti = 0u; ti < tc; ++ti) {
+            a[ti] = warp_reduce_sum(a[ti]);
+        }
+        if (lane == 0u) {
+            for (uint32_t ti = 0u; ti < tc; ++ti) {
+                out[static_cast<size_t>(t_base + ti) * n_rows + r] = a[ti];
+            }
+        }
+    }
+}
+
+void launch_qtype_dense_fallback(
+    cudaStream_t stream,
+    int qtype,
+    const void* p0,
+    const void* p1,
+    const void* p2,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    const float* x,
+    uint32_t n_tok,
+    float* out
+) {
+    const uint32_t n_tiles = (n_tok + 7u) / 8u;
+    const uint32_t tc_max = qwen4_min_u32(8u, n_tok);
+    const uint32_t tile_cols = qwen4_min_u32(QWEN4_KTILE_FLOATS, n_cols);
+    const size_t smem_bytes = static_cast<size_t>(tc_max) * tile_cols * sizeof(__half);
+    qwen4_gemm_qtype_ktile_ntok_kernel<<<dim3((n_rows + 3u) / 4u, n_tiles), 128, smem_bytes, stream>>>(
+        qtype, p0, p1, p2, n_rows, n_cols, x, n_tok, out
+    );
+}
+
+} // namespace
+
+extern "C" int32_t loopy_cuda_fp8_gemm_packed(
+    uint64_t stream,
+    uint64_t w_e4m3,
+    uint64_t w_scales,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint64_t x,
+    uint32_t n_tok,
+    uint64_t out
+) {
+    if (n_tok == 0u || n_rows == 0u || n_cols == 0u) return 0;
+    if ((n_cols & 15u) != 0u) return -1;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    const void* p0 = reinterpret_cast<const void*>(static_cast<uintptr_t>(w_e4m3));
+    const void* p1 = reinterpret_cast<const void*>(static_cast<uintptr_t>(w_scales));
+    const float* px = reinterpret_cast<const float*>(static_cast<uintptr_t>(x));
+    float* pout = reinterpret_cast<float*>(static_cast<uintptr_t>(out));
+
+    if (n_tok >= 16u && (n_cols % 64u) == 0u && (x & 15ULL) == 0ULL) {
+        if (qwen4_mmq_fp8::hardware_enabled()) {
+            void* sc = qwen4_get_graph_scratch(st, qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols));
+            if (sc != nullptr && qwen4_mmq_fp8::dense_fp8(st, p0, p1, n_rows, n_cols, px, n_tok, pout, sc)) {
+                return static_cast<int32_t>(cudaGetLastError());
+            }
+        }
+        if (!qwen4_is_stream_capturing(st)
+            && qwen4_try_dense_cublas_prefill(st, LOOPY_QTYPE_FP8, p0, p1, nullptr, nullptr, n_rows, n_cols, px, n_tok, pout)) {
+            return static_cast<int32_t>(cudaGetLastError());
+        }
+    }
+    launch_qtype_dense_fallback(st, LOOPY_QTYPE_FP8, p0, p1, nullptr, n_rows, n_cols, px, n_tok, pout);
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t loopy_cuda_nvfp4_gemm_packed(
+    uint64_t stream,
+    uint64_t w_qs,
+    uint64_t w_scales,
+    uint64_t w_tensor_scale,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint64_t x,
+    uint32_t n_tok,
+    uint64_t out
+) {
+    if (n_tok == 0u || n_rows == 0u || n_cols == 0u) return 0;
+    if ((n_cols & 63u) != 0u) return -1;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    const void* p0 = reinterpret_cast<const void*>(static_cast<uintptr_t>(w_qs));
+    const void* p1 = reinterpret_cast<const void*>(static_cast<uintptr_t>(w_scales));
+    const void* p2 = reinterpret_cast<const void*>(static_cast<uintptr_t>(w_tensor_scale));
+    const float* px = reinterpret_cast<const float*>(static_cast<uintptr_t>(x));
+    float* pout = reinterpret_cast<float*>(static_cast<uintptr_t>(out));
+
+    if (n_tok >= 16u && (x & 15ULL) == 0ULL) {
+        if (qwen4_mmq_nvfp4::hardware_enabled()) {
+            void* sc = qwen4_get_graph_scratch(st, qwen4_mmq_nvfp4::w4a8_dense_scratch_bytes(n_tok, n_cols));
+            if (sc != nullptr && qwen4_mmq_nvfp4::dense_w4a8(st, p0, p1, p2, n_rows, n_cols, px, n_tok, pout, sc)) {
+                return static_cast<int32_t>(cudaGetLastError());
+            }
+        }
+        if (!qwen4_is_stream_capturing(st)
+            && qwen4_try_dense_cublas_prefill(st, LOOPY_QTYPE_NVFP4, p0, p1, p2, nullptr, n_rows, n_cols, px, n_tok, pout)) {
+            return static_cast<int32_t>(cudaGetLastError());
+        }
+    }
+    launch_qtype_dense_fallback(st, LOOPY_QTYPE_NVFP4, p0, p1, p2, n_rows, n_cols, px, n_tok, pout);
+    return static_cast<int32_t>(cudaGetLastError());
 }
 
 void launch_qwen4_moe_routed_forward(

@@ -124,10 +124,12 @@ impl TpPeerQsaCache {
         };
         let (k_raw_buf, k_pool_buf) = if compress_ratio > 0 {
             let idx_hd = cfg.indexer_head_dim;
-            let ring_len = if compact_kv { Q4A_KRAW_RING_CAP } else { cap };
             let n_blks = (cap / compress_ratio).max(64);
             (
-                Some(dev.alloc_zeroed((ring_len * idx_hd * 4).max(64), Some("q4_tp1_kraw"))?),
+                Some(dev.alloc_zeroed(
+                    (Q4A_KRAW_RING_CAP * idx_hd * 4).max(64),
+                    Some("q4_tp1_kraw"),
+                )?),
                 Some(dev.alloc_zeroed((n_blks * idx_hd * 2).max(64), Some("q4_tp1_kpool"))?),
             )
         } else {
@@ -1940,53 +1942,32 @@ impl Qwen4TpScratch {
                     n_tok,
                     self.dev1_qsa_idx_k.dev_ptr(),
                 )?;
-                if compact_kv {
-                    q4a::qsa_indexer_update_paged_mrope(
-                        &self.stream1,
-                        self.dev1_qsa_idx_k.dev_ptr(),
-                        idx_w.k_norm.dev_ptr(),
-                        kr_ptr,
-                        kp_ptr,
-                        0,
-                        0,
-                        0,
-                        n_tok,
-                        cfg.indexer_head_dim as u32,
-                        kpool_u32,
-                        rope_dim,
-                        rope_theta,
-                        eps,
-                        start_pos,
-                        state_ptr1,
-                        pos_mode,
-                        0,
-                        0,
-                        0,
-                        0,
-                        self.dev1_mrope_deltas.dev_ptr(),
-                    )?;
-                } else {
-                    kernels.qwen4_qsa_indexer_update_pool_mode(
-                        &self.stream1,
-                        self.dev1_qsa_idx_k.dev_ptr(),
-                        idx_w.k_norm.dev_ptr(),
-                        kr_ptr,
-                        kp_ptr,
-                        n_tok,
-                        cfg.indexer_head_dim as u32,
-                        kpool_u32,
-                        rope_dim,
-                        rope_theta,
-                        eps,
-                        start_pos,
-                        state_ptr1,
-                        pos_mode,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )?;
-                }
+                // Always maintain GPU 1's Lightning Indexer pool in compact FP16 ring+pool format
+                // matching `k_pool_buf` (`n_blks * idx_hd * 2`) and `qsa_indexer_score_paged_mrope`!
+                q4a::qsa_indexer_update_paged_mrope(
+                    &self.stream1,
+                    self.dev1_qsa_idx_k.dev_ptr(),
+                    idx_w.k_norm.dev_ptr(),
+                    kr_ptr,
+                    kp_ptr,
+                    0,
+                    0,
+                    0,
+                    n_tok,
+                    cfg.indexer_head_dim as u32,
+                    kpool_u32,
+                    rope_dim,
+                    rope_theta,
+                    eps,
+                    start_pos,
+                    state_ptr1,
+                    pos_mode,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.dev1_mrope_deltas.dev_ptr(),
+                )?;
                 if use_sparse_kernel {
                     idx_w.q_proj.encode_gemm(
                         kernels,
@@ -2040,7 +2021,13 @@ impl Qwen4TpScratch {
             }
         }
 
-        let sp = if sparse_active { 1 } else { dense_splits.max(1) };
+        let sp_cap = ((64 * MAX_ATTN_SPLITS) / (n_tok as usize).max(1))
+            .clamp(1, MAX_ATTN_SPLITS) as u32;
+        let sp = if sparse_active || n_tok > 64 {
+            1
+        } else {
+            dense_splits.clamp(1, sp_cap)
+        };
         q4a::qsa_attn_gqa8_paged(
             &self.stream1,
             self.dev1_qsa_q.dev_ptr(),
@@ -3096,6 +3083,11 @@ impl Qwen4TpScratch {
                         n_sparse,
                         self.dev1_qsa_idx_q.dev_ptr(),
                     )?;
+                    let sp_start_pos = if slot_single.is_some() {
+                        imm_start_pos + n_dense_clamped
+                    } else {
+                        0
+                    };
                     q4a::qsa_indexer_score_paged_mrope(
                         &self.stream1,
                         self.dev1_qsa_idx_q.dev_ptr(),
@@ -3112,7 +3104,7 @@ impl Qwen4TpScratch {
                         rope_dim,
                         rope_theta,
                         eps,
-                        imm_start_pos + n_dense_clamped,
+                        sp_start_pos,
                         0,
                         0,
                         bp_off,
@@ -3130,7 +3122,7 @@ impl Qwen4TpScratch {
                         kpool_u32,
                         n_top_pool,
                         max_blocks,
-                        imm_start_pos + n_dense_clamped,
+                        sp_start_pos,
                         0,
                         0,
                         bp_off,
@@ -3146,6 +3138,18 @@ impl Qwen4TpScratch {
 
         let q_row_bytes = ((n_heads * hd) as u64) * 4;
         if n_dense_clamped > 0 {
+            let d_cap = ((64 * MAX_ATTN_SPLITS) / (n_dense_clamped as usize).max(1))
+                .clamp(1, MAX_ATTN_SPLITS) as u32;
+            let d_splits = if n_dense_clamped > 64 {
+                1
+            } else {
+                attn_splits.clamp(1, d_cap)
+            };
+            let (po, pml) = if d_splits > 1 {
+                (self.dev1_part_o.dev_ptr(), self.dev1_part_ml.dev_ptr())
+            } else {
+                (0, 0)
+            };
             q4a::qsa_attn_gqa8_paged(
                 &self.stream1,
                 self.dev1_qsa_q.dev_ptr(),
@@ -3165,7 +3169,7 @@ impl Qwen4TpScratch {
                 hd,
                 kpool_u32,
                 n_top_pool,
-                attn_splits,
+                d_splits,
                 attn_scale,
                 imm_start_pos,
                 0,
@@ -3173,8 +3177,8 @@ impl Qwen4TpScratch {
                 0,
                 batch_pos1,
                 batch_slots1,
-                self.dev1_part_o.dev_ptr(),
-                self.dev1_part_ml.dev_ptr(),
+                po,
+                pml,
                 self.dev1_qsa_out.dev_ptr(),
                 self.dev1_qsa_gate.dev_ptr(),
             )?;
@@ -3190,6 +3194,23 @@ impl Qwen4TpScratch {
                 batch_slots1 + (n_dense_clamped as u64) * 4
             } else {
                 0
+            };
+            let sp_start_pos = if slot_single.is_some() {
+                imm_start_pos + n_dense_clamped
+            } else {
+                0
+            };
+            let sp_cap = ((64 * MAX_ATTN_SPLITS) / (n_sparse as usize).max(1))
+                .clamp(1, MAX_ATTN_SPLITS) as u32;
+            let sp_splits = if n_sparse > 64 {
+                1
+            } else {
+                attn_splits.clamp(1, sp_cap)
+            };
+            let (po, pml) = if sp_splits > 1 {
+                (self.dev1_part_o.dev_ptr(), self.dev1_part_ml.dev_ptr())
+            } else {
+                (0, 0)
             };
             q4a::qsa_attn_gqa8_paged(
                 &self.stream1,
@@ -3210,16 +3231,16 @@ impl Qwen4TpScratch {
                 hd,
                 kpool_u32,
                 n_top_pool,
-                attn_splits,
+                sp_splits,
                 attn_scale,
-                imm_start_pos + n_dense_clamped,
+                sp_start_pos,
                 0,
                 0,
                 0,
                 bp_off,
                 bs_off,
-                self.dev1_part_o.dev_ptr(),
-                self.dev1_part_ml.dev_ptr(),
+                po,
+                pml,
                 self.dev1_qsa_out.dev_ptr() + q_off,
                 self.dev1_qsa_gate.dev_ptr() + q_off,
             )?;

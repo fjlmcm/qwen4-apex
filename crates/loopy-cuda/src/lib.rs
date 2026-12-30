@@ -55,7 +55,7 @@ pub use pack::{
 };
 
 #[cfg(feature = "cuda")]
-pub use buffer::{CudaBuffer, CudaBufferView, HostRegistration, PinnedHostBuffer};
+pub use buffer::{CudaBuffer, CudaBufferView, HostRegistration, MappedPinnedBuffer, PinnedHostBuffer};
 #[cfg(feature = "cuda")]
 pub use device::{
     cuda_memcpy_d2h_raw_async, cuda_memcpy_h2d_raw_async, cuda_memcpy_peer_async, profiler_start,

@@ -38,6 +38,7 @@ pub struct Q4DfTapConcatArgs {
 pub struct Q4DfCtxStoreArgs {
     pub inj_pos0: u32,
     pub pad: u32,
+    pub inj_pos_ptr: u64,
     pub k_raw: [u64; Q4DF_MAX_LAYERS],
     pub v_raw: [u64; Q4DF_MAX_LAYERS],
     pub k_norm: [u64; Q4DF_MAX_LAYERS],

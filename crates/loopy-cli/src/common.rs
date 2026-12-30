@@ -137,6 +137,10 @@ pub struct RuntimeOpts {
     /// Lock-free GPU VRAM Hot-Row Cache budget in MiB for Qwen4 Engram / PLE table (`0` = disabled, default `256` MiB; sets `LOOPY_QWEN4_PLE_VRAM_MB`).
     #[arg(long, value_name = "MB")]
     pub engram_vram_mb: Option<usize>,
+
+    /// Pin DFlash2 `CandidateSelector` `pred_cb` + `succ_cb` (`254 MiB`) in mapped host RAM (`cudaHostAllocMapped`) instead of GPU VRAM (auto-enabled on `<= 25 GiB` GPUs like RTX 4090 24G; sets `LOOPY_QWEN4_HOST_SELECTOR=1`).
+    #[arg(long)]
+    pub host_selector: bool,
 }
 
 impl RuntimeOpts {
@@ -160,6 +164,9 @@ impl RuntimeOpts {
         }
         if let Some(mb) = self.engram_vram_mb {
             unsafe { std::env::set_var("LOOPY_QWEN4_PLE_VRAM_MB", mb.to_string()) };
+        }
+        if self.host_selector {
+            unsafe { std::env::set_var("LOOPY_QWEN4_HOST_SELECTOR", "1") };
         }
     }
 
@@ -228,6 +235,7 @@ impl Default for RuntimeOpts {
             ple: None,
             engram_stream: false,
             engram_vram_mb: None,
+            host_selector: false,
             no_mtp: false,
         }
     }
@@ -499,6 +507,9 @@ impl LoadedQwen4Runtime {
                 let mut dopts = Q4DFlashOptions::from_env();
                 if let Some(sl) = opts.draft_shortlist {
                     dopts.shortlist = sl;
+                }
+                if opts.host_selector {
+                    dopts.host_selector = Some(true);
                 }
                 let mut drafter = CudaQwen4DFlash2Drafter::load(&mut engine, ap, &dopts)?;
                 warmup_qwen4_dflash2(&mut engine, &mut drafter)?;

@@ -4456,6 +4456,9 @@ __global__ void qwen4_gemv_q8_0_1tok_kernel(
                             + dot_s8x4_f4(static_cast<int32_t>(q.y), loopy_ld_act(&gx4[idx8 * 2u + 1u])), acc);
             }
         }
+        if (r + r_stride >= n_rows) {
+            LOOPY_PDL_EPILOGUE();
+        }
         acc = qwen4_warp_reduce_sum_width(acc, LANE_W);
         if (group_lane == 0u) {
             out[r] = acc;
@@ -13837,6 +13840,7 @@ __global__ void qwen4_moe_1tok_gate_up_swiglu_kernel(
         );
     }
 
+    LOOPY_PDL_EPILOGUE();
     if (lane == 0u) {
         slot_inter[global_slot * moe_ff + r] = qwen4_silu_f32(g_val) * u_val;
     }
@@ -14241,6 +14245,7 @@ __global__ void qwen4_moe_1tok_down_reduce_kernel(
         }
     }
 
+    LOOPY_PDL_EPILOGUE();
     acc = warp_reduce_sum(acc);
     if (lane == 0u) {
         s_part[warp] = acc;
@@ -14529,6 +14534,7 @@ __global__ void __launch_bounds__(256) qwen4_moe_1tok_down_reduce_mr_kernel(
         }
     }
 
+    LOOPY_PDL_EPILOGUE();
 #pragma unroll
     for (uint32_t k = 0u; k < R_GRP; ++k) {
         const float rsum = warp_reduce_sum(acc[k]);

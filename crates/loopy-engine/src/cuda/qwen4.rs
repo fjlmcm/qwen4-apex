@@ -1154,6 +1154,8 @@ pub(crate) enum SpecDraftDist {
 
 const QWEN4_MTP_PQ_MAX_K: usize = 4;
 const QWEN4_INDEXER_SUBTILE_TOK: usize = 64;
+/// Maximum wide speculative verify window (`T = 16..=64` for `SamLookup` / `propose_series` copy bursts).
+pub const MAX_WIDE_VERIFY_TOKENS: usize = 64;
 
 struct Qwen4SpecSampleScratch {
     param_dev: Arc<CudaBuffer>,
@@ -1186,7 +1188,7 @@ struct Qwen4SpecSampleScratch {
 impl Qwen4SpecSampleScratch {
     fn alloc(device: &CudaDevice) -> Result<Self> {
         let sp_sz = std::mem::size_of::<Q4aSampleParam>().max(64);
-        let n_cap = MAX_VERIFY_TOKENS.max(16);
+        let n_cap = MAX_WIDE_VERIFY_TOKENS.max(16);
         let cand_bytes = n_cap * 64 * 4;
         let mtp_p_bytes = (QWEN4_MTP_PQ_MAX_K * std::mem::size_of::<Q4aSampleParam>()).max(64);
         Ok(Self {
@@ -1228,10 +1230,10 @@ impl Qwen4SpecSampleScratch {
     }
 
     fn ensure_masks(&mut self, device: &CudaDevice, mask_words: usize) -> Result<u64> {
-        if self.logit_masks_dev.is_none() {
-            let bytes = (MAX_VERIFY_TOKENS * mask_words * 4).max(64);
-            self.logit_masks_dev = Some(device.alloc_zeroed(bytes, Some("q4_ss_masks"))?);
-            self.host_logit_masks = Some(PinnedHostBuffer::alloc(bytes)?);
+        let need_bytes = (MAX_WIDE_VERIFY_TOKENS * mask_words * 4).max(64);
+        if self.logit_masks_dev.as_ref().is_none_or(|b| b.len() < need_bytes) {
+            self.logit_masks_dev = Some(device.alloc_zeroed(need_bytes, Some("q4_ss_masks"))?);
+            self.host_logit_masks = Some(PinnedHostBuffer::alloc(need_bytes)?);
         }
         Ok(self.logit_masks_dev.as_ref().unwrap().dev_ptr())
     }
@@ -1266,6 +1268,7 @@ struct PleReplaySlot {
 }
 
 struct Qwen4ReplayBuffers {
+    max_verify: usize,
     ple_slots: Vec<Option<PleReplaySlot>>,
     gdn_slots: Vec<Option<GdnReplaySlot>>,
     ssm_arena_b: Arc<CudaBuffer>,
@@ -1288,10 +1291,22 @@ fn replay_multicopy_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LOOPY_QWEN4_REPLAY_MULTICOPY").map_or(true, |v| v != "0"))
 }
 
+/// Captures `commit_verify_replay` into a cached CUDA Graph per `(mode, bank, n_keep <= 16)`.
+/// `LOOPY_QWEN4_REPLAY_GRAPH=0` restores un-graphed eager replay launches.
+fn replay_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOOPY_QWEN4_REPLAY_GRAPH").map_or(true, |v| v != "0"))
+}
+
 impl Qwen4ReplayBuffers {
-    fn alloc(device: &CudaDevice, weights: &Qwen4Weights) -> Result<Self> {
+    fn alloc_with_cap(
+        device: &CudaDevice,
+        weights: &Qwen4Weights,
+        max_verify: usize,
+        existing_ssm_b: Option<Arc<CudaBuffer>>,
+    ) -> Result<Self> {
         let cfg = weights.config();
-        let max_verify = MAX_VERIFY_TOKENS;
+        let max_verify = max_verify.max(MAX_VERIFY_TOKENS);
         let hc_dim = cfg.hc_dim();
         let ple_conv_bytes = cfg.ple_conv_history() * hc_dim * 4;
         let gdn_conv_bytes = cfg.ssm_conv_history() * cfg.ssm_conv_channels() * 4;
@@ -1305,10 +1320,13 @@ impl Qwen4ReplayBuffers {
             .filter(|lw| matches!(&lw.attn, Qwen4AttentionWeights::Gdn(_)))
             .count();
         let ssm_stride = (gdn_ssm_bytes.max(16) + 255) & !255;
-        let ssm_arena_b = device.alloc_uninit(
-            (n_gdn * ssm_stride).max(256),
-            Some("qwen4_gdn_ssm_arena_b"),
-        )?;
+        let ssm_arena_b = match existing_ssm_b {
+            Some(b) => b,
+            None => device.alloc_uninit(
+                (n_gdn * ssm_stride).max(256),
+                Some("qwen4_gdn_ssm_arena_b"),
+            )?,
+        };
 
         let mut ple_slots = Vec::with_capacity(cfg.n_trunk_layers);
         let mut gdn_slots = Vec::with_capacity(cfg.n_trunk_layers);
@@ -1354,6 +1372,7 @@ impl Qwen4ReplayBuffers {
         }
 
         Ok(Self {
+            max_verify,
             ple_slots,
             gdn_slots,
             ssm_arena_b,
@@ -1626,7 +1645,7 @@ impl Qwen4Scratch {
         let idx_k_dim = cfg.indexer_head_dim;
         let top_k = cfg.n_experts_used;
         let moe_pairs = (max_tok * top_k).min(MOE_PREFILL_MAX_PAIRS);
-        let am_toks = MAX_VERIFY_TOKENS;
+        let am_toks = MAX_WIDE_VERIFY_TOKENS;
 
         let (ple_emb, ple_key, ple_val, ple_kv_out, ple_gated, ple_normed, host_ple) = if cfg.has_ple() {
             let ple_dim = cfg.ple_dim();
@@ -1712,11 +1731,11 @@ impl Qwen4Scratch {
             qsa_top_blocks: None,
             qsa_top_blocks_cap: 0,
             attn_partial_o: device.alloc_zeroed(
-                (MAX_VERIFY_TOKENS * MAX_ATTN_SPLITS * cfg.n_heads * cfg.value_dim * 4).max(16),
+                (MAX_WIDE_VERIFY_TOKENS * MAX_ATTN_SPLITS * cfg.n_heads * cfg.value_dim * 4).max(16),
                 Some("q4_part_o"),
             )?,
             attn_partial_ml: device.alloc_zeroed(
-                (MAX_VERIFY_TOKENS * MAX_ATTN_SPLITS * cfg.n_heads * 2 * 4).max(16),
+                (MAX_WIDE_VERIFY_TOKENS * MAX_ATTN_SPLITS * cfg.n_heads * 2 * 4).max(16),
                 Some("q4_part_ml"),
             )?,
             router_logits: device
@@ -2116,7 +2135,11 @@ pub struct CudaQwen4Engine {
     dflash_taps: Option<Vec<Arc<CudaBuffer>>>,
     dflash_tap_layers: Vec<usize>,
     spec_sample: Option<Qwen4SpecSampleScratch>,
-    verify_sampled_graphs: HashMap<(usize, bool, u8, u32, bool), CudaGraphExec>,
+    #[allow(clippy::type_complexity)]
+    verify_sampled_graphs: HashMap<(usize, u32, bool, u8, u32, bool), CudaGraphExec>,
+    #[allow(clippy::type_complexity)]
+    verify_sampled_pp_graphs: HashMap<(usize, u32, bool, u8, usize, u8, u32, bool), CudaGraphExec>,
+    replay_commit_graphs: HashMap<(u8, usize, usize), CudaGraphExec>,
     /// 3D Interleaved M-RoPE (`sections = [11, 11, 10]`) prompt coordinate table `[prompt_len * 3] i32`.
     mrope_pos_3d: Option<Arc<CudaBuffer>>,
     mrope_pos_cap: usize,
@@ -2380,6 +2403,8 @@ impl CudaQwen4Engine {
             dflash_tap_layers: Vec::new(),
             spec_sample: None,
             verify_sampled_graphs: HashMap::new(),
+            verify_sampled_pp_graphs: HashMap::new(),
+            replay_commit_graphs: HashMap::new(),
             mrope_pos_3d: None,
             mrope_pos_cap: 0,
             mrope_pos_len: 0,
@@ -2940,6 +2965,8 @@ impl CudaQwen4Engine {
         self.mtp_refresh_draft_top2_graphs = [None, None, None, None, None];
         self.verify_graphs.clear();
         self.verify_sampled_graphs.clear();
+        self.verify_sampled_pp_graphs.clear();
+        self.replay_commit_graphs.clear();
         self.verify_pp_graphs.clear();
         self.verify_k1_graphs = [[None, None], [None, None], [None, None]];
         self.verify_k2_graphs = [[None, None], [None, None], [None, None]];
@@ -3046,8 +3073,34 @@ impl CudaQwen4Engine {
     }
 
     fn ensure_replay_buffers(&mut self) -> Result<()> {
-        if self.replay.is_none() {
-            let mut replay = Qwen4ReplayBuffers::alloc(&self.device, &self.weights)?;
+        self.ensure_replay_buffers_cap(MAX_VERIFY_TOKENS)
+    }
+
+    fn ensure_replay_buffers_cap(&mut self, needed_tok: usize) -> Result<()> {
+        let need_grow = self
+            .replay
+            .as_ref()
+            .is_some_and(|r| r.max_verify < needed_tok);
+        if self.replay.is_none() || need_grow {
+            let existing_ssm_b = if need_grow {
+                self.stream.synchronize()?;
+                let ssm_b = self.replay.take().map(|r| r.ssm_arena_b);
+                self.invalidate_graphs();
+                ssm_b
+            } else {
+                None
+            };
+            let target_cap = if needed_tok > MAX_VERIFY_TOKENS {
+                needed_tok.max(MAX_WIDE_VERIFY_TOKENS)
+            } else {
+                MAX_VERIFY_TOKENS
+            };
+            let mut replay = Qwen4ReplayBuffers::alloc_with_cap(
+                &self.device,
+                &self.weights,
+                target_cap,
+                existing_ssm_b,
+            )?;
             if replay_multicopy_enabled() {
                 // (state, snapshot, bytes) for every recurrent buffer verify can roll back.
                 let mut pairs: Vec<(u64, u64, u64)> = Vec::new();
@@ -10644,13 +10697,13 @@ impl CudaQwen4Engine {
         tokens: &[u32],
         sampling: SamplingMode,
     ) -> Result<ForwardWindowOutput> {
-        if tokens.is_empty() || tokens.len() > MAX_VERIFY_TOKENS {
+        if tokens.is_empty() || tokens.len() > MAX_WIDE_VERIFY_TOKENS {
             return Err(EngineError::InvalidArgument(format!(
-                "verify window len {} must be in 1..={MAX_VERIFY_TOKENS}",
+                "verify window len {} must be in 1..={MAX_WIDE_VERIFY_TOKENS}",
                 tokens.len()
             )));
         }
-        self.ensure_replay_buffers()?;
+        self.ensure_replay_buffers_cap(tokens.len())?;
         self.forward_window_impl(tokens, sampling, true)
     }
 
@@ -10883,17 +10936,27 @@ impl CudaQwen4Engine {
         draft_dist: SpecDraftDist,
     ) -> Result<(usize, u32, f64)> {
         let n_tok = window.len();
-        if !(2..=MAX_VERIFY_TOKENS).contains(&n_tok) {
+        if !(2..=MAX_WIDE_VERIFY_TOKENS).contains(&n_tok) {
             return Err(EngineError::InvalidArgument(format!(
-                "sampled verify window len {n_tok} must be in 2..={MAX_VERIFY_TOKENS}"
+                "sampled verify window len {n_tok} must be in 2..={MAX_WIDE_VERIFY_TOKENS}"
             )));
         }
         let k_draft = n_tok - 1;
         self.warmup()?;
         self.flush_pending_mtp_refresh()?;
-        self.sync_state_bank_to_zero()?;
-        self.sync_k1_parity_to_zero()?;
-        self.ensure_replay_buffers()?;
+
+        let use_k1_pp = n_tok == 2 && k1_pingpong_enabled();
+        let use_k2_pp = n_tok == 3 && self.is_k2_pingpong_active();
+        let use_pp_dst = (4..=8).contains(&n_tok) && self.can_use_verify_pp_dst();
+        if (!use_k1_pp && !use_k2_pp && !use_pp_dst)
+            || (!self.is_k2_pingpong_active()
+                && (self.bank_triplet.active >= 2 || self.k1_state_parity >= 2))
+        {
+            self.sync_state_bank_to_zero()?;
+            self.sync_k1_parity_to_zero()?;
+        }
+
+        self.ensure_replay_buffers_cap(n_tok)?;
         self.ensure_spec_sample_scratch()?;
 
         let start_pos = self.seq_len;
@@ -10902,17 +10965,27 @@ impl CudaQwen4Engine {
         self.ensure_scratch_tokens(n_tok)?;
 
         let cfg = self.weights.config().clone();
-        let logits_need = MAX_VERIFY_TOKENS;
+        let logits_need = if n_tok <= MAX_VERIFY_TOKENS {
+            MAX_VERIFY_TOKENS
+        } else {
+            n_tok.next_power_of_two().min(MAX_WIDE_VERIFY_TOKENS)
+        };
         let prev_cap = self.scratch.logits_cap_tok;
         let logits_ptr = self
             .scratch
             .ensure_logits(&self.device, cfg.vocab_size, logits_need)?;
         if prev_cap < logits_need {
             self.verify_sampled_graphs.clear();
+            self.verify_sampled_pp_graphs.clear();
         }
 
         let kpool = self.kpool;
         let use_sparse = kpool > 0 && (end_pos + 1) / kpool > cfg.indexer_top_k / kpool;
+        let dense_splits = if use_sparse {
+            1
+        } else {
+            Self::n_splits_for_bucket(self.qsa_bucket_for_pos(end_pos))
+        };
         let (max_blocks, scores_ptr, top_ptr) = if use_sparse {
             let mb = self
                 .qsa_caches
@@ -10952,8 +11025,8 @@ impl CudaQwen4Engine {
 
         // Upload sampling params, draft tokens, and per-position uniform RNG draws.
         let mut sp = Self::build_q4a_sample_param(sampling, 0.5);
-        let mut u_acc = [0.0f32; MAX_VERIFY_TOKENS];
-        let mut u_draw = [0.0f32; MAX_VERIFY_TOKENS];
+        let mut u_acc = [0.0f32; MAX_WIDE_VERIFY_TOKENS];
+        let mut u_draw = [0.0f32; MAX_WIDE_VERIFY_TOKENS];
         for t in 0..n_tok {
             u_acc[t] = sampler.next_uniform_f32();
             u_draw[t] = sampler.next_uniform_f32();
@@ -11044,20 +11117,83 @@ impl CudaQwen4Engine {
         let acc_flags_ptr = ss.accept_flags_dev.dev_ptr();
         let draw_toks_ptr = ss.draw_toks_dev.dev_ptr();
 
+        let parity = self.k1_state_parity % 3;
+        let dst_bank = if parity == 0 { 1 } else { 0 };
+        if parity == 2 || use_k2_pp {
+            self.ensure_tree3_buffers()?;
+        }
+
         self.last_verify_was_k1_pp = false;
         self.last_verify_was_k2_pp = false;
         self.last_verify_pp_dst = None;
-        self.set_l2_persist_window(self.ssm_arena_a.dev_ptr(), self.ssm_arena_a.len() as u64)?;
+        let active_bank = if use_k1_pp || use_k2_pp || use_pp_dst {
+            parity
+        } else {
+            0
+        };
+        self.set_l2_persist_window_for_bank(active_bank)?;
         self.scratch.ev_start.record(&self.stream)?;
 
-        let can_graph = self.ple_on_gpu();
-        if can_graph {
-            let key = (n_tok, use_sparse, mode_tag, q_ck, has_mask);
-            if !self.verify_sampled_graphs.contains_key(&key) {
+        let can_graph = self.ple_on_gpu() && n_tok <= MAX_VERIFY_TOKENS;
+        if can_graph && (use_k1_pp || use_k2_pp || use_pp_dst) {
+            let pp_kind: u8 = if use_k1_pp {
+                1
+            } else if use_k2_pp {
+                2
+            } else {
+                3
+            };
+            let (trunk_mode, save_replay_inputs) = if use_k1_pp {
+                (
+                    TrunkStateMode::K1PingPong {
+                        live: parity,
+                        mid: dst_bank,
+                    },
+                    false,
+                )
+            } else if use_k2_pp {
+                (
+                    TrunkStateMode::K2PingPong {
+                        live: parity,
+                        mid0: (parity + 1) % 3,
+                        mid1: (parity + 2) % 3,
+                    },
+                    false,
+                )
+            } else {
+                (
+                    TrunkStateMode::PingPongDst {
+                        src: parity,
+                        dst: dst_bank,
+                    },
+                    true,
+                )
+            };
+            let key = (
+                n_tok,
+                dense_splits,
+                use_sparse,
+                pp_kind,
+                parity,
+                mode_tag,
+                q_ck,
+                has_mask,
+            );
+            if !self.verify_sampled_pp_graphs.contains_key(&key) {
+                let fork_ple = self.can_fork_ple_branch();
                 GraphCapture::begin(&self.stream)?;
                 let res = (|| -> Result<()> {
-                    self.encode_snapshot_replay_states()?;
-                    if self.ple_on_gpu() {
+                    if fork_ple {
+                        self.ple_fork_event.record(&self.stream)?;
+                        self.ple_stream.wait_event(&self.ple_fork_event)?;
+                        self.encode_ple_gather_gpu_window_on_stream(
+                            &self.ple_stream,
+                            self.scratch.tok_ids.dev_ptr(),
+                            n_tok as u32,
+                            self.scratch.step_state.dev_ptr(),
+                        )?;
+                        self.ple_join_event.record(&self.ple_stream)?;
+                    } else if self.ple_on_gpu() {
                         self.encode_ple_gather_gpu_window_on_stream(
                             &self.stream,
                             self.scratch.tok_ids.dev_ptr(),
@@ -11069,14 +11205,116 @@ impl CudaQwen4Engine {
                         n_tok as u32,
                         0,
                         true,
-                        QWEN4_DENSE_ATTN_SPLITS,
+                        dense_splits,
+                        use_sparse,
+                        max_blocks,
+                        scores_ptr,
+                        top_ptr,
+                        save_replay_inputs,
+                        trunk_mode,
+                        fork_ple,
+                    )?;
+                    if self.weights.has_mtp() {
+                        if let Some(h_saved) = &self.scratch.mtp_h_saved {
+                            h_saved.copy_d2d_async(
+                                0,
+                                self.scratch.res_hc.dev_ptr(),
+                                n_tok * cfg.hc_dim() * 4,
+                                &self.stream,
+                            )?;
+                        }
+                    }
+                    Self::encode_lm_head_logits(
+                        &self.weights,
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.cur.dev_ptr(),
+                        n_tok as u32,
+                        logits_ptr,
+                    )?;
+                    q4a::spec_verify_sample_pq(
+                        &self.stream,
+                        logits_ptr,
+                        k_draft as u32,
+                        cfg.vocab_size as u32,
+                        draft_toks_ptr,
+                        q_cids_ptr,
+                        q_cprobs_ptr,
+                        q_ck,
+                        dlogits_ptr,
+                        param_ptr,
+                        u_acc_ptr,
+                        u_draw_ptr,
+                        if has_mask { mask_ptr } else { 0 },
+                        if has_mask { mask_words as u32 } else { 0 },
+                        0,
+                        acc_flags_ptr,
+                        draw_toks_ptr,
+                    )?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        let exec = GraphCapture::end_instantiate(&self.stream)?;
+                        self.verify_sampled_pp_graphs.insert(key, exec);
+                    }
+                    Err(e) => {
+                        if fork_ple {
+                            let _ = self.stream.wait_event(&self.ple_join_event);
+                        }
+                        let _ = GraphCapture::end_instantiate(&self.stream);
+                        return Err(e);
+                    }
+                }
+            }
+            self.verify_sampled_pp_graphs
+                .get(&key)
+                .unwrap()
+                .launch(&self.stream)?;
+            if use_k1_pp {
+                self.last_verify_was_k1_pp = true;
+            } else if use_k2_pp {
+                self.last_verify_was_k2_pp = true;
+            } else {
+                self.last_verify_pp_dst = Some((parity, dst_bank));
+            }
+        } else if can_graph {
+            let key = (n_tok, dense_splits, use_sparse, mode_tag, q_ck, has_mask);
+            if !self.verify_sampled_graphs.contains_key(&key) {
+                let fork_ple = self.can_fork_ple_branch();
+                GraphCapture::begin(&self.stream)?;
+                let res = (|| -> Result<()> {
+                    self.encode_snapshot_replay_states()?;
+                    if fork_ple {
+                        self.ple_fork_event.record(&self.stream)?;
+                        self.ple_stream.wait_event(&self.ple_fork_event)?;
+                        self.encode_ple_gather_gpu_window_on_stream(
+                            &self.ple_stream,
+                            self.scratch.tok_ids.dev_ptr(),
+                            n_tok as u32,
+                            self.scratch.step_state.dev_ptr(),
+                        )?;
+                        self.ple_join_event.record(&self.ple_stream)?;
+                    } else if self.ple_on_gpu() {
+                        self.encode_ple_gather_gpu_window_on_stream(
+                            &self.stream,
+                            self.scratch.tok_ids.dev_ptr(),
+                            n_tok as u32,
+                            self.scratch.step_state.dev_ptr(),
+                        )?;
+                    }
+                    self.encode_trunk_layers(
+                        n_tok as u32,
+                        0,
+                        true,
+                        dense_splits,
                         use_sparse,
                         max_blocks,
                         scores_ptr,
                         top_ptr,
                         true,
                         TrunkStateMode::Normal,
-                        false,
+                        fork_ple,
                     )?;
                     if self.weights.has_mtp() {
                         if let Some(h_saved) = &self.scratch.mtp_h_saved {
@@ -11123,6 +11361,9 @@ impl CudaQwen4Engine {
                         self.verify_sampled_graphs.insert(key, exec);
                     }
                     Err(e) => {
+                        if fork_ple {
+                            let _ = self.stream.wait_event(&self.ple_join_event);
+                        }
                         let _ = GraphCapture::end_instantiate(&self.stream);
                         return Err(e);
                     }
@@ -11133,12 +11374,24 @@ impl CudaQwen4Engine {
                 .unwrap()
                 .launch(&self.stream)?;
         } else {
+            if use_k1_pp || use_k2_pp || use_pp_dst {
+                self.sync_state_bank_to_zero()?;
+                self.sync_k1_parity_to_zero()?;
+            }
             self.encode_snapshot_replay_states()?;
+            if self.ple_on_gpu() {
+                self.encode_ple_gather_gpu_window_on_stream(
+                    &self.stream,
+                    self.scratch.tok_ids.dev_ptr(),
+                    n_tok as u32,
+                    self.scratch.step_state.dev_ptr(),
+                )?;
+            }
             self.encode_trunk_layers(
                 n_tok as u32,
                 start_pos as u32,
                 false,
-                QWEN4_DENSE_ATTN_SPLITS,
+                dense_splits,
                 use_sparse,
                 max_blocks,
                 scores_ptr,
@@ -11219,9 +11472,14 @@ impl CudaQwen4Engine {
                 "forward_window requires >= 1 token".into(),
             ));
         }
-        if sampling == SamplingMode::Greedy && n_tok > MAX_VERIFY_TOKENS {
+        let greedy_limit = if save_replay {
+            MAX_WIDE_VERIFY_TOKENS
+        } else {
+            MAX_VERIFY_TOKENS
+        };
+        if sampling == SamplingMode::Greedy && n_tok > greedy_limit {
             return Err(EngineError::InvalidArgument(format!(
-                "forward_window greedy n_tok={n_tok} exceeds MAX_VERIFY_TOKENS={MAX_VERIFY_TOKENS}"
+                "forward_window greedy n_tok={n_tok} exceeds limit={greedy_limit}"
             )));
         }
         self.warmup()?;
@@ -11665,6 +11923,228 @@ impl CudaQwen4Engine {
             .collect())
     }
 
+    /// Encodes the state-only replay commit pass (`mode == 0`: in-place replay on untouched
+    /// `VerifyPingPong` `bank`; `mode == 1`: restore snapshot + state-only replay on `bank`).
+    fn encode_replay_commit_kernels(&self, mode: u8, bank: usize, n_keep: usize) -> Result<()> {
+        let Some(replay) = &self.replay else {
+            return Ok(());
+        };
+        let cfg = self.weights.config();
+        let hc_dim = cfg.hc_dim() as u32;
+        let h_k = cfg.ssm_group_count as u32;
+        let h_v = cfg.ssm_time_step_rank as u32;
+        let hd = cfg.ssm_state_size as u32;
+        let d_conv = cfg.ssm_conv_kernel as u32;
+        let eps = cfg.rms_norm_eps;
+
+        if mode == 0 {
+            for (il, lw) in self.weights.trunk_layers.iter().enumerate() {
+                if let (Some(ple_w), Some(slot)) = (&lw.ple, &replay.ple_slots[il]) {
+                    self.kernels.qwen4_ple_dilated_conv1d_add(
+                        &self.stream,
+                        slot.normed_saved.dev_ptr(),
+                        0,
+                        ple_w.conv1d_f16.dev_ptr(),
+                        self.bank_ple_ptr(il, bank),
+                        n_keep as u32,
+                        hc_dim,
+                        cfg.ple_conv_kernel as u32,
+                        cfg.ple_conv_dilation() as u32,
+                        0,
+                        0,
+                        0,
+                    )?;
+                }
+                if let (Qwen4AttentionWeights::Gdn(gdn_w), Some(slot)) =
+                    (&lw.attn, &replay.gdn_slots[il])
+                {
+                    let (conv_dst, ssm_dst) = self.bank_gdn_ptrs(il, bank);
+                    self.kernels.qwen4_gdn_conv1d_silu_l2norm(
+                        &self.stream,
+                        slot.qkv_saved.dev_ptr(),
+                        slot.qkv_stride as u32,
+                        gdn_w.conv1d.dev_ptr(),
+                        conv_dst,
+                        n_keep as u32,
+                        h_k,
+                        h_v,
+                        hd,
+                        hd,
+                        d_conv,
+                        eps,
+                        0,
+                        0,
+                        0,
+                        self.scratch.gdn_k.dev_ptr(),
+                        self.scratch.gdn_v.dev_ptr(),
+                    )?;
+                    self.kernels.qwen4_gdn_recurrence(
+                        &self.stream,
+                        self.scratch.gdn_q.dev_ptr(),
+                        self.scratch.gdn_k.dev_ptr(),
+                        self.scratch.gdn_v.dev_ptr(),
+                        slot.g_saved.dev_ptr(),
+                        slot.beta_saved.dev_ptr(),
+                        ssm_dst,
+                        n_keep as u32,
+                        h_k,
+                        h_v,
+                        hd,
+                        hd,
+                        0,
+                        0,
+                        0,
+                    )?;
+                }
+            }
+        } else {
+            let batched = replay.multi_copy.as_ref();
+            if let Some(mc) = batched {
+                let desc_ptr = if bank == 1 {
+                    mc.snap.dev_ptr()
+                } else {
+                    mc.restore.dev_ptr()
+                };
+                self.kernels
+                    .qwen4_multi_copy(&self.stream, desc_ptr, mc.n, mc.max_bytes)?;
+            }
+            for (il, lw) in self.weights.trunk_layers.iter().enumerate() {
+                if let (Some(ple_w), Some(ple_state), Some(slot)) =
+                    (&lw.ple, &self.ple_states[il], &replay.ple_slots[il])
+                {
+                    if batched.is_none() {
+                        if bank == 1 {
+                            slot.conv_snap.copy_d2d_async(
+                                0,
+                                ple_state.dev_ptr(),
+                                slot.conv_bytes,
+                                &self.stream,
+                            )?;
+                        } else {
+                            ple_state.copy_d2d_async(
+                                0,
+                                slot.conv_snap.dev_ptr(),
+                                slot.conv_bytes,
+                                &self.stream,
+                            )?;
+                        }
+                    }
+                    self.kernels.qwen4_ple_dilated_conv1d_add(
+                        &self.stream,
+                        slot.normed_saved.dev_ptr(),
+                        0,
+                        ple_w.conv1d_f16.dev_ptr(),
+                        self.bank_ple_ptr(il, bank),
+                        n_keep as u32,
+                        hc_dim,
+                        cfg.ple_conv_kernel as u32,
+                        cfg.ple_conv_dilation() as u32,
+                        0,
+                        0,
+                        0,
+                    )?;
+                }
+                if let (Qwen4AttentionWeights::Gdn(gdn_w), Some(gdn_state), Some(slot)) =
+                    (&lw.attn, &self.gdn_states[il], &replay.gdn_slots[il])
+                {
+                    if batched.is_none() {
+                        if bank == 1 {
+                            slot.conv_snap.copy_d2d_async(
+                                0,
+                                gdn_state.conv_state.dev_ptr(),
+                                gdn_state.conv_bytes,
+                                &self.stream,
+                            )?;
+                            slot.ssm_snap.copy_d2d_async(
+                                0,
+                                gdn_state.ssm_state.dev_ptr(),
+                                gdn_state.ssm_bytes,
+                                &self.stream,
+                            )?;
+                        } else {
+                            gdn_state.conv_state.copy_d2d_async(
+                                0,
+                                slot.conv_snap.dev_ptr(),
+                                gdn_state.conv_bytes,
+                                &self.stream,
+                            )?;
+                            gdn_state.ssm_state.copy_d2d_async(
+                                0,
+                                slot.ssm_snap.dev_ptr(),
+                                gdn_state.ssm_bytes,
+                                &self.stream,
+                            )?;
+                        }
+                    }
+                    let (conv_dst, ssm_dst) = self.bank_gdn_ptrs(il, bank);
+                    self.kernels.qwen4_gdn_conv1d_silu_l2norm(
+                        &self.stream,
+                        slot.qkv_saved.dev_ptr(),
+                        slot.qkv_stride as u32,
+                        gdn_w.conv1d.dev_ptr(),
+                        conv_dst,
+                        n_keep as u32,
+                        h_k,
+                        h_v,
+                        hd,
+                        hd,
+                        d_conv,
+                        eps,
+                        0,
+                        0,
+                        0,
+                        self.scratch.gdn_k.dev_ptr(),
+                        self.scratch.gdn_v.dev_ptr(),
+                    )?;
+                    self.kernels.qwen4_gdn_recurrence(
+                        &self.stream,
+                        self.scratch.gdn_q.dev_ptr(),
+                        self.scratch.gdn_k.dev_ptr(),
+                        self.scratch.gdn_v.dev_ptr(),
+                        slot.g_saved.dev_ptr(),
+                        slot.beta_saved.dev_ptr(),
+                        ssm_dst,
+                        n_keep as u32,
+                        h_k,
+                        h_v,
+                        hd,
+                        hd,
+                        0,
+                        0,
+                        0,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_or_graph_replay_commit(&mut self, mode: u8, bank: usize, n_keep: usize) -> Result<()> {
+        if replay_graph_enabled() && (1..=MAX_VERIFY_TOKENS).contains(&n_keep) {
+            let key = (mode, bank, n_keep);
+            if !self.replay_commit_graphs.contains_key(&key) {
+                GraphCapture::begin(&self.stream)?;
+                let cap_res = self.encode_replay_commit_kernels(mode, bank, n_keep);
+                match cap_res {
+                    Ok(()) => {
+                        let exec = GraphCapture::end_instantiate(&self.stream)?;
+                        self.replay_commit_graphs.insert(key, exec);
+                    }
+                    Err(e) => {
+                        let _ = GraphCapture::end_instantiate(&self.stream);
+                        return Err(e);
+                    }
+                }
+            }
+            self.replay_commit_graphs
+                .get(&key)
+                .unwrap()
+                .launch(&self.stream)?;
+            return Ok(());
+        }
+        self.encode_replay_commit_kernels(mode, bank, n_keep)
+    }
+
     /// Commits `n_keep` tokens (`1..=n_verify`) out of the previous `forward_verify_with_replay`
     /// call. When `n_keep < n_verify`, restores the pre-verify GDN + PLE snapshots and replays
     /// state-only conv1d + recurrence on `0..n_keep` (zero weight reads, 100% bit-exact with Off).
@@ -11736,73 +12216,7 @@ impl CudaQwen4Engine {
                 self.set_l2_persist_window_for_bank(dst_bank)?;
             } else {
                 // `src_bank` still holds the untouched pre-verify state; replay `n_keep` in place.
-                if let Some(replay) = &self.replay {
-                    let hc_dim = cfg.hc_dim() as u32;
-                    let h_k = cfg.ssm_group_count as u32;
-                    let h_v = cfg.ssm_time_step_rank as u32;
-                    let hd = cfg.ssm_state_size as u32;
-                    let d_conv = cfg.ssm_conv_kernel as u32;
-                    let eps = cfg.rms_norm_eps;
-                    for (il, lw) in self.weights.trunk_layers.iter().enumerate() {
-                        if let (Some(ple_w), Some(slot)) = (&lw.ple, &replay.ple_slots[il]) {
-                            self.kernels.qwen4_ple_dilated_conv1d_add(
-                                &self.stream,
-                                slot.normed_saved.dev_ptr(),
-                                0,
-                                ple_w.conv1d_f16.dev_ptr(),
-                                self.bank_ple_ptr(il, src_bank),
-                                n_keep as u32,
-                                hc_dim,
-                                cfg.ple_conv_kernel as u32,
-                                cfg.ple_conv_dilation() as u32,
-                                0,
-                                0,
-                                0,
-                            )?;
-                        }
-                        if let (Qwen4AttentionWeights::Gdn(gdn_w), Some(slot)) =
-                            (&lw.attn, &replay.gdn_slots[il])
-                        {
-                            let (conv_dst, ssm_dst) = self.bank_gdn_ptrs(il, src_bank);
-                            self.kernels.qwen4_gdn_conv1d_silu_l2norm(
-                                &self.stream,
-                                slot.qkv_saved.dev_ptr(),
-                                slot.qkv_stride as u32,
-                                gdn_w.conv1d.dev_ptr(),
-                                conv_dst,
-                                n_keep as u32,
-                                h_k,
-                                h_v,
-                                hd,
-                                hd,
-                                d_conv,
-                                eps,
-                                0,
-                                0,
-                                self.scratch.gdn_q.dev_ptr(),
-                                self.scratch.gdn_k.dev_ptr(),
-                                self.scratch.gdn_v.dev_ptr(),
-                            )?;
-                            self.kernels.qwen4_gdn_recurrence(
-                                &self.stream,
-                                self.scratch.gdn_q.dev_ptr(),
-                                self.scratch.gdn_k.dev_ptr(),
-                                self.scratch.gdn_v.dev_ptr(),
-                                slot.g_saved.dev_ptr(),
-                                slot.beta_saved.dev_ptr(),
-                                ssm_dst,
-                                n_keep as u32,
-                                h_k,
-                                h_v,
-                                hd,
-                                hd,
-                                0,
-                                0,
-                                0,
-                            )?;
-                        }
-                    }
-                }
+                self.run_or_graph_replay_commit(0, src_bank, n_keep)?;
                 self.k1_state_parity = src_bank;
                 self.bank_triplet = BankTriplet {
                     active: src_bank,
@@ -11815,132 +12229,7 @@ impl CudaQwen4Engine {
             }
         } else if n_keep < n_verify {
             let dst_bank = snap_bank.unwrap_or(0) % 2;
-            if let Some(replay) = &self.replay {
-                let hc_dim = cfg.hc_dim() as u32;
-                let h_k = cfg.ssm_group_count as u32;
-                let h_v = cfg.ssm_time_step_rank as u32;
-                let hd = cfg.ssm_state_size as u32;
-                let d_conv = cfg.ssm_conv_kernel as u32;
-                let eps = cfg.rms_norm_eps;
-                let batched = replay.multi_copy.as_ref();
-                if let Some(mc) = batched {
-                    let desc_ptr = if dst_bank == 1 { mc.snap.dev_ptr() } else { mc.restore.dev_ptr() };
-                    self.kernels.qwen4_multi_copy(&self.stream, desc_ptr, mc.n, mc.max_bytes)?;
-                }
-
-                for (il, lw) in self.weights.trunk_layers.iter().enumerate() {
-                    if let (Some(ple_w), Some(ple_state), Some(slot)) =
-                        (&lw.ple, &self.ple_states[il], &replay.ple_slots[il])
-                    {
-                        if batched.is_none() {
-                            if dst_bank == 1 {
-                                slot.conv_snap.copy_d2d_async(
-                                    0,
-                                    ple_state.dev_ptr(),
-                                    slot.conv_bytes,
-                                    &self.stream,
-                                )?;
-                            } else {
-                                ple_state.copy_d2d_async(
-                                    0,
-                                    slot.conv_snap.dev_ptr(),
-                                    slot.conv_bytes,
-                                    &self.stream,
-                                )?;
-                            }
-                        }
-                        // State-only replay (`res_hc = 0`, `gated = 0`).
-                        self.kernels.qwen4_ple_dilated_conv1d_add(
-                            &self.stream,
-                            slot.normed_saved.dev_ptr(),
-                            0,
-                            ple_w.conv1d_f16.dev_ptr(),
-                            self.bank_ple_ptr(il, dst_bank),
-                            n_keep as u32,
-                            hc_dim,
-                            cfg.ple_conv_kernel as u32,
-                            cfg.ple_conv_dilation() as u32,
-                            0,
-                            0,
-                            0,
-                        )?;
-                    }
-                    if let (
-                        Qwen4AttentionWeights::Gdn(gdn_w),
-                        Some(gdn_state),
-                        Some(slot),
-                    ) = (&lw.attn, &self.gdn_states[il], &replay.gdn_slots[il])
-                    {
-                        if batched.is_none() {
-                            if dst_bank == 1 {
-                                slot.conv_snap.copy_d2d_async(
-                                    0,
-                                    gdn_state.conv_state.dev_ptr(),
-                                    gdn_state.conv_bytes,
-                                    &self.stream,
-                                )?;
-                                slot.ssm_snap.copy_d2d_async(
-                                    0,
-                                    gdn_state.ssm_state.dev_ptr(),
-                                    gdn_state.ssm_bytes,
-                                    &self.stream,
-                                )?;
-                            } else {
-                                gdn_state.conv_state.copy_d2d_async(
-                                    0,
-                                    slot.conv_snap.dev_ptr(),
-                                    gdn_state.conv_bytes,
-                                    &self.stream,
-                                )?;
-                                gdn_state.ssm_state.copy_d2d_async(
-                                    0,
-                                    slot.ssm_snap.dev_ptr(),
-                                    gdn_state.ssm_bytes,
-                                    &self.stream,
-                                )?;
-                            }
-                        }
-                        let (conv_dst, ssm_dst) = self.bank_gdn_ptrs(il, dst_bank);
-                        self.kernels.qwen4_gdn_conv1d_silu_l2norm(
-                            &self.stream,
-                            slot.qkv_saved.dev_ptr(),
-                            slot.qkv_stride as u32,
-                            gdn_w.conv1d.dev_ptr(),
-                            conv_dst,
-                            n_keep as u32,
-                            h_k,
-                            h_v,
-                            hd,
-                            hd,
-                            d_conv,
-                            eps,
-                            0,
-                            0,
-                            0,
-                            self.scratch.gdn_k.dev_ptr(),
-                            self.scratch.gdn_v.dev_ptr(),
-                        )?;
-                        // State-only replay (`out = 0`).
-                        self.kernels.qwen4_gdn_recurrence(
-                            &self.stream,
-                            self.scratch.gdn_q.dev_ptr(),
-                            self.scratch.gdn_k.dev_ptr(),
-                            self.scratch.gdn_v.dev_ptr(),
-                            slot.g_saved.dev_ptr(),
-                            slot.beta_saved.dev_ptr(),
-                            ssm_dst,
-                            n_keep as u32,
-                            h_k,
-                            h_v,
-                            hd,
-                            hd,
-                            0,
-                            0,
-                            0,
-                        )?;
-                    }
-                }
-            }
+            self.run_or_graph_replay_commit(1, dst_bank, n_keep)?;
             self.seq_len = verify_start_pos + n_keep;
             self.token_history.truncate(self.seq_len);
         }

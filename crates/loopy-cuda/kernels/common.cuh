@@ -25,14 +25,16 @@ __device__ __forceinline__ void loopy_pdl_trigger() {
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
-// The trigger goes before the wait: the next kernel may launch as soon as every CTA of this one
-// is resident, so a GEMV after a short kernel starts its weight prefetch during the tail of the
-// kernel before that. Dependents still wait for this kernel's completion before touching memory.
-#ifndef LOOPY_PDL_TRIGGER_LATE
-#define LOOPY_PDL_ENTRY() do { loopy_pdl_trigger(); loopy_pdl_wait(); } while (0)
-#else
-#define LOOPY_PDL_ENTRY() do { loopy_pdl_wait(); loopy_pdl_trigger(); } while (0)
-#endif
+// Epilogue-triggered PDL rule:
+// - `LOOPY_PDL_ENTRY()` executes `griddepcontrol.wait` ONLY (never `launch_dependents` at entry!),
+//   preventing premature dependent CTA launches and stale L1 fetches while `loopy_ld_act()`
+//   (`asm volatile` `ld.global.ca`) prevents `ptxas` from hoisting dependent reads above `wait`.
+// - Bandwidth-bound GEMMs/GEMVs call `LOOPY_PDL_EPILOGUE()` (`griddepcontrol.launch_dependents`)
+//   at their epilogue after finishing their main weight/activation loop; short kernels rely on
+//   automatic hardware dependent-launch completion at CTA exit.
+#define LOOPY_PDL_ENTRY() do { loopy_pdl_wait(); } while (0)
+#define LOOPY_PDL_EPILOGUE() do { loopy_pdl_trigger(); } while (0)
+#define LOOPY_PDL_EPILOGUE_IF(kPdl) do { if constexpr (kPdl) { LOOPY_PDL_EPILOGUE(); } } while (0)
 
 // PDL load rule. Every kernel that runs LOOPY_PDL_ENTRY (all kernels launched through
 // loopy_launch_pdl*, and the n_tok kernels behind LOOPY_QWEN4_NTOK_PDL) follows it:

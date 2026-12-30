@@ -255,6 +255,11 @@ extern "C" {
     pub fn loopy_cuda_malloc(bytes: u64, out_ptr: *mut u64) -> i32;
     pub fn loopy_cuda_free(ptr: u64) -> i32;
     pub fn loopy_cuda_malloc_host_portable(bytes: u64, out_ptr: *mut u64) -> i32;
+    pub fn loopy_cuda_malloc_host_mapped(
+        bytes: u64,
+        out_host_ptr: *mut u64,
+        out_dev_ptr: *mut u64,
+    ) -> i32;
     pub fn loopy_cuda_memcpy_peer_async(
         dst: u64,
         dst_dev: i32,

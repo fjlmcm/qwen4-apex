@@ -60,4 +60,7 @@ pub use qwen4_cpu_ref::{
 };
 pub use sampling::{greedy_argmax, Sampler, SamplingParams};
 pub use shortlist::{DraftShortlist, DEFAULT_SHORTLIST_SIZE};
-pub use suffix::{SuffixDrafter, SuffixDrafterConfig};
+pub use suffix::{
+    compute_unbiased_collision_scores, trim_draft_len_unbiased_collision, LmsBurstController,
+    SamLookup, SuffixDrafter, SuffixDrafterConfig,
+};

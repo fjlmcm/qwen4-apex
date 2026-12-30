@@ -2739,6 +2739,18 @@ __global__ void __launch_bounds__(256) q4a_apply_penalties_kernel(
     }
 }
 
+// Stateless counter-based SplitMix64/Philox uniform (0, 1) generator for 1-pass Gumbel-max sampling.
+__device__ __forceinline__ float q4a_gumbel_noise_from_seed(uint32_t seed_bits, uint32_t tok_idx) {
+    uint64_t z = (static_cast<uint64_t>(seed_bits) << 32)
+        ^ (static_cast<uint64_t>(tok_idx) * 0x9E3779B97F4A7C15ull + 0xBF58476D1CE4E5B9ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= (z >> 31);
+    // Map upper 24 bits strictly inside (2^-25, 1 - 2^-25) so -log(-log(u)) never hits +-inf.
+    const float u = (static_cast<float>((z >> 40) & 0xFFFFFFull) + 0.5f) * (1.0f / 16777216.0f);
+    return -logf(-logf(u));
+}
+
 __global__ void __launch_bounds__(1024) q4a_sample_logits_kernel(
     const float* __restrict__ logits,
     uint32_t n_tok,
@@ -2766,6 +2778,54 @@ __global__ void __launch_bounds__(1024) q4a_sample_logits_kernel(
     const auto allowed = [&](uint32_t r) -> bool {
         return mptr == nullptr || ((__ldg(mptr + (r >> 5)) >> (r & 31u)) & 1u) != 0u;
     };
+
+    // 1-Pass No-Sort Gumbel-Max fast path when unconstrained (`top_k == 0 && top_p >= 1.0 && min_p <= 0.0`).
+    if (has_p) {
+        const float temp0 = params[t].temp;
+        const uint32_t top_k0 = params[t].top_k;
+        const float top_p0 = params[t].top_p;
+        const float min_p0 = params[t].min_p;
+        if (temp0 > 0.0f && top_k0 == 0u && (top_p0 <= 0.0f || top_p0 >= 1.0f) && min_p0 <= 0.0f) {
+            const float inv_t0 = 1.0f / temp0;
+            const uint32_t seed_bits = __float_as_uint(params[t].rng_u) ^ (t * 0x85EBCA6Bu + 0xC2B2AE35u);
+            float best_g = -INFINITY;
+            uint32_t best_i = kQ4aNone;
+            for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+                if (!allowed(r)) continue;
+                const float v = loopy_ld_act(y + r);
+                if (!isfinite(v)) continue;
+                const float g = v * inv_t0 + q4a_gumbel_noise_from_seed(seed_bits, r);
+                if (g > best_g || best_i == kQ4aNone) {
+                    best_g = g;
+                    best_i = r;
+                }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_g, o);
+                const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, o);
+                if (oi != kQ4aNone && (best_i == kQ4aNone || ov > best_g || (ov == best_g && oi < best_i))) {
+                    best_g = ov;
+                    best_i = oi;
+                }
+            }
+            if ((threadIdx.x & 31u) == 0u) {
+                rv[threadIdx.x >> 5] = best_g;
+                ri[threadIdx.x >> 5] = best_i;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0u) {
+                for (uint32_t w = 1u; w < 32u; ++w) {
+                    if (ri[w] != kQ4aNone
+                        && (best_i == kQ4aNone || rv[w] > best_g || (rv[w] == best_g && ri[w] < best_i))) {
+                        best_g = rv[w];
+                        best_i = ri[w];
+                    }
+                }
+                out_tokens[t] = (best_i == kQ4aNone) ? 0u : best_i;
+            }
+            return;
+        }
+    }
 
     float best = -INFINITY;
     uint32_t bi = kQ4aNone;
@@ -3151,7 +3211,15 @@ struct Q4aFilteredDist {
     float cut_l;
     float inv_z;
     uint32_t argmax;
+    uint32_t n_cand;
+    bool cand_complete;
 };
+
+static constexpr uint32_t kQ4aHistBins = 256u;
+static constexpr float kQ4aHistSpan = 25.6f;        // 0.1 logit per bin across [max_l - 25.6, max_l]
+static constexpr float kQ4aHistInvStep = 10.0f;     // 256 / 25.6
+static constexpr uint32_t kQ4aCandCap = 4096u;      // 32 KiB (l + id) in SMEM
+static constexpr float kQ4aCandSpan = 12.8f;        // exp(-12.8) = 2.76e-6
 
 template <typename AllowedFn>
 __device__ __forceinline__ Q4aFilteredDist q4a_compute_filtered_dist_1024(
@@ -3161,83 +3229,294 @@ __device__ __forceinline__ Q4aFilteredDist q4a_compute_filtered_dist_1024(
     AllowedFn allowed,
     float* __restrict__ rv,
     uint32_t* __restrict__ ri,
+    float* __restrict__ rsum,
+    uint32_t* __restrict__ s_hist_cnt,
+    float* __restrict__ s_hist_mass,
+    float* __restrict__ s_cand_l,
+    uint32_t* __restrict__ s_cand_id,
+    uint32_t& s_n_cand,
     float& s_max_raw_out,
-    uint32_t& s_argmax_out
+    uint32_t& s_argmax_out,
+    float& s_z_unconstrained
 ) {
+    // Pass 1 (single global sweep): fused `(max_raw, argmax)` + online exponential sum!
+    const bool greedy = (sp.temp <= 0.0f || sp.top_k == 1u);
+    const float inv_temp = greedy ? 1.0f : (1.0f / sp.temp);
     float best = -INFINITY;
     uint32_t bi = kQ4aNone;
+    float online_z = 0.0f;
+
     for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
         if (!allowed(r)) continue;
         const float v = loopy_ld_act(y + r);
-        if (v > best || bi == kQ4aNone) { best = v; bi = r; }
+        if (!isfinite(v)) continue;
+        if (bi == kQ4aNone || v > best) {
+            if (!greedy && bi != kQ4aNone) {
+                online_z = online_z * expf((best - v) * inv_temp) + 1.0f;
+            } else {
+                online_z = 1.0f;
+            }
+            best = v;
+            bi = r;
+        } else if (!greedy) {
+            const float dl = (v - best) * inv_temp;
+            if (dl >= -25.0f) online_z += expf(dl);
+        }
     }
+
+    // Warp reduction of `(best, bi, online_z)`.
     for (int o = 16; o > 0; o >>= 1) {
         const float ov = __shfl_xor_sync(0xFFFFFFFFu, best, o);
         const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
-        if (oi != kQ4aNone && (bi == kQ4aNone || ov > best || (ov == best && oi < bi))) {
-            best = ov; bi = oi;
+        const float oz = __shfl_xor_sync(0xFFFFFFFFu, online_z, o);
+        if (oi != kQ4aNone) {
+            if (bi == kQ4aNone) {
+                best = ov;
+                bi = oi;
+                online_z = oz;
+            } else if (ov > best) {
+                online_z = (greedy ? 1.0f : (online_z * expf((best - ov) * inv_temp) + oz));
+                best = ov;
+                bi = oi;
+            } else if (ov == best) {
+                if (!greedy) online_z += oz;
+                if (oi < bi) bi = oi;
+            } else if (!greedy) {
+                online_z += oz * expf((ov - best) * inv_temp);
+            }
         }
     }
     if ((threadIdx.x & 31u) == 0u) {
-        rv[threadIdx.x >> 5] = best;
-        ri[threadIdx.x >> 5] = bi;
+        const uint32_t w = threadIdx.x >> 5;
+        rv[w] = best;
+        ri[w] = bi;
+        rsum[w] = online_z;
     }
     __syncthreads();
     if (threadIdx.x == 0u) {
+        float g_best = rv[0];
+        uint32_t g_bi = ri[0];
+        float g_z = rsum[0];
         for (uint32_t w = 1u; w < 32u; ++w) {
-            if (ri[w] != kQ4aNone && (bi == kQ4aNone || rv[w] > best || (rv[w] == best && ri[w] < bi))) {
-                best = rv[w]; bi = ri[w];
+            const uint32_t wi = ri[w];
+            if (wi == kQ4aNone) continue;
+            const float wv = rv[w];
+            const float wz = rsum[w];
+            if (g_bi == kQ4aNone) {
+                g_best = wv;
+                g_bi = wi;
+                g_z = wz;
+            } else if (wv > g_best) {
+                g_z = greedy ? 1.0f : (g_z * expf((g_best - wv) * inv_temp) + wz);
+                g_best = wv;
+                g_bi = wi;
+            } else if (wv == g_best) {
+                if (!greedy) g_z += wz;
+                if (wi < g_bi) g_bi = wi;
+            } else if (!greedy) {
+                g_z += wz * expf((wv - g_best) * inv_temp);
             }
         }
-        s_max_raw_out = best;
-        s_argmax_out = (bi == kQ4aNone) ? 0u : bi;
+        s_max_raw_out = g_best;
+        s_argmax_out = (g_bi == kQ4aNone) ? 0u : g_bi;
+        s_z_unconstrained = fmaxf(g_z, 1e-20f);
     }
     __syncthreads();
 
     Q4aFilteredDist out;
     out.max_raw = s_max_raw_out;
     out.argmax = s_argmax_out;
-    if (!isfinite(out.max_raw) || sp.temp <= 0.0f || sp.top_k == 1u) {
+    out.n_cand = 0u;
+    out.cand_complete = false;
+    if (!isfinite(out.max_raw) || greedy) {
         out.max_l = out.max_raw;
         out.cut_l = out.max_raw;
         out.inv_z = 1.0f;
         return out;
     }
 
-    const float inv_temp = 1.0f / sp.temp;
     const float max_l = out.max_raw * inv_temp;
-    float cut_l = max_l - 25.0f;
+    const bool has_topk = (sp.top_k > 1u && sp.top_k < vocab);
+    const bool has_minp = (sp.min_p > 0.0f && sp.min_p < 1.0f);
+    const bool has_topp = (sp.top_p > 0.0f && sp.top_p < 1.0f);
 
-    if (sp.top_k > 1u && sp.top_k < vocab) {
-        float lo = max_l - 30.0f, hi = max_l;
-        for (int it = 0; it < 18; ++it) {
-            const float mid = 0.5f * (lo + hi);
-            uint32_t cnt = 0u;
+    // Unconstrained temperature fast path: Pass 1 ALREADY computed exact `(max_l, z_tot)` in 1 sweep!
+    if (!has_topk && !has_minp && !has_topp) {
+        out.max_l = max_l;
+        out.cut_l = max_l - 25.0f;
+        out.inv_z = 1.0f / s_z_unconstrained;
+        return out;
+    }
+
+    // Filtered path (`top_k > 1 || top_p < 1.0 || min_p > 0.0`):
+    // Pass 2 builds a 256-bin SMEM log-domain histogram AND compacts top candidates (`<= 4096`)
+    // into SMEM, eliminating the 34 binary-search full-248K global sweeps!
+    float floor_l = max_l - 25.0f;
+    if (has_minp) {
+        const float mp_cut = max_l + logf(sp.min_p);
+        if (mp_cut > floor_l) floor_l = mp_cut;
+    }
+    const float cand_floor_l = fmaxf(floor_l, max_l - kQ4aCandSpan);
+
+    if (threadIdx.x < kQ4aHistBins) {
+        s_hist_cnt[threadIdx.x] = 0u;
+        s_hist_mass[threadIdx.x] = 0.0f;
+    }
+    if (threadIdx.x == 0u) {
+        s_n_cand = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+        if (!allowed(r)) continue;
+        const float l = loopy_ld_act(y + r) * inv_temp;
+        if (l < floor_l) continue;
+        const float diff = fmaxf(0.0f, max_l - l);
+        uint32_t bin = static_cast<uint32_t>(diff * kQ4aHistInvStep);
+        if (bin >= kQ4aHistBins) bin = kQ4aHistBins - 1u;
+        const float w = expf(l - max_l);
+        atomicAdd(&s_hist_cnt[bin], 1u);
+        atomicAdd(&s_hist_mass[bin], w);
+        if (s_cand_l != nullptr && l >= cand_floor_l) {
+            const uint32_t idx = atomicAdd(&s_n_cand, 1u);
+            if (idx < kQ4aCandCap) {
+                s_cand_l[idx] = l;
+                s_cand_id[idx] = r;
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t total_cands = s_n_cand;
+    // Check whether all tokens above the top_k / top_p cutoff reside inside `cand_floor_l` and `< kQ4aCandCap`.
+    __shared__ float s_cut_l;
+    __shared__ float s_hi_refine;
+    __shared__ float s_lo_refine;
+    __shared__ uint32_t s_need_global_refine;
+    __shared__ float s_target_mass;
+
+    if (threadIdx.x == 0u) {
+        float cut_l = floor_l;
+        float lo_ref = floor_l;
+        float hi_ref = max_l;
+        uint32_t need_global = 0u;
+        float z_base = 0.0f;
+        for (uint32_t b = 0u; b < kQ4aHistBins; ++b) z_base += s_hist_mass[b];
+
+        uint32_t topk_bin = kQ4aHistBins - 1u;
+        if (has_topk) {
+            uint32_t cum_c = 0u;
+            for (uint32_t b = 0u; b < kQ4aHistBins; ++b) {
+                cum_c += s_hist_cnt[b];
+                if (cum_c >= sp.top_k) {
+                    topk_bin = b;
+                    break;
+                }
+            }
+            const float bin_hi = max_l - static_cast<float>(topk_bin) * (1.0f / kQ4aHistInvStep);
+            const float bin_lo = fmaxf(floor_l, bin_hi - (1.0f / kQ4aHistInvStep));
+            if (bin_lo < cand_floor_l || total_cands > kQ4aCandCap) {
+                need_global |= 1u;
+                lo_ref = bin_lo;
+                hi_ref = bin_hi;
+            } else {
+                cut_l = fmaxf(cut_l, cand_floor_l);
+            }
+        }
+        s_cut_l = cut_l;
+        s_lo_refine = lo_ref;
+        s_hi_refine = hi_ref;
+        s_need_global_refine = need_global;
+        s_target_mass = sp.top_p * z_base;
+    }
+    __syncthreads();
+
+    float cut_l = s_cut_l;
+    const bool smem_valid = (s_cand_l != nullptr) && (total_cands <= kQ4aCandCap);
+
+    // Resolve exact `top_k` threshold: in SMEM when `smem_valid && !(need_global & 1)`,
+    // or 6 narrow-bin passes over the single 0.1-logit histogram bin otherwise.
+    if (has_topk) {
+        if (smem_valid && (s_need_global_refine & 1u) == 0u) {
+            float lo = cand_floor_l, hi = max_l;
+            for (int it = 0; it < 16; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                uint32_t cnt = 0u;
+                for (uint32_t i = threadIdx.x; i < total_cands; i += 1024u) {
+                    if (s_cand_l[i] >= mid) ++cnt;
+                }
+                if (q4a_block_reduce_cnt_1024(cnt, ri) >= sp.top_k) lo = mid;
+                else hi = mid;
+            }
+            if (lo > cut_l) cut_l = lo;
+        } else {
+            float lo = s_lo_refine, hi = s_hi_refine;
+            for (int it = 0; it < 6; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                uint32_t cnt = 0u;
+                for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+                    if (!allowed(r)) continue;
+                    if (loopy_ld_act(y + r) * inv_temp >= mid) ++cnt;
+                }
+                if (q4a_block_reduce_cnt_1024(cnt, ri) >= sp.top_k) lo = mid;
+                else hi = mid;
+            }
+            if (lo > cut_l) cut_l = lo;
+        }
+    }
+
+    if (has_topp) {
+        // Compute mass above current `cut_l` (in SMEM if `cut_l >= cand_floor_l && smem_valid`).
+        float my_base = 0.0f;
+        if (smem_valid && cut_l >= cand_floor_l) {
+            for (uint32_t i = threadIdx.x; i < total_cands; i += 1024u) {
+                const float l = s_cand_l[i];
+                if (l >= cut_l) my_base += expf(l - max_l);
+            }
+        } else {
             for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
                 if (!allowed(r)) continue;
-                if (loopy_ld_act(y + r) * inv_temp >= mid) ++cnt;
+                const float l = loopy_ld_act(y + r) * inv_temp;
+                if (l >= cut_l) my_base += expf(l - max_l);
             }
-            if (q4a_block_reduce_cnt_1024(cnt, ri) >= sp.top_k) lo = mid;
-            else hi = mid;
-        }
-        if (lo > cut_l) cut_l = lo;
-    }
-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
-        const float mp_cut = max_l + logf(sp.min_p);
-        if (mp_cut > cut_l) cut_l = mp_cut;
-    }
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        float my_base = 0.0f;
-        for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
-            if (!allowed(r)) continue;
-            const float l = loopy_ld_act(y + r) * inv_temp;
-            if (l >= cut_l) my_base += expf(l - max_l);
         }
         const float z_base = q4a_block_reduce_sum_1024(my_base, rv);
         const float target_mass = sp.top_p * z_base;
-        if (1.0f < target_mass) {
+        if (1.0f >= target_mass) {
+            cut_l = max_l;
+        } else if (smem_valid && cut_l >= cand_floor_l) {
             float lo = cut_l, hi = max_l;
             for (int it = 0; it < 16; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                float my_mass = 0.0f;
+                for (uint32_t i = threadIdx.x; i < total_cands; i += 1024u) {
+                    const float l = s_cand_l[i];
+                    if (l >= mid) my_mass += expf(l - max_l);
+                }
+                if (q4a_block_reduce_sum_1024(my_mass, rv) >= target_mass) lo = mid;
+                else hi = mid;
+            }
+            if (lo > cut_l) cut_l = lo;
+        } else {
+            // Locate exact 0.1-logit bin from `s_hist_mass` in SMEM, then 6 bisection steps.
+            if (threadIdx.x == 0u) {
+                float cum_m = 0.0f;
+                uint32_t bp = kQ4aHistBins - 1u;
+                for (uint32_t b = 0u; b < kQ4aHistBins; ++b) {
+                    cum_m += s_hist_mass[b];
+                    if (cum_m >= target_mass) {
+                        bp = b;
+                        break;
+                    }
+                }
+                const float bhi = max_l - static_cast<float>(bp) * (1.0f / kQ4aHistInvStep);
+                const float blo = fmaxf(cut_l, bhi - (1.0f / kQ4aHistInvStep));
+                s_lo_refine = blo;
+                s_hi_refine = fmaxf(blo, bhi);
+            }
+            __syncthreads();
+            float lo = s_lo_refine, hi = s_hi_refine;
+            for (int it = 0; it < 6; ++it) {
                 const float mid = 0.5f * (lo + hi);
                 float my_mass = 0.0f;
                 for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
@@ -3249,21 +3528,29 @@ __device__ __forceinline__ Q4aFilteredDist q4a_compute_filtered_dist_1024(
                 else hi = mid;
             }
             if (lo > cut_l) cut_l = lo;
-        } else {
-            cut_l = max_l;
         }
     }
 
+    const bool cand_complete = smem_valid && (cut_l >= cand_floor_l);
     float my_z = 0.0f;
-    for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
-        if (!allowed(r)) continue;
-        const float l = loopy_ld_act(y + r) * inv_temp;
-        if (l >= cut_l) my_z += expf(l - max_l);
+    if (cand_complete) {
+        for (uint32_t i = threadIdx.x; i < total_cands; i += 1024u) {
+            const float l = s_cand_l[i];
+            if (l >= cut_l) my_z += expf(l - max_l);
+        }
+    } else {
+        for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+            if (!allowed(r)) continue;
+            const float l = loopy_ld_act(y + r) * inv_temp;
+            if (l >= cut_l) my_z += expf(l - max_l);
+        }
     }
     const float z_tot = fmaxf(q4a_block_reduce_sum_1024(my_z, rv), 1e-20f);
     out.max_l = max_l;
     out.cut_l = cut_l;
     out.inv_z = 1.0f / z_tot;
+    out.n_cand = cand_complete ? total_cands : 0u;
+    out.cand_complete = cand_complete;
     return out;
 }
 
@@ -3284,13 +3571,23 @@ __global__ void __launch_bounds__(1024) q4a_spec_verify_sample_pq_kernel(
     uint32_t* __restrict__ out_accept_flags,
     uint32_t* __restrict__ out_draw_tokens
 ) {
+    // Total static SMEM: 16384 + 16384 + 1024 + 1024 + ~1200 = 36,016 B (< 48 KiB).
+    __shared__ float s_cand_l[kQ4aCandCap];
+    __shared__ uint32_t s_cand_id[kQ4aCandCap];
+    __shared__ uint32_t s_hist_cnt[kQ4aHistBins];
+    __shared__ float s_hist_mass[kQ4aHistBins];
     __shared__ float rv[32];
     __shared__ uint32_t ri[32];
+    __shared__ float rsum[32];
     __shared__ float wsum[32];
+    __shared__ uint32_t s_n_cand;
+    __shared__ uint32_t s_q_ncand_dummy;
     __shared__ float s_max_raw;
     __shared__ uint32_t s_argmax;
+    __shared__ float s_z_unc;
     __shared__ float s_q_max_raw;
     __shared__ uint32_t s_q_argmax;
+    __shared__ float s_q_z_unc;
     __shared__ uint32_t s_chosen;
     __shared__ uint32_t s_q_ids[64];
     __shared__ float s_q_probs[64];
@@ -3308,13 +3605,62 @@ __global__ void __launch_bounds__(1024) q4a_spec_verify_sample_pq_kernel(
         return mptr == nullptr || ((__ldg(mptr + (r >> 5)) >> (r & 31u)) & 1u) != 0u;
     };
 
+    const bool is_draft_pos = (t < k_draft);
+    const bool unconstrained = (sp.temp > 0.0f)
+        && (sp.top_k == 0u)
+        && (sp.top_p <= 0.0f || sp.top_p >= 1.0f)
+        && (sp.min_p <= 0.0f);
+
+    // 1-Pass No-Sort Gumbel-Max fast path for the bonus token (`t == k_draft`) when unconstrained!
+    if (!is_draft_pos && unconstrained) {
+        const float inv_t0 = 1.0f / sp.temp;
+        const uint32_t seed_bits = __float_as_uint(u_draw[t]) ^ (t * 0x85EBCA6Bu + 0x9E3779B9u);
+        float best_g = -INFINITY;
+        uint32_t best_i = kQ4aNone;
+        for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+            if (!allowed(r)) continue;
+            const float v = loopy_ld_act(y + r);
+            if (!isfinite(v)) continue;
+            const float g = v * inv_t0 + q4a_gumbel_noise_from_seed(seed_bits, r);
+            if (g > best_g || best_i == kQ4aNone) {
+                best_g = g;
+                best_i = r;
+            }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_g, o);
+            const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, o);
+            if (oi != kQ4aNone && (best_i == kQ4aNone || ov > best_g || (ov == best_g && oi < best_i))) {
+                best_g = ov;
+                best_i = oi;
+            }
+        }
+        if ((threadIdx.x & 31u) == 0u) {
+            rv[threadIdx.x >> 5] = best_g;
+            ri[threadIdx.x >> 5] = best_i;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            for (uint32_t w = 1u; w < 32u; ++w) {
+                if (ri[w] != kQ4aNone
+                    && (best_i == kQ4aNone || rv[w] > best_g || (rv[w] == best_g && ri[w] < best_i))) {
+                    best_g = rv[w];
+                    best_i = ri[w];
+                }
+            }
+            out_draw_tokens[t] = (best_i == kQ4aNone) ? 0u : best_i;
+        }
+        return;
+    }
+
     const Q4aFilteredDist pd = q4a_compute_filtered_dist_1024(
-        y, vocab, sp, allowed, rv, ri, s_max_raw, s_argmax
+        y, vocab, sp, allowed, rv, ri, rsum,
+        s_hist_cnt, s_hist_mass, s_cand_l, s_cand_id, s_n_cand,
+        s_max_raw, s_argmax, s_z_unc
     );
     if (threadIdx.x == 0u) s_chosen = pd.argmax;
     __syncthreads();
 
-    const bool is_draft_pos = (t < k_draft);
     const uint32_t d_tok = is_draft_pos ? draft_tokens[t] : kQ4aNone;
 
     if (!isfinite(pd.max_raw) || sp.temp <= 0.0f || sp.top_k == 1u) {
@@ -3359,8 +3705,11 @@ __global__ void __launch_bounds__(1024) q4a_spec_verify_sample_pq_kernel(
             if (s_q_ids[m] == d_tok) q_d += s_q_probs[m];
         }
     } else if (mode_full) {
+        // Do not overwrite `s_cand_l` from target `pd`! Pass `nullptr` for candidate compaction on `q_y`.
         qd = q4a_compute_filtered_dist_1024(
-            q_y, vocab, sp, allowed, rv, ri, s_q_max_raw, s_q_argmax
+            q_y, vocab, sp, allowed, rv, ri, rsum,
+            s_hist_cnt, s_hist_mass, nullptr, nullptr, s_q_ncand_dummy,
+            s_q_max_raw, s_q_argmax, s_q_z_unc
         );
         q_d = 0.0f;
         if (d_tok < vocab && allowed(d_tok)) {
@@ -3378,16 +3727,13 @@ __global__ void __launch_bounds__(1024) q4a_spec_verify_sample_pq_kernel(
         out_accept_flags[t] = accept ? 1u : 0u;
     }
 
-    // If accepted, no fallback draw is needed for this position (still write d_tok deterministically).
     if (accept) {
         if (threadIdx.x == 0u) out_draw_tokens[t] = d_tok;
         return;
     }
 
     const bool exclude_d_onehot = is_draft_pos && !mode_sparse && !mode_full && (p_d < 0.999999f);
-    auto eval_weight = [&](uint32_t r, bool fallback_pure_p) -> float {
-        if (!allowed(r)) return 0.0f;
-        const float l = loopy_ld_act(y + r) * inv_temp;
+    auto eval_weight_from_l = [&](uint32_t r, float l, bool fallback_pure_p) -> float {
         if (l < pd.cut_l) return 0.0f;
         const float p_r = expf(l - pd.max_l) * pd.inv_z;
         if (fallback_pure_p || !is_draft_pos) return p_r;
@@ -3407,13 +3753,24 @@ __global__ void __launch_bounds__(1024) q4a_spec_verify_sample_pq_kernel(
             return (exclude_d_onehot && r == d_tok) ? 0.0f : p_r;
         }
     };
+    auto eval_weight = [&](uint32_t r, bool fallback_pure_p) -> float {
+        if (!allowed(r)) return 0.0f;
+        const float l = loopy_ld_act(y + r) * inv_temp;
+        return eval_weight_from_l(r, l, fallback_pure_p);
+    };
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
     bool use_pure_p = false;
     float my_sum = 0.0f;
-    for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
-        my_sum += eval_weight(r, false);
+    if (pd.cand_complete) {
+        for (uint32_t i = threadIdx.x; i < pd.n_cand; i += 1024u) {
+            my_sum += eval_weight_from_l(s_cand_id[i], s_cand_l[i], false);
+        }
+    } else {
+        for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+            my_sum += eval_weight(r, false);
+        }
     }
 
     auto block_prefix_scan = [&](float val, float& excl_out, float& total_out) {
@@ -3441,11 +3798,16 @@ __global__ void __launch_bounds__(1024) q4a_spec_verify_sample_pq_kernel(
     float excl = 0.0f, total = 0.0f;
     block_prefix_scan(my_sum, excl, total);
     if (total <= 1e-12f) {
-        // Numerical guard when p == q everywhere on a borderline reject.
         use_pure_p = true;
         my_sum = 0.0f;
-        for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
-            my_sum += eval_weight(r, true);
+        if (pd.cand_complete) {
+            for (uint32_t i = threadIdx.x; i < pd.n_cand; i += 1024u) {
+                my_sum += eval_weight_from_l(s_cand_id[i], s_cand_l[i], true);
+            }
+        } else {
+            for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+                my_sum += eval_weight(r, true);
+            }
         }
         block_prefix_scan(my_sum, excl, total);
     }
@@ -3456,12 +3818,24 @@ __global__ void __launch_bounds__(1024) q4a_spec_verify_sample_pq_kernel(
         if (my_sum > 0.0f && excl <= target && target < excl + my_sum) {
             float acc = 0.0f;
             uint32_t chosen = pd.argmax;
-            for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
-                const float w = eval_weight(r, use_pure_p);
-                if (w > 0.0f) {
-                    acc += w;
-                    chosen = r;
-                    if (excl + acc > target) break;
+            if (pd.cand_complete) {
+                for (uint32_t i = threadIdx.x; i < pd.n_cand; i += 1024u) {
+                    const uint32_t r = s_cand_id[i];
+                    const float w = eval_weight_from_l(r, s_cand_l[i], use_pure_p);
+                    if (w > 0.0f) {
+                        acc += w;
+                        chosen = r;
+                        if (excl + acc > target) break;
+                    }
+                }
+            } else {
+                for (uint32_t r = threadIdx.x; r < vocab; r += 1024u) {
+                    const float w = eval_weight(r, use_pure_p);
+                    if (w > 0.0f) {
+                        acc += w;
+                        chosen = r;
+                        if (excl + acc > target) break;
+                    }
                 }
             }
             s_chosen = chosen;

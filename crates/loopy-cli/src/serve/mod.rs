@@ -803,6 +803,9 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                             if let Some(sl) = args.runtime_opts.draft_shortlist {
                                 dopts.shortlist = sl;
                             }
+                            if args.runtime_opts.host_selector {
+                                dopts.host_selector = Some(true);
+                            }
                             let mut drafter =
                                 CudaQwen4DFlash2Drafter::load(&mut single_engine, ap, &dopts)?;
                             warmup_qwen4_dflash2(&mut single_engine, &mut drafter)?;

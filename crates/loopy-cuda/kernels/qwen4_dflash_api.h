@@ -37,6 +37,7 @@ typedef struct {
 typedef struct {
     uint32_t inj_pos0;
     uint32_t pad;
+    uint64_t inj_pos_ptr;              // optional uint32_t* on device for CUDA-Graph-captured async inject
     uint64_t k_raw[Q4DF_MAX_LAYERS];   // float [n_tok][n_kv_heads * head_dim]
     uint64_t v_raw[Q4DF_MAX_LAYERS];   // float [n_tok][n_kv_heads * head_dim]
     uint64_t k_norm[Q4DF_MAX_LAYERS];  // float [head_dim]

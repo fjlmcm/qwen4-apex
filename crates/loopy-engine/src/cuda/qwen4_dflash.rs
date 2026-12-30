@@ -8,11 +8,14 @@
 //! Greedy output matches `SpecMode::Off` token for token: every drafted token is
 //! verified through `CudaQwen4Engine::forward_verify_with_replay` + `commit_verify_replay`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use loopy_core::{Sampler, SamplingParams, SuffixDrafter, SuffixDrafterConfig};
+use loopy_core::{
+    trim_draft_len_unbiased_collision, LmsBurstController, SamLookup, Sampler, SamplingParams,
+};
 use loopy_cuda::inkling2_dspark::{
     self as kd, DsBaseArgs, DsGemvArgs, DsMat, DsNormArgs, DsSeg, DsStep, DS_FMT_BF16,
     DS_FMT_NVFP4, DS_FMT_Q8_0, DS_MAX_TOK,
@@ -23,12 +26,13 @@ use loopy_cuda::qwen4_dflash::{
     Q4DF_MAX_TAPS, Q4DF_SELECTOR_RANK, Q4DF_TOPK_CTAS, Q4DF_TOP_K,
 };
 use loopy_cuda::{
-    CudaBuffer, CudaDevice, CudaEvent, CudaGraphExec, CudaStream, GraphCapture, PinnedHostBuffer,
+    CudaBuffer, CudaDevice, CudaEvent, CudaGraphExec, CudaStream, GraphCapture,
+    MappedPinnedBuffer, PinnedHostBuffer,
 };
 use loopy_gguf::{DFlash2Config, SafetensorsFile};
 
 use crate::cuda::gemma4::SamplingMode;
-use crate::cuda::qwen4::{CudaQwen4Engine, SpecDraftDist};
+use crate::cuda::qwen4::{CudaQwen4Engine, SpecDraftDist, MAX_WIDE_VERIFY_TOKENS};
 use crate::error::{EngineError, Result};
 use crate::qwen4_mm::Qwen4ImageSpan;
 use crate::speculative::{GenerateConfig, GenerationOutput, SpecMode, SpecStats, StopReason};
@@ -81,6 +85,9 @@ pub struct Q4DFlashOptions {
     pub use_graph: bool,
     pub fmt: String,
     pub debug_select: bool,
+    /// Pin `CandidateSelector` `pred_cb` + `succ_cb` (`254 MiB`) in device-mapped host RAM
+    /// (`cudaHostAllocMapped`) instead of GPU VRAM (`None` = auto-enable on `<= 25 GiB` GPUs).
+    pub host_selector: Option<bool>,
 }
 
 impl Default for Q4DFlashOptions {
@@ -91,6 +98,10 @@ impl Default for Q4DFlashOptions {
 
 impl Q4DFlashOptions {
     pub fn from_env() -> Self {
+        let host_selector = match std::env::var("LOOPY_QWEN4_HOST_SELECTOR") {
+            Ok(v) if !v.trim().is_empty() => Some(v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false")),
+            _ => None,
+        };
         Self {
             shortlist: env_usize("LOOPY_QWEN4_DFLASH_SHORTLIST").unwrap_or(DEFAULT_DFLASH_SHORTLIST),
             extra_rows: DEFAULT_DFLASH_EXTRA_ROWS,
@@ -100,6 +111,7 @@ impl Q4DFlashOptions {
             use_graph: env_flag("LOOPY_QWEN4_DFLASH_GRAPH", true),
             fmt: env_string("LOOPY_QWEN4_DFLASH_FMT").unwrap_or_else(|| "nvfp4".to_string()),
             debug_select: false,
+            host_selector,
         }
     }
 }
@@ -298,12 +310,16 @@ pub struct CudaQwen4DFlash2Drafter {
     n_ctx: usize,
     vram_bytes: u64,
     _owned: Vec<Arc<CudaBuffer>>,
+    _mapped_codebooks: Vec<MappedPinnedBuffer>,
     inject_stream: CudaStream,
     taps_ready_ev: CudaEvent,
     taps_consumed_ev: CudaEvent,
     inject_done_ev: CudaEvent,
     taps_pending: bool,
     inject_pending: bool,
+    inj_pos_buf: Arc<CudaBuffer>,
+    inj_pos_host: PinnedHostBuffer,
+    inject_graphs: HashMap<(u32, u32, u64), CudaGraphExec>,
 
     // Target weights / drafter weights
     target_embd: DsMat,
@@ -438,9 +454,26 @@ impl CudaQwen4DFlash2Drafter {
         let hidden_proj = up.mat_bf16("candidate_selector.hidden_projection.weight", rank, d)?;
 
         let a_raw = sf.require_bf16("candidate_selector.predecessor_codebook", &[vocab_size, rank])?;
-        let codebook_a = up.upload_bytes(a_raw, "dflash.codebook_a")?;
         let b_raw = sf.require_bf16("candidate_selector.successor_codebook", &[vocab_size, rank])?;
-        let codebook_b = up.upload_bytes(b_raw, "dflash.codebook_b")?;
+        let total_vram = device.info().total_global_mem_bytes as u64;
+        let use_host_selector = opts.host_selector.unwrap_or(
+            total_vram > 0 && total_vram <= 25 * (1u64 << 30),
+        );
+        let mut mapped_codebooks = Vec::new();
+        let (codebook_a, codebook_b) = if use_host_selector {
+            let cb_a = MappedPinnedBuffer::from_slice(a_raw)?;
+            let cb_b = MappedPinnedBuffer::from_slice(b_raw)?;
+            let pa = cb_a.dev_ptr();
+            let pb = cb_b.dev_ptr();
+            mapped_codebooks.push(cb_a);
+            mapped_codebooks.push(cb_b);
+            (pa, pb)
+        } else {
+            (
+                up.upload_bytes(a_raw, "dflash.codebook_a")?,
+                up.upload_bytes(b_raw, "dflash.codebook_b")?,
+            )
+        };
 
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
@@ -592,6 +625,8 @@ impl CudaQwen4DFlash2Drafter {
             .alloc(n_draft * Q4DF_TOP_K * 4, "q4df_sampled_cprobs")?
             .dev_ptr();
 
+        let inj_pos_buf = up.alloc(16, "q4df_inj_pos")?;
+        let inj_pos_host = PinnedHostBuffer::alloc(16)?;
         let vram_bytes = up.bytes;
         let inject_stream = CudaStream::new()?;
         let taps_ready_ev = CudaEvent::new()?;
@@ -612,12 +647,16 @@ impl CudaQwen4DFlash2Drafter {
             n_ctx: 0,
             vram_bytes,
             _owned: owned,
+            _mapped_codebooks: mapped_codebooks,
             inject_stream,
             taps_ready_ev,
             taps_consumed_ev,
             inject_done_ev,
             taps_pending: false,
             inject_pending: false,
+            inj_pos_buf,
+            inj_pos_host,
+            inject_graphs: HashMap::new(),
             target_embd,
             target_lm_head,
             fc_proj,
@@ -957,6 +996,138 @@ impl CudaQwen4DFlash2Drafter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_inject_chunk_kernels(
+        &self,
+        s: &CudaStream,
+        taps: &[u64],
+        n_taps: usize,
+        tap_tok_off: u32,
+        chunk: u32,
+        inj_pos0: u32,
+        inj_pos_ptr: u64,
+        d: u32,
+        kv_dim: u32,
+        n_layers: usize,
+    ) -> Result<()> {
+        let mut concat_args = Q4DfTapConcatArgs {
+            out: self.inj_concat_buf.dev_ptr(),
+            n_taps: n_taps as u32,
+            tap_tok_off,
+            n_tok: chunk,
+            d,
+            ..Q4DfTapConcatArgs::default()
+        };
+        concat_args.taps[..n_taps].copy_from_slice(taps);
+        q4df::tap_concat(s, &concat_args)?;
+
+        let mut g_fc = DsGemvArgs {
+            n_seg: 1,
+            n_tok: chunk,
+            x_stride: (n_taps as u32) * d,
+            ..DsGemvArgs::default()
+        };
+        g_fc.seg[0] = DsSeg {
+            w: self.fc_proj,
+            x: self.inj_concat_buf.dev_ptr(),
+            out: self.inj_fc_buf.dev_ptr(),
+            out_stride: d,
+            ..DsSeg::default()
+        };
+        kd::gemv(s, &g_fc)?;
+
+        kd::norm_quant_f4(
+            s,
+            &DsNormArgs {
+                a: self.inj_fc_buf.dev_ptr(),
+                b: 0,
+                sum_out: 0,
+                gamma: self.hidden_norm,
+                out: self.inj_c_buf.dev_ptr(),
+                n_tok: chunk,
+                d,
+                eps: self.cfg.rms_norm_eps,
+                pad: 0,
+            },
+        )?;
+
+        if 2 * n_layers <= kd::DS_MAX_SEGS {
+            let mut gkv = DsGemvArgs {
+                n_seg: (2 * n_layers) as u32,
+                n_tok: chunk,
+                x_stride: d,
+                ..DsGemvArgs::default()
+            };
+            for (l, lw) in self.layers.iter().enumerate() {
+                gkv.seg[l] = DsSeg {
+                    w: lw.k_proj,
+                    x: self.inj_c_buf.dev_ptr(),
+                    out: self.inj_k_ptrs[l],
+                    out_stride: kv_dim,
+                    ..DsSeg::default()
+                };
+                gkv.seg[n_layers + l] = DsSeg {
+                    w: lw.v_proj,
+                    x: self.inj_c_buf.dev_ptr(),
+                    out: self.inj_v_ptrs[l],
+                    out_stride: kv_dim,
+                    ..DsSeg::default()
+                };
+            }
+            kd::gemv_preq(s, &gkv)?;
+        } else {
+            let mut gk = DsGemvArgs {
+                n_seg: n_layers as u32,
+                n_tok: chunk,
+                x_stride: d,
+                ..DsGemvArgs::default()
+            };
+            let mut gv = gk;
+            for (l, lw) in self.layers.iter().enumerate() {
+                gk.seg[l] = DsSeg {
+                    w: lw.k_proj,
+                    x: self.inj_c_buf.dev_ptr(),
+                    out: self.inj_k_ptrs[l],
+                    out_stride: kv_dim,
+                    ..DsSeg::default()
+                };
+                gv.seg[l] = DsSeg {
+                    w: lw.v_proj,
+                    x: self.inj_c_buf.dev_ptr(),
+                    out: self.inj_v_ptrs[l],
+                    out_stride: kv_dim,
+                    ..DsSeg::default()
+                };
+            }
+            kd::gemv_preq(s, &gk)?;
+            kd::gemv_preq(s, &gv)?;
+        }
+
+        let mut store = Q4DfCtxStoreArgs {
+            inj_pos0,
+            pad: 0,
+            inj_pos_ptr,
+            n_layers: n_layers as u32,
+            n_tok: chunk,
+            n_kv_heads: self.cfg.num_key_value_heads as u32,
+            head_dim: self.cfg.head_dim as u32,
+            rope_dim: self.cfg.head_dim as u32,
+            ring_cap: self.ring_cap as u32,
+            eps: self.cfg.rms_norm_eps,
+            theta: self.cfg.effective_rope_theta(),
+            ..Q4DfCtxStoreArgs::default()
+        };
+        for (l, lw) in self.layers.iter().enumerate() {
+            store.k_raw[l] = self.inj_k_ptrs[l];
+            store.v_raw[l] = self.inj_v_ptrs[l];
+            store.k_norm[l] = lw.k_norm;
+            store.ctx_k[l] = lw.ctx_k;
+            store.ctx_v[l] = lw.ctx_v;
+        }
+        q4df::ctx_kv_store(s, &store)?;
+        Ok(())
+    }
+
     fn inject_on(
         &mut self,
         sync_stream: Option<&CudaStream>,
@@ -978,132 +1149,87 @@ impl CudaQwen4DFlash2Drafter {
         let d = self.cfg.hidden_size as u32;
         let kv_dim = (self.cfg.num_key_value_heads * self.cfg.head_dim) as u32;
         let n_layers = self.cfg.num_hidden_layers;
+        let use_inject_graph = sync_stream.is_none()
+            && self.opts.use_graph
+            && env_flag("LOOPY_QWEN4_DFLASH_INJECT_GRAPH", true);
+        let mut taps_sig = 0xcbf2_9ce4_8422_2325u64;
+        for &tp in taps {
+            taps_sig ^= tp;
+            taps_sig = taps_sig.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+
         let mut off = 0usize;
         while off < n_tok {
             let chunk = (n_tok - off).min(16);
             let is_last = off + chunk == n_tok;
+            let tap_off_u32 = (tap_tok_off + off) as u32;
+            let chunk_u32 = chunk as u32;
+
+            if use_inject_graph && tap_off_u32 <= 48 {
+                let pos_val = [(pos0 + off) as u32, 0, 0, 0];
+                self.inj_pos_host.write_pod(&pos_val)?;
+                self.inj_pos_buf.upload_from_pinned_async(
+                    &self.inject_stream,
+                    &self.inj_pos_host,
+                    16,
+                )?;
+                let gkey = (tap_off_u32, chunk_u32, taps_sig);
+                if !self.inject_graphs.contains_key(&gkey) {
+                    let inj_pos_ptr = self.inj_pos_buf.dev_ptr();
+                    GraphCapture::begin(&self.inject_stream)?;
+                    let cap_res = self.encode_inject_chunk_kernels(
+                        &self.inject_stream,
+                        taps,
+                        n_taps,
+                        tap_off_u32,
+                        chunk_u32,
+                        0,
+                        inj_pos_ptr,
+                        d,
+                        kv_dim,
+                        n_layers,
+                    );
+                    match cap_res {
+                        Ok(()) => {
+                            let exec = GraphCapture::end_instantiate(&self.inject_stream)?;
+                            self.inject_graphs.insert(gkey, exec);
+                        }
+                        Err(e) => {
+                            let _ = GraphCapture::end_instantiate(&self.inject_stream);
+                            return Err(e);
+                        }
+                    }
+                }
+                self.inject_graphs
+                    .get(&gkey)
+                    .unwrap()
+                    .launch(&self.inject_stream)?;
+                if is_last {
+                    self.taps_consumed_ev.record(&self.inject_stream)?;
+                }
+                off += chunk;
+                continue;
+            }
+
             let s: &CudaStream = match sync_stream {
                 Some(st) => st,
                 None => &self.inject_stream,
             };
-
-            let mut concat_args = Q4DfTapConcatArgs {
-                out: self.inj_concat_buf.dev_ptr(),
-                n_taps: n_taps as u32,
-                tap_tok_off: (tap_tok_off + off) as u32,
-                n_tok: chunk as u32,
+            self.encode_inject_chunk_kernels(
+                s,
+                taps,
+                n_taps,
+                tap_off_u32,
+                chunk_u32,
+                (pos0 + off) as u32,
+                0,
                 d,
-                ..Q4DfTapConcatArgs::default()
-            };
-            concat_args.taps[..n_taps].copy_from_slice(taps);
-            q4df::tap_concat(s, &concat_args)?;
+                kv_dim,
+                n_layers,
+            )?;
             if sync_stream.is_none() && is_last {
                 self.taps_consumed_ev.record(s)?;
             }
-
-            let mut g_fc = DsGemvArgs {
-                n_seg: 1,
-                n_tok: chunk as u32,
-                x_stride: (n_taps as u32) * d,
-                ..DsGemvArgs::default()
-            };
-            g_fc.seg[0] = DsSeg {
-                w: self.fc_proj,
-                x: self.inj_concat_buf.dev_ptr(),
-                out: self.inj_fc_buf.dev_ptr(),
-                out_stride: d,
-                ..DsSeg::default()
-            };
-            kd::gemv(s, &g_fc)?;
-
-            kd::norm_quant_f4(
-                s,
-                &DsNormArgs {
-                    a: self.inj_fc_buf.dev_ptr(),
-                    b: 0,
-                    sum_out: 0,
-                    gamma: self.hidden_norm,
-                    out: self.inj_c_buf.dev_ptr(),
-                    n_tok: chunk as u32,
-                    d,
-                    eps: self.cfg.rms_norm_eps,
-                    pad: 0,
-                },
-            )?;
-
-            if 2 * n_layers <= kd::DS_MAX_SEGS {
-                let mut gkv = DsGemvArgs {
-                    n_seg: (2 * n_layers) as u32,
-                    n_tok: chunk as u32,
-                    x_stride: d,
-                    ..DsGemvArgs::default()
-                };
-                for (l, lw) in self.layers.iter().enumerate() {
-                    gkv.seg[l] = DsSeg {
-                        w: lw.k_proj,
-                        x: self.inj_c_buf.dev_ptr(),
-                        out: self.inj_k_ptrs[l],
-                        out_stride: kv_dim,
-                        ..DsSeg::default()
-                    };
-                    gkv.seg[n_layers + l] = DsSeg {
-                        w: lw.v_proj,
-                        x: self.inj_c_buf.dev_ptr(),
-                        out: self.inj_v_ptrs[l],
-                        out_stride: kv_dim,
-                        ..DsSeg::default()
-                    };
-                }
-                kd::gemv_preq(s, &gkv)?;
-            } else {
-                let mut gk = DsGemvArgs {
-                    n_seg: n_layers as u32,
-                    n_tok: chunk as u32,
-                    x_stride: d,
-                    ..DsGemvArgs::default()
-                };
-                let mut gv = gk;
-                for (l, lw) in self.layers.iter().enumerate() {
-                    gk.seg[l] = DsSeg {
-                        w: lw.k_proj,
-                        x: self.inj_c_buf.dev_ptr(),
-                        out: self.inj_k_ptrs[l],
-                        out_stride: kv_dim,
-                        ..DsSeg::default()
-                    };
-                    gv.seg[l] = DsSeg {
-                        w: lw.v_proj,
-                        x: self.inj_c_buf.dev_ptr(),
-                        out: self.inj_v_ptrs[l],
-                        out_stride: kv_dim,
-                        ..DsSeg::default()
-                    };
-                }
-                kd::gemv_preq(s, &gk)?;
-                kd::gemv_preq(s, &gv)?;
-            }
-
-            let mut store = Q4DfCtxStoreArgs {
-                inj_pos0: (pos0 + off) as u32,
-                pad: 0,
-                n_layers: n_layers as u32,
-                n_tok: chunk as u32,
-                n_kv_heads: self.cfg.num_key_value_heads as u32,
-                head_dim: self.cfg.head_dim as u32,
-                rope_dim: self.cfg.head_dim as u32,
-                ring_cap: self.ring_cap as u32,
-                eps: self.cfg.rms_norm_eps,
-                theta: self.cfg.effective_rope_theta(),
-                ..Q4DfCtxStoreArgs::default()
-            };
-            for (l, lw) in self.layers.iter().enumerate() {
-                store.k_raw[l] = self.inj_k_ptrs[l];
-                store.v_raw[l] = self.inj_v_ptrs[l];
-                store.k_norm[l] = lw.k_norm;
-                store.ctx_k[l] = lw.ctx_k;
-                store.ctx_v[l] = lw.ctx_v;
-            }
-            q4df::ctx_kv_store(s, &store)?;
 
             off += chunk;
         }
@@ -1876,7 +2002,7 @@ where
         SpecMode::Mtp { draft_len } => draft_len.min(drafter.config().dflash_config.block_size - 1),
         _ => drafter.config().dflash_config.block_size - 1,
     };
-    run_stats.hist = vec![0; 16];
+    run_stats.hist = vec![0; MAX_WIDE_VERIFY_TOKENS];
 
     let initial_mask = grammar.as_ref().and_then(|g| g.current_mask());
     let need_pf_logits = !greedy || initial_mask.is_some();
@@ -2004,19 +2130,19 @@ where
     let draft_cost_ms = env_f32("LOOPY_QWEN4_DFLASH_DRAFT_COST").unwrap_or(0.25);
     let conf_pow = env_f32("LOOPY_QWEN4_DFLASH_CONF_POW").unwrap_or(1.60);
     let pq_sample = !greedy && env_flag("LOOPY_QWEN4_PQ_SAMPLE", true);
-    let pq_conf_pow = env_f32("LOOPY_QWEN4_DFLASH_PQ_CONF_POW").unwrap_or(1.30);
-    let suffix_min = env_usize("LOOPY_QWEN4_DFLASH_SUFFIX_MIN").unwrap_or(8);
-    let mut suffix = env_flag("LOOPY_QWEN4_DFLASH_SUFFIX", false).then(|| {
-        let mut s = SuffixDrafter::new(SuffixDrafterConfig {
-            max_draft_len: 15,
-            min_match_len: 3,
-            max_match_len: 8,
-            max_history: 16_384,
-        });
+    let pq_collision_tau = env_f32("LOOPY_QWEN4_DFLASH_PQ_TAU").unwrap_or(0.035);
+    let suffix_min_match = env_usize("LOOPY_QWEN4_DFLASH_SUFFIX_MIN").unwrap_or(4).max(2);
+    let max_burst_win = env_usize("LOOPY_QWEN4_DFLASH_BURST_MAX")
+        .unwrap_or(MAX_WIDE_VERIFY_TOKENS)
+        .clamp(16, MAX_WIDE_VERIFY_TOKENS);
+    let mut sam = env_flag("LOOPY_QWEN4_DFLASH_SUFFIX", true).then(|| {
+        let mut s = SamLookup::new(65_536);
         s.push_slice(prompt_tokens);
         s.push_token(first_tok);
         s
     });
+    let mut burst_ctrl = LmsBurstController::new(16, max_burst_win);
+    let vocab_limit = drafter.config().vocab_size as u32;
 
     let tap_layers = drafter.config().capture_layer_ids();
     let _ = tap_layers;
@@ -2052,7 +2178,7 @@ where
                 }
             }
             drafter.note_tokens(forced);
-            if let Some(sd) = suffix.as_mut() {
+            if let Some(sd) = sam.as_mut() {
                 sd.push_slice(forced);
             }
             generated.extend_from_slice(forced);
@@ -2101,10 +2227,14 @@ where
         }
 
         let max_verify_draft = eff_remaining.saturating_sub(1).min(15);
+        let max_burst_draft = eff_remaining
+            .saturating_sub(1)
+            .min(max_burst_win.saturating_sub(1));
         let mut draft: Vec<u32> = Vec::new();
         let mut used_suffix = false;
         let mut used_fsm_jump = false;
         let mut suf_len = 0usize;
+        let mut step_draft_ms = 0.0f32;
 
         // Deterministic FSM single-path jump-forward: when the JSON schema forces a unique
         // literal sequence (e.g. `{"verdict":"`, `","score":`), propose it directly at ZERO
@@ -2117,15 +2247,45 @@ where
             }
         }
 
-        if !used_fsm_jump {
-            if let Some(sd) = suffix.as_mut() {
-                let mut suf_buf = vec![0u32; max_verify_draft];
-                let n_suf = sd.propose(&mut suf_buf);
-                if n_suf >= suffix_min.min(max_verify_draft) && n_suf > 0 {
-                    draft = suf_buf[..n_suf].to_vec();
-                    used_suffix = true;
-                    suf_len = n_suf;
-                    run_stats.suffix_steps += 1;
+        if !used_fsm_jump && max_burst_draft > 0 {
+            if let Some(sd) = sam.as_ref() {
+                // 1) O(1) Online Suffix Automaton match (`match_len >= 4`) + LMS cost arbitration.
+                if let Some((mlen, _)) = sd.longest_match() {
+                    if mlen >= suffix_min_match {
+                        let k_burst = burst_ctrl.choose_burst_draft_len(mlen, max_burst_draft);
+                        if k_burst >= 4.min(max_burst_draft) {
+                            let mut suf_buf = vec![0u32; k_burst];
+                            if let Some((n_prop, _)) =
+                                sd.propose_copy(suffix_min_match, k_burst, &mut suf_buf)
+                            {
+                                if n_prop > 0 {
+                                    suf_buf.truncate(n_prop);
+                                    draft = suf_buf;
+                                    used_suffix = true;
+                                    suf_len = n_prop;
+                                    run_stats.suffix_steps += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                // 2) Backward periodic arithmetic delta extrapolator (`propose_series`).
+                if !used_suffix {
+                    let k_series = burst_ctrl.choose_burst_draft_len(8, max_burst_draft);
+                    if k_series >= 4.min(max_burst_draft) {
+                        let mut ser_buf = vec![0u32; k_series];
+                        if let Some((n_prop, _period)) =
+                            sd.propose_series(2, 32, 16, vocab_limit, &mut ser_buf)
+                        {
+                            if n_prop >= 4.min(max_burst_draft) {
+                                ser_buf.truncate(n_prop);
+                                draft = ser_buf;
+                                used_suffix = true;
+                                suf_len = n_prop;
+                                run_stats.suffix_steps += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2146,9 +2306,12 @@ where
                 } else {
                     drafter.draft(engine.dflash_stream(), cur_tok)?
                 };
-                run_stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
+                step_draft_ms = (td.elapsed().as_secs_f64() * 1000.0) as f32;
+                run_stats.draft_ms += step_draft_ms as f64;
                 let keep = if used_pq_sparse {
-                    select_dflash_draft_count(&confs, k_lim, draft_cost_ms, pq_conf_pow)
+                    // Unbiased Collision-Probability Confidence Trimming:
+                    // `confs[j] = (\prod_{i<j} q_i(d_i)) * \sum_x q_j(x)^2`, preserving exact target p!
+                    trim_draft_len_unbiased_collision(&confs, k_lim, pq_collision_tau)
                 } else {
                     select_dflash_draft_count(&confs, k_lim, draft_cost_ms, conf_pow)
                 };
@@ -2238,7 +2401,8 @@ where
             )?;
             (acc, tok, false)
         };
-        run_stats.verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+        let step_verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
+        run_stats.verify_ms += step_verify_ms;
 
         if used_fsm_jump && accepted > 0 {
             if let Some(ref mut g) = grammar {
@@ -2259,9 +2423,18 @@ where
                 run_stats.hist[accepted] += 1;
             }
             if used_suffix {
-                if let Some(sd) = suffix.as_mut() {
-                    sd.record_outcome(suf_len, accepted.min(suf_len));
-                }
+                burst_ctrl.record_burst_outcome(
+                    suf_len,
+                    accepted.min(suf_len),
+                    step_verify_ms as f32,
+                );
+            } else if !used_fsm_jump {
+                burst_ctrl.record_dflash_outcome(
+                    step_draft_ms,
+                    window.len(),
+                    step_verify_ms as f32,
+                    accepted,
+                );
             }
         }
 
@@ -2324,7 +2497,7 @@ where
                 }
             }
             drafter.note_tokens(&step_emitted);
-            if let Some(sd) = suffix.as_mut() {
+            if let Some(sd) = sam.as_mut() {
                 sd.push_slice(&step_emitted);
             }
             generated.extend_from_slice(&step_emitted);

@@ -372,6 +372,31 @@ int32_t loopy_cuda_malloc_host_portable(uint64_t bytes, uint64_t* out_ptr) {
     return static_cast<int32_t>(err);
 }
 
+int32_t loopy_cuda_malloc_host_mapped(uint64_t bytes, uint64_t* out_host_ptr, uint64_t* out_dev_ptr) {
+    void* hptr = nullptr;
+    cudaError_t err = cudaHostAlloc(
+        &hptr,
+        static_cast<size_t>(bytes),
+        cudaHostAllocMapped | cudaHostAllocPortable
+    );
+    if (err != cudaSuccess) {
+        *out_host_ptr = 0;
+        *out_dev_ptr = 0;
+        return static_cast<int32_t>(err);
+    }
+    void* dptr = nullptr;
+    err = cudaHostGetDevicePointer(&dptr, hptr, 0);
+    if (err != cudaSuccess) {
+        cudaFreeHost(hptr);
+        *out_host_ptr = 0;
+        *out_dev_ptr = 0;
+        return static_cast<int32_t>(err);
+    }
+    *out_host_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hptr));
+    *out_dev_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dptr));
+    return 0;
+}
+
 int32_t loopy_cuda_free_host(uint64_t ptr) {
     return static_cast<int32_t>(cudaFreeHost(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr))));
 }

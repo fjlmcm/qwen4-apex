@@ -530,3 +530,76 @@ impl Drop for HostRegistration {
         }
     }
 }
+
+/// Page-locked, device-mapped host buffer allocated via `cudaHostAllocMapped | cudaHostAllocPortable`.
+/// Consumes zero GPU VRAM while exposing a 256B-aligned UVA `dev_ptr` for sparse zero-copy GPU gathers
+/// (e.g., DFlash2 `CandidateSelector` `254 MiB` BF16 codebooks reading `56.5 KiB/round` on 24GB GPUs).
+#[derive(Debug)]
+pub struct MappedPinnedBuffer {
+    host_ptr: u64,
+    dev_ptr: u64,
+    len: usize,
+}
+
+unsafe impl Send for MappedPinnedBuffer {}
+unsafe impl Sync for MappedPinnedBuffer {}
+
+impl MappedPinnedBuffer {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let alloc_bytes = bytes.max(16);
+        let mut host_ptr = 0u64;
+        let mut dev_ptr = 0u64;
+        unsafe {
+            ffi::check_cuda(ffi::loopy_cuda_malloc_host_mapped(
+                alloc_bytes as u64,
+                &mut host_ptr,
+                &mut dev_ptr,
+            ))?;
+        }
+        Ok(Self {
+            host_ptr,
+            dev_ptr,
+            len: bytes,
+        })
+    }
+
+    pub fn from_slice(src: &[u8]) -> Result<Self> {
+        let buf = Self::alloc(src.len())?;
+        if !src.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), buf.host_ptr as *mut u8, src.len());
+            }
+        }
+        Ok(buf)
+    }
+
+    #[inline]
+    pub fn dev_ptr(&self) -> u64 {
+        self.dev_ptr
+    }
+
+    #[inline]
+    pub fn host_ptr(&self) -> *const u8 {
+        self.host_ptr as *const u8
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for MappedPinnedBuffer {
+    fn drop(&mut self) {
+        if self.host_ptr != 0 {
+            unsafe {
+                let _ = ffi::loopy_cuda_free_host(self.host_ptr);
+            }
+        }
+    }
+}

@@ -58,6 +58,7 @@ int32_t loopy_cuda_malloc(uint64_t bytes, uint64_t* out_ptr);
 int32_t loopy_cuda_free(uint64_t ptr);
 int32_t loopy_cuda_malloc_host(uint64_t bytes, uint64_t* out_ptr);
 int32_t loopy_cuda_malloc_host_portable(uint64_t bytes, uint64_t* out_ptr);
+int32_t loopy_cuda_malloc_host_mapped(uint64_t bytes, uint64_t* out_host_ptr, uint64_t* out_dev_ptr);
 int32_t loopy_cuda_free_host(uint64_t ptr);
 
 int32_t loopy_cuda_memcpy_h2d(uint64_t dst, const void* src, uint64_t bytes, uint64_t stream);

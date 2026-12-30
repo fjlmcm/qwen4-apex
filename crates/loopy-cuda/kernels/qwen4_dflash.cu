@@ -163,7 +163,10 @@ __global__ void __launch_bounds__(128) q4df_ctx_kv_store_kernel(Q4DfCtxStoreArgs
     if (l >= a.n_layers || t >= a.n_tok) return;
     const uint32_t hd = a.head_dim;
     const uint32_t kv_dim = a.n_kv_heads * hd;
-    const uint32_t abs_pos = a.inj_pos0 + t;
+    const uint32_t base_pos = (a.inj_pos_ptr != 0u)
+        ? loopy_ld_act(q4df_p<const uint32_t>(a.inj_pos_ptr))
+        : a.inj_pos0;
+    const uint32_t abs_pos = base_pos + t;
     const uint32_t ring_pos = abs_pos & (a.ring_cap - 1u);
 
     const float* kr = q4df_p<const float>(a.k_raw[l]) + static_cast<size_t>(t) * kv_dim + kvh * hd;
@@ -1288,6 +1291,7 @@ __global__ void __launch_bounds__(512) q4df_selector_walk_sampled_kernel(Q4DfSel
     const float top_p = sinp->top_p;
     const float min_p = sinp->min_p;
     const uint32_t top_k = sinp->top_k;
+    float cum_q_prod = 1.0f;
 
     for (uint32_t e = 0u; e < a.n_draft; ++e) {
         const float* pvals = q4df_p<const float>(a.part_vals) + static_cast<size_t>(e) * n_cand;
@@ -1371,18 +1375,13 @@ __global__ void __launch_bounds__(512) q4df_selector_walk_sampled_kernel(Q4DfSel
                 }
                 st->tok[e] = 0u;
                 st->conf[e] = 0.0f;
+                cum_q_prod = 0.0f;
                 s_prev = 0u;
             } else {
-                // Greedy confidence at temp=1 for adaptive draft length calibration.
-                float sum_g = 0.0f;
-                for (uint32_t i = 0u; i < n_valid; ++i) {
-                    sum_g += expf(ord_s[i] - ord_s[0]);
-                }
-                const float g_conf = (sum_g > 0.0f) ? (1.0f / sum_g) : 0.0f;
-
                 float q_prob[Q4DF_TOP_K];
                 for (uint32_t m = 0u; m < Q4DF_TOP_K; ++m) q_prob[m] = 0.0f;
 
+                uint32_t chosen_idx = 0u;
                 uint32_t chosen_tok = ord_id[0];
                 if (temp <= 0.0f || top_k == 1u) {
                     q_prob[0] = 1.0f;
@@ -1422,18 +1421,27 @@ __global__ void __launch_bounds__(512) q4df_selector_walk_sampled_kernel(Q4DfSel
                     for (uint32_t i = 0u; i < n_k; ++i) {
                         if (q_prob[i] > 0.0f) {
                             acc += q_prob[i];
+                            chosen_idx = i;
                             chosen_tok = ord_id[i];
                             if (acc > u) break;
                         }
                     }
                 }
 
+                // Exact Rényi-2 collision probability `sum_x q_e(x)^2`, independent of `u_draft[e]`.
+                float col_prob = 0.0f;
+                for (uint32_t m = 0u; m < n_valid; ++m) {
+                    col_prob = fmaf(q_prob[m], q_prob[m], col_prob);
+                }
+                const float unbiased_score = cum_q_prod * col_prob;
+                cum_q_prod *= q_prob[chosen_idx];
+
                 for (uint32_t m = 0u; m < Q4DF_TOP_K; ++m) {
                     out_ids[row_off + m] = (m < n_valid) ? ord_id[m] : 0xFFFFFFFFu;
                     out_probs[row_off + m] = (m < n_valid) ? q_prob[m] : 0.0f;
                 }
                 st->tok[e] = chosen_tok;
-                st->conf[e] = g_conf;
+                st->conf[e] = unbiased_score;
                 s_prev = chosen_tok;
             }
         }

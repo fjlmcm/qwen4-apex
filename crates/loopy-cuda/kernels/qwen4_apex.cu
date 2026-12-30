@@ -5532,8 +5532,9 @@ int32_t loopy_cuda_q4a_vec_add_f32(
 
 namespace {
 
+template <bool SNAP_SRC>
 __global__ void __launch_bounds__(256) q4a_p2p_pack_f32_to_bf16_kernel(
-    const float* __restrict__ src,
+    float* __restrict__ src,
     uint16_t* __restrict__ dst,
     uint32_t n_elems
 ) {
@@ -5554,12 +5555,33 @@ __global__ void __launch_bounds__(256) q4a_p2p_pack_f32_to_bf16_kernel(
             __builtin_memcpy(&packed.z, &h2, 4);
             __builtin_memcpy(&packed.w, &h3, 4);
             reinterpret_cast<uint4*>(dst)[tid] = packed;
+            if constexpr (SNAP_SRC) {
+                const float4 sa = make_float4(
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.x & 0xFFFFu)),
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.x >> 16)),
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.y & 0xFFFFu)),
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.y >> 16))
+                );
+                const float4 sb = make_float4(
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.z & 0xFFFFu)),
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.z >> 16)),
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.w & 0xFFFFu)),
+                    q4a_bf16_bits_to_f32(static_cast<uint16_t>(packed.w >> 16))
+                );
+                reinterpret_cast<float4*>(src)[tid * 2u] = sa;
+                reinterpret_cast<float4*>(src)[tid * 2u + 1u] = sb;
+            }
         }
         return;
     }
     if (tid < n_elems) {
         const __nv_bfloat16 bh = __float2bfloat16_rn(loopy_ld_act(&src[tid]));
-        __builtin_memcpy(&dst[tid], &bh, 2);
+        uint16_t bits;
+        __builtin_memcpy(&bits, &bh, 2);
+        dst[tid] = bits;
+        if constexpr (SNAP_SRC) {
+            src[tid] = q4a_bf16_bits_to_f32(bits);
+        }
     }
 }
 
@@ -5606,8 +5628,9 @@ __global__ void __launch_bounds__(256) q4a_p2p_bf16_to_f32_kernel(
 
 // LL16 tagged 16-byte packet P2P push/recv (`uint4`: 6 BF16 values in `.xyz` + 32-bit monotonic flag in `.w`).
 // Graph-capturable zero-event P2P transport over NVLink / direct PCIe BAR!
+template <bool SNAP_SRC>
 __global__ void __launch_bounds__(256) q4a_p2p_ll16_send_kernel(
-    const float* __restrict__ src,
+    float* __restrict__ src,
     uint4* __restrict__ dst_peer_ll16,
     uint32_t* __restrict__ seq_counter,
     uint32_t n_elems
@@ -5642,6 +5665,20 @@ __global__ void __launch_bounds__(256) q4a_p2p_ll16_send_kernel(
         asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
                      :: "l"(dst_peer_ll16 + pkt), "r"(u.x), "r"(u.y), "r"(u.z), "r"(u.w)
                      : "memory");
+        if constexpr (SNAP_SRC) {
+            const uint16_t b0 = static_cast<uint16_t>(u.x & 0xFFFFu);
+            const uint16_t b1 = static_cast<uint16_t>(u.x >> 16);
+            const uint16_t b2 = static_cast<uint16_t>(u.y & 0xFFFFu);
+            const uint16_t b3 = static_cast<uint16_t>(u.y >> 16);
+            const uint16_t b4 = static_cast<uint16_t>(u.z & 0xFFFFu);
+            const uint16_t b5 = static_cast<uint16_t>(u.z >> 16);
+            if (base + 0u < n_elems) src[base + 0u] = q4a_bf16_bits_to_f32(b0);
+            if (base + 1u < n_elems) src[base + 1u] = q4a_bf16_bits_to_f32(b1);
+            if (base + 2u < n_elems) src[base + 2u] = q4a_bf16_bits_to_f32(b2);
+            if (base + 3u < n_elems) src[base + 3u] = q4a_bf16_bits_to_f32(b3);
+            if (base + 4u < n_elems) src[base + 4u] = q4a_bf16_bits_to_f32(b4);
+            if (base + 5u < n_elems) src[base + 5u] = q4a_bf16_bits_to_f32(b5);
+        }
     }
     __syncthreads();
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
@@ -5712,9 +5749,29 @@ int32_t loopy_cuda_q4a_p2p_pack_f32_to_bf16(
     const uint32_t blocks = (work + 255u) / 256u;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
     loopy_launch_pdl(
-        q4a_p2p_pack_f32_to_bf16_kernel,
+        q4a_p2p_pack_f32_to_bf16_kernel<false>,
         blocks > 0u ? blocks : 1u, 256, 0, st,
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(src_f32)),
+        reinterpret_cast<float*>(static_cast<uintptr_t>(src_f32)),
+        reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(dst_bf16)),
+        n_elems
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_q4a_p2p_pack_and_snap_f32_to_bf16(
+    uint64_t stream,
+    uint64_t src_f32,
+    uint64_t dst_bf16,
+    uint32_t n_elems
+) {
+    if (n_elems == 0u) return 0;
+    const uint32_t work = ((n_elems & 7u) == 0u) ? (n_elems >> 3) : n_elems;
+    const uint32_t blocks = (work + 255u) / 256u;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    loopy_launch_pdl(
+        q4a_p2p_pack_f32_to_bf16_kernel<true>,
+        blocks > 0u ? blocks : 1u, 256, 0, st,
+        reinterpret_cast<float*>(static_cast<uintptr_t>(src_f32)),
         reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(dst_bf16)),
         n_elems
     );
@@ -5769,19 +5826,36 @@ int32_t loopy_cuda_q4a_p2p_ll16_send(
     uint32_t n_elems
 ) {
     if (n_elems == 0u) return 0;
-    const uint32_t n_pkts = (n_elems + 5u) / 6u;
-    const uint32_t blocks = min(32u, (n_pkts + 255u) / 256u);
     cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
     // Single-CTA / bounded-CTA tag update safety: grid <= 1 when updating seq_counter in-kernel.
     loopy_launch_pdl(
-        q4a_p2p_ll16_send_kernel,
+        q4a_p2p_ll16_send_kernel<false>,
         1u, 256, 0, st,
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(src_f32)),
+        reinterpret_cast<float*>(static_cast<uintptr_t>(src_f32)),
         reinterpret_cast<uint4*>(static_cast<uintptr_t>(dst_ll16_peer)),
         reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(seq_counter_dev)),
         n_elems
     );
-    (void)blocks;
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_q4a_p2p_ll16_send_and_snap(
+    uint64_t stream,
+    uint64_t src_f32,
+    uint64_t dst_ll16_peer,
+    uint64_t seq_counter_dev,
+    uint32_t n_elems
+) {
+    if (n_elems == 0u) return 0;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+    loopy_launch_pdl(
+        q4a_p2p_ll16_send_kernel<true>,
+        1u, 256, 0, st,
+        reinterpret_cast<float*>(static_cast<uintptr_t>(src_f32)),
+        reinterpret_cast<uint4*>(static_cast<uintptr_t>(dst_ll16_peer)),
+        reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(seq_counter_dev)),
+        n_elems
+    );
     return static_cast<int32_t>(cudaGetLastError());
 }
 

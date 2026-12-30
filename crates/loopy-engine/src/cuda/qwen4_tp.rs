@@ -1101,7 +1101,7 @@ impl Qwen4TpScratch {
         let total_wire = bf16_bytes + meta_bytes;
 
         if self.ll16_on && meta_bytes == 0 && n_tok <= 4 {
-            q4a::p2p_ll16_send(
+            q4a::p2p_ll16_send_and_snap(
                 stream0,
                 x_f32_ptr,
                 self.dev1_ll16_inbox.dev_ptr(),
@@ -1111,7 +1111,10 @@ impl Qwen4TpScratch {
             return Ok(true);
         }
 
-        q4a::p2p_pack_f32_to_bf16(
+        // Snap GPU 0's sublayer input (`cur`) to the exact BF16-rounded FP32 values sent to GPU 1
+        // so both GPUs' replicated MoE routers and replicated QSA Lightning Indexers see 100%
+        // bit-identical inputs and never disagree on boundary top-k experts or sparse KV blocks!
+        q4a::p2p_pack_and_snap_f32_to_bf16(
             stream0,
             x_f32_ptr,
             self.dev0_send_bf16.dev_ptr(),

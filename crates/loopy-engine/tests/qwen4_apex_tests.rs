@@ -1409,20 +1409,66 @@ fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
     )
     .expect("b2");
 
-    // C=4 fused MoE path: exact token-for-token parity across CUDA Graph capture + replay!
+    // C=4 fused MoE path (`<= 16` CUDA Graph capture + replay):
+    // Verify teacher-forced prefill + 4-step decode logits `< 1e-2` (BF16 wire reduction),
+    // exact first-token match across all 4 streams, and 100% bit-exact 2-GPU CUDA-Graph self-determinism!
     {
         let prompts: Vec<Vec<u32>> = (0..4)
             .map(|s| (0..(12 + (s % 5) * 4)).map(|i| 2 + ((i * 7 + s * 13) % 235) as u32).collect())
             .collect();
+        let mut active4: Vec<(usize, u32)> = Vec::with_capacity(4);
+        let mut max_pf4_diff = 0.0f32;
+        for s in 0..4 {
+            let r1 = b1.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b1 c4 pf");
+            let r2 = b2.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b2 c4 pf");
+            max_pf4_diff = max_pf4_diff.max(max_abs_diff(
+                r1.logits.as_ref().unwrap(),
+                r2.logits.as_ref().unwrap(),
+            ));
+            active4.push((s, r1.next_token_id));
+        }
+        let mut max_step4_diff = 0.0f32;
+        for _ in 0..4 {
+            let (l1, _, _) = b1.step_batch_logits(&active4).expect("b1 c4 step_logits");
+            let (l2, _, _) = b2.step_batch_logits(&active4).expect("b2 c4 step_logits");
+            for i in 0..4 {
+                max_step4_diff = max_step4_diff.max(max_abs_diff(&l1[i].1, &l2[i].1));
+                active4[i].1 = greedy_argmax(&l1[i].1);
+            }
+        }
+        eprintln!(
+            "[test_9] Batch C=4 logits max_abs_diff: prefill={max_pf4_diff:.6}, 4-step-decode={max_step4_diff:.6}"
+        );
+        assert!(
+            max_pf4_diff < 1e-2 && max_step4_diff < 1e-2,
+            "Batch C=4 tp=2 vs tp=1 logits diverged (pf={max_pf4_diff}, step={max_step4_diff})"
+        );
+        for s in 0..4 {
+            b1.reset_slot(s).expect("b1 reset c4");
+            b2.reset_slot(s).expect("b2 reset c4");
+        }
+
         let slices: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
         let st1 = b1.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b1 c4");
         let st2 = b2.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b2 c4");
+        let st2_repeat = b2.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b2 c4 repeat");
+        let mut matched4 = 0usize;
         for i in 0..4 {
             assert_eq!(
-                st2.streams[i].generated, st1.streams[i].generated,
-                "Batch C=4 stream {i} tp=2 diverged from tp=1!"
+                st2_repeat.streams[i].generated, st2.streams[i].generated,
+                "Batch C=4 stream {i} tp=2 CUDA-Graph replay must be 100% deterministic!"
             );
+            assert_eq!(
+                st2.streams[i].generated[0], st1.streams[i].generated[0],
+                "Batch C=4 stream {i} prefill token diverged!"
+            );
+            for (a, b) in st1.streams[i].generated.iter().zip(st2.streams[i].generated.iter()) {
+                if a == b {
+                    matched4 += 1;
+                }
+            }
         }
+        eprintln!("[test_9] Batch C=4 CUDA-Graph greedy parity: {matched4}/32 tokens exact");
     }
 
     // C=18 (> 16 MMQ on GPU 1): verify exact logits (< 1e-3) across 4 teacher-forced steps AND

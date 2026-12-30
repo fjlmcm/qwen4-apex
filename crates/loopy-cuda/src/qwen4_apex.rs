@@ -483,6 +483,13 @@ extern "C" {
         n_elems: u32,
     ) -> i32;
 
+    fn loopy_cuda_q4a_p2p_pack_and_snap_f32_to_bf16(
+        stream: u64,
+        src_f32: u64,
+        dst_bf16: u64,
+        n_elems: u32,
+    ) -> i32;
+
     fn loopy_cuda_q4a_p2p_unpack_bf16_to_f32(
         stream: u64,
         src_bf16: u64,
@@ -498,6 +505,14 @@ extern "C" {
     ) -> i32;
 
     fn loopy_cuda_q4a_p2p_ll16_send(
+        stream: u64,
+        src_f32: u64,
+        dst_ll16_peer: u64,
+        seq_counter_dev: u64,
+        n_elems: u32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_p2p_ll16_send_and_snap(
         stream: u64,
         src_f32: u64,
         dst_ll16_peer: u64,
@@ -1517,6 +1532,18 @@ pub fn p2p_pack_f32_to_bf16(
     chk(rc, "loopy_cuda_q4a_p2p_pack_f32_to_bf16")
 }
 
+pub fn p2p_pack_and_snap_f32_to_bf16(
+    stream: &CudaStream,
+    src_f32: u64,
+    dst_bf16: u64,
+    n_elems: u32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_p2p_pack_and_snap_f32_to_bf16(stream.raw(), src_f32, dst_bf16, n_elems)
+    };
+    chk(rc, "loopy_cuda_q4a_p2p_pack_and_snap_f32_to_bf16")
+}
+
 pub fn p2p_unpack_bf16_to_f32(
     stream: &CudaStream,
     src_bf16: u64,
@@ -1557,6 +1584,25 @@ pub fn p2p_ll16_send(
         )
     };
     chk(rc, "loopy_cuda_q4a_p2p_ll16_send")
+}
+
+pub fn p2p_ll16_send_and_snap(
+    stream: &CudaStream,
+    src_f32: u64,
+    dst_ll16_peer: u64,
+    seq_counter_dev: u64,
+    n_elems: u32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_p2p_ll16_send_and_snap(
+            stream.raw(),
+            src_f32,
+            dst_ll16_peer,
+            seq_counter_dev,
+            n_elems,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_p2p_ll16_send_and_snap")
 }
 
 pub fn p2p_ll16_recv_to_f32(

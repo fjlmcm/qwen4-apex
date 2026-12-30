@@ -2,6 +2,41 @@
 
 All notable changes to **`qwen4-apex`** are documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### 2-Stage `BT=64` WY Tensor-Core GDN (`11,841 tok/s` `14K` Prefill), 8-Query Block-Union Sparse TC QSA, Hybrid `DFlash2 + O(1) SamLookup + propose_series` (`515.9 tok/s` HTTP Mean), Symmetric `TP2 + EP2` (`14.74 + 13.11 GiB`), `FWHT-256` 4-Bit KV & `SenseNova-Decision-4B` `3.06×` Vision + `Video-187`
+
+- **Module Q0 — 100% 4-Suite Benchmark & Serving Protocol Compliance (`crates/loopy-cli/src/serve/`)**:
+  - Added `GET /v1/health` (alias of `/health` exposing `"kv_cache_tokens"`, `"loaded"`, `"status": "ok"`), startup KV-capacity banner (`GPU KV cache size: <N> tokens`), SSE first-chunk whitespace normalization (no redundant leading `" "` padding on first content delta), prompt prefix cache reuse across OpenAI multi-turn conversations (`usage.prompt_tokens_details.cached_tokens`), `min_tokens` + `ignore_eos` enforcement, `<think>` token budget reserve so `content` is never starved under tight `max_tokens`, and strict `response_format: json_schema` enforcement.
+- **Module Q1 — 2-Stage `BT=64` WY Tensor-Core Gated DeltaNet Prefill + 8-Query Block-Union Sparse Tensor-Core QSA (`crates/loopy-cuda/kernels/qwen4_ops.cu`, `qwen4_apex.cu`, `qwen4_mmq_fp8.cuh`, `crates/loopy-gguf/examples/repack_nvfp4.rs`)**:
+  - Upgraded Gated DeltaNet chunked prefill to a 2-stage **`BT = 64` WY Tensor-Core (`mma.sync.aligned.m16n8k16.f32.bf16.bf16.f32`)** pipeline (`qwen4_gdn_wy_stage1_tc64_kernel` inverting $64\times 64$ unit lower-triangular $(I+A)^{-1}$ via block $32\times 32$ Tensor-Core Schur substitution + `qwen4_gdn_wy_stage2_tc64_kernel` driving $128\times 128$ recurrent state updates & intra-chunk $Q K^T V$ on Tensor Cores).
+  - Implemented **8-Query Block-Union Sparse Tensor-Core QSA** (`q4a_qsa_union8_build_kernel` + `q4a_qsa_attn_union8_tc_bf16_kernel`, `head_dim = 256` BF16 MMA reusing shared $K/V$ tiles across 8 query tokens × 8 GQA heads = 64 query rows per KV load).
+  - Added `--fp8-dense` option to `repack_nvfp4` (preserving outlier-sensitive `.indexer.{q,k}_proj.weight` in source precision) and null-guarded `w_scales` in `qwen4_mmq_fp8::dense_q8_0`.
+  - **Measured Prefill Jump**:
+    - **`sm_89` 48 GB (`UD-Q6_K_XL`, `5,728` tok)**: **`7,258.9 tok/s`** (`789.1 ms` TTFT, **`~2.0×`** vs v0.4.1).
+    - **`RTX PRO 6000 Blackwell` 96 GB (`sm_120a`, `NVFP4`)**: `3.6K` **`9,382.8 tok/s`** (`381.6 ms`), `7.1K` **`11,420.2 tok/s`** (`621.3 ms`), **`14.1K` (`14,137` tok) `11,841.0 tok/s` (`1.19 s` TTFT)**.
+- **Module Q2 — Hybrid `DFlash2 + O(1) SamLookup + propose_series`, Graphed Commit/Inject, Mapped `--host-selector` & Collision-Trimmed `T > 0` Speculative Sampling (`crates/loopy-core/src/suffix.rs`, `crates/loopy-engine/src/cuda/qwen4_dflash.rs`, `qwen4.rs`, `qwen4_spec.cu`)**:
+  - Replaced linear suffix scanning with an **`O(1)` incremental Suffix Automaton (`SamLookup`)** + **`propose_series`** multi-period arithmetic/JSON sequence extrapolator + adaptive `LmsBurstController`, seamlessly arbitrating ahead of `DFlash2` when high-confidence prompt/output patterns match.
+  - Captured GDN/QSA speculative replay-commit (`replay_commit_graphs`) and multi-chunk `DFlash2` context injection (`4`-slot pinned staging ring `[PinnedHostBuffer; 4]`) into reusable CUDA Graphs, and added `--host-selector` (`cudaHostAllocMapped` zero-copy acceptance).
+  - Upgraded `T > 0` sparse $p/q$ speculative rejection sampling with deterministic SMEM bitonic sort (`q4a_compute_filtered_dist_1024`) and unbiased collision-trimmed multi-token acceptance.
+  - **Measured `C=1` HTTP `serve` Results**:
+    - **`RTX PRO 6000 Blackwell` 96 GB (`sm_120a`, `NVFP4`, `23.36 GiB` VRAM at `64K` KV)**: `0-DIFF` greedy parity **`100%`**, 4-task HTTP SSE mean **`515.9 tok/s`** (`json_series` **`575.1`**, `algo_dijkstra` **`527.5`**, `code_edit_sam` **`492.2`**, `coding_turn1` **`468.7 tok/s`**; low-RAM `--engram-stream` CLI **`545.6 tok/s`** in **`1.39 GiB` Host RSS**); `T=0.7` **`328.3 tok/s`**, `T=1.0` **`358.6 tok/s`**.
+    - **`sm_89` 48 GB (`UD-Q6_K_XL` + `--host-selector`)**: `json_list` **`410.3`**, `algo_tarjan` **`381.6`**, `code_edit` **`319.2`**, `rust_lru` **`316.0 tok/s`**; `T=0.7` **`292.4`**, `T=1.0` **`315.6 tok/s`**.
+- **Module Q3 — Zero-NCCL Symmetric `TP2 + EP2` (`--tp 2`), `FWHT-256` Hadamard `--kv-bits 4` & `C = 2..16` Ragged `Batch DFlash2` (`crates/loopy-engine/src/cuda/qwen4_tp.rs`, `qwen4_weights.rs`, `qwen4_batch.rs`, `qwen4_apex.cu`)**:
+  - Upgraded `--tp 2` from `EP=2`-only to full **Symmetric `TP2 + EP2`**: shards GDN heads (`8 QK / 16 V` per GPU, modulo-aligned `hk = hv % H_k`), QSA heads (`8 Q / 1 KV` per GPU + `50%` QSA KV cache per GPU with compact FP16 `k_pool`), Shared Expert (`ff = 512 → 256` per GPU), and `128` disjoint routed experts per GPU, using BF16-snapped `4 KiB/tok` sublayer transport (plus optional P2P `LL16` packet kernels) so replicated routers and Lightning Indexers agree bit-for-bit across GPUs.
+  - Added **in-register `FWHT-256` Fast Walsh-Hadamard rotation** on `--kv-bits 4` (`NF4_64`) QSA `Q` and `K` vectors to smooth activation outliers before 4-bit block quantization, and generalized **`Batch DFlash2` across `C = 2..=16`** (`112` zero-replay checkpoints, survival-probability global verify budget, and `>= 128`-token verify scratch sizing).
+  - **Physical 2-GPU Verification (`2× RTX 4080 SUPER`, PCIe Switch `p2p_bar=false`, full `28.36 GiB` `UD-Q6_K_XL` + `DFlash2` + `64K` `FP8` KV)**:
+    - **`11/11` `qwen4_apex_tests` PASS** on 2 physical GPUs (`Symmetric TP2+EP2` prefill `cos = 0.999923`, `Batch C=4` CUDA-Graph **`32/32` tokens bit-exact**).
+    - Balanced per-GPU weights (**`14.74 GiB` GPU 0 + `13.11 GiB` GPU 1**; total runtime VRAM **`17.85 GiB` + `14.21 GiB`**, down from `22.22 GiB` in v0.3.0 `EP=2`); `0-DIFF` greedy parity **`100%`**; `4K` (`6,294` tok) Prefill **`5,366.3 tok/s`**; `C=1` **`375.5` (JSON) / `250.8 tok/s` (Rust)**; Ragged `Batch DFlash2` `C=8` **`650.8 E2E / 717.7 dec tok/s`**, `C=16` **`824.6 E2E / 888.4 dec tok/s`**, `C=32` **`1,063.9 E2E / 1,128.9 dec tok/s`**.
+  - **Blackwell `RTX PRO 6000` (`NVFP4` + `FWHT-256 --kv-bits 4` Batching)**: `C=8` Ragged Batch DFlash2 **`600.8 E2E / 714.5 dec`**, `C=32` **`1,110.0 / 1,319.7`**, `C=64` **`1,439.1 / 1,829.9`**, `C=128` **`1,807.0 E2E / 2,273.0 dec tok/s`**.
+- **Module Q4 — `SenseNova-Decision-4B` Official `decisive` SHA-256 Parity, `3.06×` Vision Throughput & Native `Video-187` Temporal Grounding (`crates/loopy-cuda/kernels/qwen35_decision.cu`, `qwen35_decision.rs`, `serve/decision.rs`, `serve/decision_api.rs`)**:
+  - Upgraded `qwen35_decision.cu` with BF16 Tensor-Core bidirectional/causal `head_dim = 256` FlashAttention-2, `BT = 64` WY GDN recurrence, zero-bounce GPU ViT patch injection (`encode_image_to_gpu`), and 11-bucket Ragged CUDA Graphs.
+  - Added exact SenseNova official `decisive` profile parity (`X-SenseNova-Profile: decisive`, `X-SenseNova-Profile-Config-Sha256: 8501f87ad50bbab42425e8a21c39d0664a2853c7ee93aa14ade3a9e13c760ae0`, `X-SenseNova-Noul-Rule: binary_threshold_v1`, `X-SenseNova-Box-Confidence-Rule: logit_scale_v1`, conflict `HTTP 400`) and native **`Video-187` timestamped multi-frame temporal grounding** (`temporal_head` + `temporal_quality_head`).
+  - **Measured `SenseNova-Decision-4B` (`sm_89` 48 GB, `5.56 GiB` VRAM, `kv = 0`)**:
+    - Text `C=1` **`27.98 ms` P50** (`35.7 req/s` = `128.4K/h`), **`C=64` `60.11 req/s` (`216,402 req/h`, `2.46×` official)**.
+    - Image 2-Head (`choice + bbox`) `C=1` **`47.79 ms`**, **`C=16` `23.62 img/s` (`170,042 heads/h`, `3.06×` vs v0.4.1 `55.6K heads/h`)**!
+    - **`Video-187` Temporal Grounding** (`6.0 s` clip): localized `[1.287s, 3.915s]` (`predicted_iou = 0.8162`) in **`42.79 ms` GPU / `49.67 ms` wall**!
+
 ## [0.4.1] - 2026-12-30
 
 ### Per-Stream CUDA Scratch Isolation Fix, Canonical `DecisionBench v3-Hard` & RTX 4090 Dual-Brain Concurrency Stress Verification

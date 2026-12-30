@@ -328,7 +328,7 @@ pub struct CudaQwen4DFlash2Drafter {
     taps_pending: bool,
     inject_pending: bool,
     inj_pos_buf: Arc<CudaBuffer>,
-    inj_pos_host: PinnedHostBuffer,
+    inj_pos_hosts: [PinnedHostBuffer; 4],
     inject_graphs: HashMap<(u32, u32, u64), CudaGraphExec>,
 
     // Target weights / drafter weights
@@ -638,7 +638,12 @@ impl CudaQwen4DFlash2Drafter {
             .dev_ptr();
 
         let inj_pos_buf = up.alloc(16, "q4df_inj_pos")?;
-        let inj_pos_host = PinnedHostBuffer::alloc(16)?;
+        let inj_pos_hosts = [
+            PinnedHostBuffer::alloc(16)?,
+            PinnedHostBuffer::alloc(16)?,
+            PinnedHostBuffer::alloc(16)?,
+            PinnedHostBuffer::alloc(16)?,
+        ];
         let vram_bytes = up.bytes;
         let inject_stream = CudaStream::new()?;
         let taps_ready_ev = CudaEvent::new()?;
@@ -667,7 +672,7 @@ impl CudaQwen4DFlash2Drafter {
             taps_pending: false,
             inject_pending: false,
             inj_pos_buf,
-            inj_pos_host,
+            inj_pos_hosts,
             inject_graphs: HashMap::new(),
             target_embd,
             target_lm_head,
@@ -1312,11 +1317,12 @@ impl CudaQwen4DFlash2Drafter {
             let chunk_u32 = chunk as u32;
 
             if use_inject_graph && tap_off_u32 <= 48 {
+                let slot_idx = (off / 16) & 3;
                 let pos_val = [(pos0 + off) as u32, 0, 0, 0];
-                self.inj_pos_host.write_pod(&pos_val)?;
+                self.inj_pos_hosts[slot_idx].write_pod(&pos_val)?;
                 self.inj_pos_buf.upload_from_pinned_async(
                     &self.inject_stream,
-                    &self.inj_pos_host,
+                    &self.inj_pos_hosts[slot_idx],
                     16,
                 )?;
                 let gkey = (tap_off_u32, chunk_u32, taps_sig);

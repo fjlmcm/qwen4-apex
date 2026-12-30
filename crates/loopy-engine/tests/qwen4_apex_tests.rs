@@ -1354,8 +1354,9 @@ fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
     let pf2 = eng2.prefill(&prompt, SamplingMode::Logits).expect("pf2");
     let diff_pf = max_abs_diff(pf1.logits.as_ref().unwrap(), pf2.logits.as_ref().unwrap());
     eprintln!("[test_9] single-stream prefill max_abs_diff = {diff_pf:.6}");
+    // Cross-GPU sublayer communication uses BF16 wire reduction (1 ULP = 2^-7 ≈ 7.8e-3).
     assert!(
-        diff_pf < 1e-3,
+        diff_pf < 1e-2,
         "tp=2 vs tp=1 prefill logits max_abs_diff={diff_pf} too large!"
     );
     assert_eq!(pf1.next_token_id, pf2.next_token_id);
@@ -1455,7 +1456,7 @@ fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
             "[test_9] Batch C=18 logits max_abs_diff: prefill={max_pf_diff:.6}, 4-step-decode={max_step_diff:.6}"
         );
         assert!(
-            max_pf_diff < 1e-3 && max_step_diff < 1e-3,
+            max_pf_diff < 1e-2 && max_step_diff < 1e-2,
             "Batch C=18 tp=2 vs tp=1 logits diverged (pf={max_pf_diff}, step={max_step_diff})"
         );
 
@@ -1476,6 +1477,43 @@ fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
             matched * 100 >= total * 95,
             "Batch C=18 CUDA-Graph parity too low: {matched}/{total}"
         );
+    }
+
+    // 3. Full Symmetric `TP2 + EP2` (sharded GDN heads + sharded QSA KV heads + sharded Shared Expert + EP=2 MoE):
+    {
+        let mut sym_spec = spec.clone();
+        sym_spec.ssm_group_count = 4;
+        sym_spec.ssm_time_step_rank = 8;
+        sym_spec.shared_expert_ff = 512;
+        let sym_raw = build_mini_qwen4_gguf(&sym_spec);
+        let s_gguf1 = Arc::new(GgufFile::from_bytes(sym_raw.clone()).expect("sym gguf 1"));
+        let s_gguf2 = Arc::new(GgufFile::from_bytes(sym_raw).expect("sym gguf 2"));
+        let s_dev0 = Device::new(0).expect("cuda device 0");
+        let sw1 = Arc::new(
+            Qwen4Weights::load_from_gguf_file_with_tp(s_dev0.clone(), s_gguf1, true, 1)
+                .expect("load sym tp=1"),
+        );
+        let sw2 = Arc::new(
+            Qwen4Weights::load_from_gguf_file_with_tp(s_dev0, s_gguf2, true, 2)
+                .expect("load sym tp=2"),
+        );
+        assert!(
+            sw2.tp_peer().is_some_and(|p| p.symmetric_tp2),
+            "expected symmetric_tp2=true on superblock-aligned spec!"
+        );
+        let mut se1 = CudaQwen4Engine::new(Arc::clone(&sw1), EngineConfig::default()).expect("se1");
+        let mut se2 = CudaQwen4Engine::new(Arc::clone(&sw2), EngineConfig::default()).expect("se2");
+        let spf1 = se1.prefill(&prompt, SamplingMode::Logits).expect("spf1");
+        let spf2 = se2.prefill(&prompt, SamplingMode::Logits).expect("spf2");
+        let sdiff = max_abs_diff(spf1.logits.as_ref().unwrap(), spf2.logits.as_ref().unwrap());
+        eprintln!("[test_9] Symmetric TP2+EP2 prefill max_abs_diff = {sdiff:.6}");
+        assert!(sdiff < 1e-2, "Symmetric TP2+EP2 prefill max_abs_diff={sdiff} too large!");
+        assert_eq!(spf1.next_token_id, spf2.next_token_id);
+        let sout1 = se1.generate_with_callback(&prompt, &cfg_off, |_| true).expect("sym tp1 off").token_ids;
+        let sout2 = se2.generate_with_callback(&prompt, &cfg_off, |_| true).expect("sym tp2 off").token_ids;
+        let sout2_mtp = se2.generate_with_callback(&prompt, &cfg_mtp, |_| true).expect("sym tp2 mtp").token_ids;
+        assert_eq!(sout2, sout1, "Symmetric TP2+EP2 Off decode must match tp=1!");
+        assert_eq!(sout2_mtp, sout1, "Symmetric TP2+EP2 MTP decode must match tp=1!");
     }
 }
 

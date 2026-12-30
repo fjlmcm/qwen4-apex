@@ -705,7 +705,8 @@ inline bool dense_q8_0(
     uint32_t ldo = 0u,
     bool force_enable = false
 ) {
-    if (!(q8_fp8_tc_enabled() || (force_enable && hardware_enabled()))
+    if (w_qs == nullptr || w_scales == nullptr
+        || !(q8_fp8_tc_enabled() || (force_enable && hardware_enabled()))
         || n_tok < 8u || (K % 64u) != 0u || scratch == nullptr) {
         return false;
     }

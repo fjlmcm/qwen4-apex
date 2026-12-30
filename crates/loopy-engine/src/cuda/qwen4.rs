@@ -3118,6 +3118,7 @@ impl CudaQwen4Engine {
             .is_some_and(|r| r.max_verify < needed_tok);
         if self.replay.is_none() || need_grow {
             let existing_ssm_b = if need_grow {
+                self.sync_state_bank_to_zero()?;
                 self.stream.synchronize()?;
                 let ssm_b = self.replay.take().map(|r| r.ssm_arena_b);
                 self.invalidate_graphs();

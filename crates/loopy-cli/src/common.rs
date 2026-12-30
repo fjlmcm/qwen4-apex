@@ -90,7 +90,7 @@ pub struct RuntimeOpts {
     #[arg(long)]
     pub kv_bits: Option<u8>,
 
-    /// Zero-NCCL CUDA P2P multi-GPU parallelism across local GPUs (`1` or `2`; EP=2 MoE expert parallelism on Qwen4 via `LOOPY_QWEN4_TP`, TP=2 on Muse Glimmer via `LOOPY_GLIMMER_TP`).
+    /// Zero-NCCL CUDA P2P multi-GPU parallelism across local GPUs (`1` or `2`; symmetric `TP2 + EP2` across GDN, QSA, Shared Expert & Routed MoE on Qwen4 via `LOOPY_QWEN4_TP`, TP=2 on Muse Glimmer via `LOOPY_GLIMMER_TP`).
     #[arg(long)]
     pub tp: Option<usize>,
 
@@ -197,7 +197,7 @@ impl RuntimeOpts {
         };
         anyhow::ensure!(
             tp == 1 || tp == 2,
-            "Qwen4 --tp supports 1 or 2 (Zero-NCCL P2P EP=2), got {tp}"
+            "Qwen4 --tp supports 1 or 2 (Zero-NCCL P2P TP2+EP2), got {tp}"
         );
         Ok(tp)
     }

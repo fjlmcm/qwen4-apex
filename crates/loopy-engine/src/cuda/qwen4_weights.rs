@@ -13,7 +13,9 @@ use loopy_cuda::{
 };
 use loopy_gguf::{dequantize_row, GgmlType, GgufFile, TensorInfo};
 
-use crate::cuda::qwen4_tp::{Qwen4TpPeer, Qwen4TpPeerLayer};
+use crate::cuda::qwen4_tp::{
+    can_tp2_symmetric, make_tp2_local_config, Qwen4TpPeer, Qwen4TpPeerLayer, Qwen4TpPeerShexp,
+};
 use crate::cuda::weights::{CudaPackedQ4Parts, CudaPackedQ6KParts};
 use crate::error::{EngineError, Result};
 
@@ -634,6 +636,16 @@ impl Qwen4Uploader {
         name: &str,
         expected_len: usize,
     ) -> Result<CudaBufferView> {
+        self.upload_1d_f32_ranges(gguf, name, expected_len, &[(0, expected_len)])
+    }
+
+    pub(crate) fn upload_1d_f32_ranges(
+        &mut self,
+        gguf: &GgufFile,
+        name: &str,
+        expected_len: usize,
+        ranges: &[(usize, usize)],
+    ) -> Result<CudaBufferView> {
         let info = gguf.require_tensor(name)?;
         if info.n_elements() != expected_len {
             return Err(EngineError::InvalidArgument(format!(
@@ -642,7 +654,162 @@ impl Qwen4Uploader {
             )));
         }
         let f32s = gguf.dequantize_tensor(name)?;
-        self.upload_f32_slice(&f32s, name)
+        let out_len: usize = ranges.iter().map(|&(_, len)| len).sum();
+        let mut sliced = Vec::with_capacity(out_len);
+        for &(off, len) in ranges {
+            sliced.extend_from_slice(&f32s[off..off + len]);
+        }
+        self.upload_f32_slice(&sliced, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_matrix_2d_submatrix(
+        &mut self,
+        gguf: &GgufFile,
+        name: &str,
+        expected_cols: usize,
+        expected_rows: usize,
+        row_ranges: &[(usize, usize)],
+        col_ranges: &[(usize, usize)],
+        evict: bool,
+    ) -> Result<Qwen4MatrixWeight> {
+        let is_full = row_ranges == [(0, expected_rows)] && col_ranges == [(0, expected_cols)];
+        if is_full && evict {
+            return self.upload_matrix_2d(gguf, name, expected_cols, expected_rows);
+        }
+        let info = gguf.require_tensor(name)?;
+        if info.dims[0] as usize != expected_cols || info.dims[1] as usize != expected_rows {
+            return Err(EngineError::InvalidArgument(format!(
+                "tensor '{name}' dims {:?} != [{expected_cols}, {expected_rows}]",
+                info.dims
+            )));
+        }
+        let raw = gguf.tensor_data(info);
+        let out_rows: usize = row_ranges.iter().map(|&(_, len)| len).sum();
+        let out_cols: usize = col_ranges.iter().map(|&(_, len)| len).sum();
+        let full_row_bytes = info.ggml_type.row_byte_size(expected_cols as u64)?;
+        let out_row_bytes = info.ggml_type.row_byte_size(out_cols as u64)?;
+
+        let mut sliced_raw: Vec<u8> = Vec::new();
+        let use_full_raw = is_full;
+        if !use_full_raw {
+            sliced_raw.reserve(out_rows * out_row_bytes);
+            let mut byte_col_ranges = Vec::with_capacity(col_ranges.len());
+            for &(c_off, c_len) in col_ranges {
+                let b_off = info.ggml_type.row_byte_size(c_off as u64)?;
+                let b_len = info.ggml_type.row_byte_size(c_len as u64)?;
+                byte_col_ranges.push((b_off, b_len));
+            }
+            for &(r_off, r_len) in row_ranges {
+                for r in r_off..(r_off + r_len) {
+                    let src_row = &raw[r * full_row_bytes..(r + 1) * full_row_bytes];
+                    for &(b_off, b_len) in &byte_col_ranges {
+                        sliced_raw.extend_from_slice(&src_row[b_off..b_off + b_len]);
+                    }
+                }
+            }
+        }
+        let active_raw: &[u8] = if use_full_raw { raw } else { &sliced_raw };
+
+        if info.ggml_type == GgmlType::F8_E4M3 {
+            if out_cols % 16 != 0 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "FP8 submatrix '{name}' out_cols={out_cols} must be a multiple of 16"
+                )));
+            }
+            let qs_view = self.upload_bytes(active_raw, name)?;
+            let scale_name = name
+                .strip_suffix(".weight")
+                .map(|stem| format!("{stem}.scale"));
+            let scales = if let Some(ref sn) = scale_name {
+                if gguf.tensor(sn).is_some() {
+                    if expected_cols % 64 != 0 || out_cols % 64 != 0 {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "block-64 FP8 submatrix '{name}' cols ({expected_cols}->{out_cols}) must align to 64"
+                        )));
+                    }
+                    let full_sc_cols = expected_cols / 64;
+                    let out_sc_cols = out_cols / 64;
+                    let s_info = gguf.require_tensor(sn)?;
+                    if s_info.n_elements() != expected_rows * full_sc_cols {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "tensor '{sn}' element count {} != expected {}",
+                            s_info.n_elements(),
+                            expected_rows * full_sc_cols
+                        )));
+                    }
+                    let f32s = gguf.dequantize_tensor(sn)?;
+                    let mut sc_sliced = Vec::with_capacity(out_rows * out_sc_cols);
+                    for &(r_off, r_len) in row_ranges {
+                        for r in r_off..(r_off + r_len) {
+                            let srow = &f32s[r * full_sc_cols..(r + 1) * full_sc_cols];
+                            for &(c_off, c_len) in col_ranges {
+                                sc_sliced.extend_from_slice(&srow[c_off / 64..(c_off + c_len) / 64]);
+                            }
+                        }
+                    }
+                    Some(self.upload_f32_slice(&sc_sliced, sn)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let sc_bytes = scales.as_ref().map_or(0, |v| v.len);
+            if evict {
+                self.evict_tensor_pages(gguf, raw);
+            }
+            return Ok(Qwen4MatrixWeight::FP8(CudaPackedFp8Parts {
+                qs: qs_view,
+                scales,
+                n_rows: out_rows,
+                n_cols: out_cols,
+                byte_size: active_raw.len() + sc_bytes,
+            }));
+        }
+
+        if info.ggml_type == GgmlType::NVFP4 {
+            let scale_name = name
+                .strip_suffix(".weight")
+                .map(|stem| format!("{stem}.scale"));
+            let tensor_scales = if let Some(ref sn) = scale_name {
+                if gguf.tensor(sn).is_some() {
+                    let f32s = gguf.dequantize_tensor(sn)?;
+                    let slice = if f32s.len() == expected_rows && !use_full_raw {
+                        let mut v = Vec::with_capacity(out_rows);
+                        for &(r_off, r_len) in row_ranges {
+                            v.extend_from_slice(&f32s[r_off..r_off + r_len]);
+                        }
+                        v
+                    } else {
+                        f32s
+                    };
+                    Some(self.upload_f32_slice(&slice, sn)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mat = self.upload_nvfp4_moe_rows(
+                active_raw,
+                out_rows,
+                out_cols,
+                out_rows,
+                tensor_scales,
+                name,
+            )?;
+            if evict {
+                self.evict_tensor_pages(gguf, raw);
+            }
+            return Ok(mat);
+        }
+
+        let mat = self.upload_matrix_rows(info.ggml_type, active_raw, out_rows, out_cols, name)?;
+        if evict {
+            self.evict_tensor_pages(gguf, raw);
+        }
+        Ok(mat)
     }
 
     fn upload_ple_conv1d_f16(
@@ -1233,18 +1400,578 @@ impl Qwen4Uploader {
         Ok((g, u))
     }
 
-    /// Uploads the peer GPU's disjoint routed experts `[exp_start..exp_start+exp_count)` for one layer.
+    /// Uploads GDN or QSA attention weights for `rank in {0, 1}` (sharded 50/50 when `symmetric_tp2`).
+    fn load_attn_sharded(
+        &mut self,
+        gguf: &GgufFile,
+        full_cfg: &Qwen4Config,
+        layer_idx: usize,
+        rank: usize,
+        symmetric_tp2: bool,
+        evict: bool,
+    ) -> Result<Qwen4AttentionWeights> {
+        let lcfg = &full_cfg.layers[layer_idx];
+        let d = full_cfg.hidden_size;
+
+        if lcfg.is_recurrent {
+            let full_hk = full_cfg.ssm_group_count;
+            let full_hv = full_cfg.ssm_time_step_rank;
+            let hd_s = full_cfg.ssm_state_size;
+            let d_conv = full_cfg.ssm_conv_kernel;
+            let full_key_dim = full_cfg.ssm_key_dim();
+            let full_val_dim = full_cfg.ssm_value_dim();
+            let full_conv_ch = full_cfg.ssm_conv_channels();
+
+            let (q_ranges, k_ranges, v_head_ranges, v_dim_ranges, loc_hv, loc_conv_ch) =
+                if symmetric_tp2 {
+                    let half_hk = full_hk / 2;
+                    let groups = full_hv / full_hk;
+                    let half_kdim = half_hk * hd_s;
+                    let q_r = vec![(rank * half_kdim, half_kdim)];
+                    let k_r = vec![(rank * half_kdim, half_kdim)];
+                    let mut vh_r = Vec::with_capacity(groups);
+                    let mut vd_r = Vec::with_capacity(groups);
+                    for g in 0..groups {
+                        let h_off = g * full_hk + rank * half_hk;
+                        vh_r.push((h_off, half_hk));
+                        vd_r.push((h_off * hd_s, half_kdim));
+                    }
+                    (q_r, k_r, vh_r, vd_r, full_hv / 2, full_conv_ch / 2)
+                } else {
+                    (
+                        vec![(0, full_key_dim)],
+                        vec![(0, full_key_dim)],
+                        vec![(0, full_hv)],
+                        vec![(0, full_val_dim)],
+                        full_hv,
+                        full_conv_ch,
+                    )
+                };
+
+            let mut conv_ranges = Vec::with_capacity(2 + v_dim_ranges.len());
+            conv_ranges.extend_from_slice(&q_ranges);
+            for &(off, len) in &k_ranges {
+                conv_ranges.push((full_key_dim + off, len));
+            }
+            for &(off, len) in &v_dim_ranges {
+                conv_ranges.push((2 * full_key_dim + off, len));
+            }
+
+            let merged_qkvg_name = format!("blk.{layer_idx}.attn_qkv_gate.weight");
+            let qkv_gate = if gguf.tensor(&merged_qkvg_name).is_some() {
+                let mut qkvg_ranges = conv_ranges.clone();
+                for &(off, len) in &v_dim_ranges {
+                    qkvg_ranges.push((full_conv_ch + off, len));
+                }
+                Qwen4GdnQkvGate::Merged(self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &merged_qkvg_name,
+                    d,
+                    full_conv_ch + full_val_dim,
+                    &qkvg_ranges,
+                    &[(0, d)],
+                    evict,
+                )?)
+            } else {
+                let qkv = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &format!("blk.{layer_idx}.attn_qkv.weight"),
+                    d,
+                    full_conv_ch,
+                    &conv_ranges,
+                    &[(0, d)],
+                    evict,
+                )?;
+                let gate = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &format!("blk.{layer_idx}.attn_gate.weight"),
+                    d,
+                    full_val_dim,
+                    &v_dim_ranges,
+                    &[(0, d)],
+                    evict,
+                )?;
+                Qwen4GdnQkvGate::Split { qkv, gate }
+            };
+
+            let merged_ba_name = format!("blk.{layer_idx}.ssm_beta_alpha.weight");
+            let beta_alpha = if let Some(ba_info) = gguf.tensor(&merged_ba_name) {
+                if ba_info.dims[0] as usize != d || ba_info.dims[1] as usize != 2 * full_hv {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "tensor '{merged_ba_name}' dims {:?} != [{d}, {}]",
+                        ba_info.dims,
+                        2 * full_hv
+                    )));
+                }
+                let mut ba_ranges = Vec::with_capacity(2 * v_head_ranges.len());
+                ba_ranges.extend_from_slice(&v_head_ranges);
+                for &(h_off, h_len) in &v_head_ranges {
+                    ba_ranges.push((full_hv + h_off, h_len));
+                }
+                let mat = if ba_info.ggml_type == GgmlType::F32 {
+                    self.upload_matrix_2d_submatrix(
+                        gguf,
+                        &merged_ba_name,
+                        d,
+                        2 * full_hv,
+                        &ba_ranges,
+                        &[(0, d)],
+                        evict,
+                    )?
+                } else {
+                    let f32s = gguf.dequantize_tensor(&merged_ba_name)?;
+                    let mut sliced = Vec::with_capacity(2 * loc_hv * d);
+                    for &(r_off, r_len) in &ba_ranges {
+                        sliced.extend_from_slice(&f32s[r_off * d..(r_off + r_len) * d]);
+                    }
+                    let view = self.upload_f32_slice(&sliced, &merged_ba_name)?;
+                    let byte_size = std::mem::size_of_val(sliced.as_slice());
+                    Qwen4MatrixWeight::F32 {
+                        view,
+                        n_rows: 2 * loc_hv,
+                        n_cols: d,
+                        byte_size,
+                    }
+                };
+                Qwen4GdnBetaAlpha::Merged(mat)
+            } else {
+                let beta = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &format!("blk.{layer_idx}.ssm_beta.weight"),
+                    d,
+                    full_hv,
+                    &v_head_ranges,
+                    &[(0, d)],
+                    evict,
+                )?;
+                let alpha = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &format!("blk.{layer_idx}.ssm_alpha.weight"),
+                    d,
+                    full_hv,
+                    &v_head_ranges,
+                    &[(0, d)],
+                    evict,
+                )?;
+                Qwen4GdnBetaAlpha::Split { beta, alpha }
+            };
+
+            let conv_name = format!("blk.{layer_idx}.ssm_conv1d.weight");
+            let conv_info = gguf.require_tensor(&conv_name)?;
+            if conv_info.dims[0] as usize != d_conv
+                || conv_info.n_elements() != d_conv * full_conv_ch
+            {
+                return Err(EngineError::InvalidArgument(format!(
+                    "tensor '{conv_name}' dims {:?} != [{d_conv}, {full_conv_ch}]",
+                    conv_info.dims
+                )));
+            }
+            let conv_f32 = gguf.dequantize_tensor(&conv_name)?;
+            let conv1d = if symmetric_tp2 {
+                let mut sliced = Vec::with_capacity(loc_conv_ch * d_conv);
+                for &(c_off, c_len) in &conv_ranges {
+                    sliced.extend_from_slice(&conv_f32[c_off * d_conv..(c_off + c_len) * d_conv]);
+                }
+                self.upload_f32_slice(&sliced, &conv_name)?
+            } else {
+                self.upload_f32_slice(&conv_f32, &conv_name)?
+            };
+
+            let dt_bias = self.upload_1d_f32_ranges(
+                gguf,
+                &format!("blk.{layer_idx}.ssm_dt.bias"),
+                full_hv,
+                &v_head_ranges,
+            )?;
+            let ssm_a = self.upload_1d_f32_ranges(
+                gguf,
+                &format!("blk.{layer_idx}.ssm_a"),
+                full_hv,
+                &v_head_ranges,
+            )?;
+            let ssm_norm =
+                self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.ssm_norm.weight"), hd_s)?;
+            let ssm_out = self.upload_matrix_2d_submatrix(
+                gguf,
+                &format!("blk.{layer_idx}.ssm_out.weight"),
+                full_val_dim,
+                d,
+                &[(0, d)],
+                &v_dim_ranges,
+                evict,
+            )?;
+
+            Ok(Qwen4AttentionWeights::Gdn(Qwen4GdnWeights {
+                qkv_gate,
+                beta_alpha,
+                conv1d,
+                dt_bias,
+                ssm_a,
+                ssm_norm,
+                ssm_out,
+            }))
+        } else {
+            let full_nh = full_cfg.n_heads;
+            let full_nkv = full_cfg.n_kv_heads;
+            let hd = full_cfg.head_dim;
+            let vd = full_cfg.value_dim;
+            let loc_nh = if symmetric_tp2 { full_nh / 2 } else { full_nh };
+            let loc_nkv = if symmetric_tp2 { full_nkv / 2 } else { full_nkv };
+
+            let q_name = format!("blk.{layer_idx}.attn_q.weight");
+            let k_name = format!("blk.{layer_idx}.attn_k.weight");
+            let v_name = format!("blk.{layer_idx}.attn_v.weight");
+            let full_q_rows = full_nh * 2 * hd;
+            let full_k_rows = full_nkv * hd;
+            let full_v_rows = full_nkv * vd;
+            let q_rows = loc_nh * 2 * hd;
+            let k_rows = loc_nkv * hd;
+            let v_rows = loc_nkv * vd;
+            let q_row_off = if symmetric_tp2 { rank * q_rows } else { 0 };
+            let k_row_off = if symmetric_tp2 { rank * k_rows } else { 0 };
+            let v_row_off = if symmetric_tp2 { rank * v_rows } else { 0 };
+
+            let q_info = gguf.require_tensor(&q_name)?;
+            let k_info = gguf.require_tensor(&k_name)?;
+            let v_info = gguf.require_tensor(&v_name)?;
+            for (name, info, rows) in [
+                (&q_name, q_info, full_q_rows),
+                (&k_name, k_info, full_k_rows),
+                (&v_name, v_info, full_v_rows),
+            ] {
+                if info.dims[0] as usize != d || info.dims[1] as usize != rows {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "tensor '{name}' dims {:?} != [{d}, {rows}]",
+                        info.dims
+                    )));
+                }
+            }
+
+            let (attn_qkv, attn_q, attn_k, attn_v) = if hd == vd
+                && d % 32 == 0
+                && q_info.ggml_type == GgmlType::Q8_0
+                && k_info.ggml_type == GgmlType::Q8_0
+                && v_info.ggml_type == GgmlType::Q8_0
+            {
+                let total_rows = q_rows + k_rows + v_rows;
+                let n_blocks = d / 32;
+                let row_bytes = n_blocks * 34;
+                let qkv_label = format!("blk.{layer_idx}.attn_qkv");
+                let qs_buf = self.alloc_buf(total_rows * n_blocks * 32, &qkv_label)?;
+                let sc_buf = self.alloc_buf(total_rows * n_blocks * 2, &qkv_label)?;
+                let q_raw = gguf.tensor_data(q_info);
+                let k_raw = gguf.tensor_data(k_info);
+                let v_raw = gguf.tensor_data(v_info);
+                self.repack_q8_0_rows(
+                    &q_raw[q_row_off * row_bytes..(q_row_off + q_rows) * row_bytes],
+                    &qs_buf,
+                    &sc_buf,
+                    q_rows,
+                    n_blocks,
+                    row_bytes,
+                    0,
+                )?;
+                self.repack_q8_0_rows(
+                    &k_raw[k_row_off * row_bytes..(k_row_off + k_rows) * row_bytes],
+                    &qs_buf,
+                    &sc_buf,
+                    k_rows,
+                    n_blocks,
+                    row_bytes,
+                    q_rows,
+                )?;
+                self.repack_q8_0_rows(
+                    &v_raw[v_row_off * row_bytes..(v_row_off + v_rows) * row_bytes],
+                    &qs_buf,
+                    &sc_buf,
+                    v_rows,
+                    n_blocks,
+                    row_bytes,
+                    q_rows + k_rows,
+                )?;
+                if evict {
+                    self.evict_tensor_pages(gguf, q_raw);
+                    self.evict_tensor_pages(gguf, k_raw);
+                    self.evict_tensor_pages(gguf, v_raw);
+                }
+                let qs_full = qs_buf.full_view();
+                let sc_full = sc_buf.full_view();
+                let mk = |row_off: usize, rows: usize| -> Result<Qwen4MatrixWeight> {
+                    let qs_bytes = rows * n_blocks * 32;
+                    let sc_bytes = rows * n_blocks * 2;
+                    Ok(Qwen4MatrixWeight::Q8_0(CudaPackedQ8_0Parts {
+                        qs: qs_full.slice(row_off * n_blocks * 32, qs_bytes)?,
+                        scales: sc_full.slice(row_off * n_blocks * 2, sc_bytes)?,
+                        n_rows: rows,
+                        n_cols: d,
+                        byte_size: qs_bytes + sc_bytes,
+                    }))
+                };
+                (
+                    Some(mk(0, total_rows)?),
+                    mk(0, q_rows)?,
+                    mk(q_rows, k_rows)?,
+                    mk(q_rows + k_rows, v_rows)?,
+                )
+            } else if hd == vd
+                && d % 32 == 0
+                && q_info.ggml_type == GgmlType::Q4_0
+                && k_info.ggml_type == GgmlType::Q4_0
+                && v_info.ggml_type == GgmlType::Q4_0
+            {
+                let total_rows = q_rows + k_rows + v_rows;
+                let n_blocks = d / 32;
+                let row_bytes = n_blocks * 18;
+                let qkv_label = format!("blk.{layer_idx}.attn_qkv");
+                let qs_buf = self.alloc_buf(total_rows * n_blocks * 16, &qkv_label)?;
+                let sc_buf = self.alloc_buf(total_rows * n_blocks * 2, &qkv_label)?;
+                let q_raw = gguf.tensor_data(q_info);
+                let k_raw = gguf.tensor_data(k_info);
+                let v_raw = gguf.tensor_data(v_info);
+                self.repack_q4_0_rows(
+                    &q_raw[q_row_off * row_bytes..(q_row_off + q_rows) * row_bytes],
+                    &qs_buf,
+                    &sc_buf,
+                    q_rows,
+                    n_blocks,
+                    row_bytes,
+                    0,
+                )?;
+                self.repack_q4_0_rows(
+                    &k_raw[k_row_off * row_bytes..(k_row_off + k_rows) * row_bytes],
+                    &qs_buf,
+                    &sc_buf,
+                    k_rows,
+                    n_blocks,
+                    row_bytes,
+                    q_rows,
+                )?;
+                self.repack_q4_0_rows(
+                    &v_raw[v_row_off * row_bytes..(v_row_off + v_rows) * row_bytes],
+                    &qs_buf,
+                    &sc_buf,
+                    v_rows,
+                    n_blocks,
+                    row_bytes,
+                    q_rows + k_rows,
+                )?;
+                if evict {
+                    self.evict_tensor_pages(gguf, q_raw);
+                    self.evict_tensor_pages(gguf, k_raw);
+                    self.evict_tensor_pages(gguf, v_raw);
+                }
+                let qs_full = qs_buf.full_view();
+                let sc_full = sc_buf.full_view();
+                let mk = |row_off: usize, rows: usize| -> Result<Qwen4MatrixWeight> {
+                    let qs_bytes = rows * n_blocks * 16;
+                    let sc_bytes = rows * n_blocks * 2;
+                    Ok(Qwen4MatrixWeight::Q4_0(CudaPackedQ4Parts {
+                        qs: qs_full.slice(row_off * n_blocks * 16, qs_bytes)?,
+                        scales: sc_full.slice(row_off * n_blocks * 2, sc_bytes)?,
+                        n_rows: rows,
+                        n_cols: d,
+                        byte_size: qs_bytes + sc_bytes,
+                    }))
+                };
+                (
+                    Some(mk(0, total_rows)?),
+                    mk(0, q_rows)?,
+                    mk(q_rows, k_rows)?,
+                    mk(q_rows + k_rows, v_rows)?,
+                )
+            } else {
+                let q = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &q_name,
+                    d,
+                    full_q_rows,
+                    &[(q_row_off, q_rows)],
+                    &[(0, d)],
+                    evict,
+                )?;
+                let k = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &k_name,
+                    d,
+                    full_k_rows,
+                    &[(k_row_off, k_rows)],
+                    &[(0, d)],
+                    evict,
+                )?;
+                let v = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &v_name,
+                    d,
+                    full_v_rows,
+                    &[(v_row_off, v_rows)],
+                    &[(0, d)],
+                    evict,
+                )?;
+                (None, q, k, v)
+            };
+
+            let attn_q_norm =
+                self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.attn_q_norm.weight"), hd)?;
+            let attn_k_norm =
+                self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.attn_k_norm.weight"), hd)?;
+            let out_col_len = loc_nh * vd;
+            let out_col_off = if symmetric_tp2 { rank * out_col_len } else { 0 };
+            let attn_output = self.upload_matrix_2d_submatrix(
+                gguf,
+                &format!("blk.{layer_idx}.attn_output.weight"),
+                full_nh * vd,
+                d,
+                &[(0, d)],
+                &[(out_col_off, out_col_len)],
+                evict,
+            )?;
+
+            let indexer = if lcfg.compress_ratio > 0 {
+                let idx_nh = full_cfg.indexer_n_heads;
+                let idx_hd = full_cfg.indexer_head_dim;
+                let q_proj = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &format!("blk.{layer_idx}.indexer.q_proj.weight"),
+                    d,
+                    idx_nh * idx_hd,
+                    &[(0, idx_nh * idx_hd)],
+                    &[(0, d)],
+                    evict,
+                )?;
+                let k_proj = self.upload_matrix_2d_submatrix(
+                    gguf,
+                    &format!("blk.{layer_idx}.indexer.k_proj.weight"),
+                    d,
+                    idx_hd,
+                    &[(0, idx_hd)],
+                    &[(0, d)],
+                    evict,
+                )?;
+                let q_norm = self.upload_1d_f32(
+                    gguf,
+                    &format!("blk.{layer_idx}.indexer.q_norm.weight"),
+                    idx_hd,
+                )?;
+                let k_norm = self.upload_1d_f32(
+                    gguf,
+                    &format!("blk.{layer_idx}.indexer.k_norm.weight"),
+                    idx_hd,
+                )?;
+                Some(Qwen4IndexerWeights {
+                    q_proj,
+                    k_proj,
+                    q_norm,
+                    k_norm,
+                })
+            } else {
+                None
+            };
+
+            Ok(Qwen4AttentionWeights::Qsa(Qwen4QsaWeights {
+                attn_qkv,
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_q_norm,
+                attn_k_norm,
+                attn_output,
+                indexer,
+            }))
+        }
+    }
+
+    fn load_shexp_sharded(
+        &mut self,
+        gguf: &GgufFile,
+        full_cfg: &Qwen4Config,
+        layer_idx: usize,
+        rank: usize,
+        symmetric_tp2: bool,
+        evict: bool,
+    ) -> Result<(
+        CudaBufferView,
+        Qwen4MatrixWeight,
+        Qwen4MatrixWeight,
+        Qwen4MatrixWeight,
+    )> {
+        let d = full_cfg.hidden_size;
+        let full_sh = full_cfg.shared_expert_ff;
+        let loc_sh = if symmetric_tp2 { full_sh / 2 } else { full_sh };
+        let sh_off = if symmetric_tp2 { rank * loc_sh } else { 0 };
+        let gate_inp = self.upload_1d_f32(
+            gguf,
+            &format!("blk.{layer_idx}.ffn_gate_inp_shexp.weight"),
+            d,
+        )?;
+        let gate = self.upload_matrix_2d_submatrix(
+            gguf,
+            &format!("blk.{layer_idx}.ffn_gate_shexp.weight"),
+            d,
+            full_sh,
+            &[(sh_off, loc_sh)],
+            &[(0, d)],
+            evict,
+        )?;
+        let up = self.upload_matrix_2d_submatrix(
+            gguf,
+            &format!("blk.{layer_idx}.ffn_up_shexp.weight"),
+            d,
+            full_sh,
+            &[(sh_off, loc_sh)],
+            &[(0, d)],
+            evict,
+        )?;
+        let down = self.upload_matrix_2d_submatrix(
+            gguf,
+            &format!("blk.{layer_idx}.ffn_down_shexp.weight"),
+            full_sh,
+            d,
+            &[(0, d)],
+            &[(sh_off, loc_sh)],
+            evict,
+        )?;
+        Ok((gate_inp, gate, up, down))
+    }
+
+    /// Uploads the peer GPU's sharded `TP2 + EP2` (or `EP=2` fallback) weights for one layer.
     fn load_peer_moe_layer(
         &mut self,
         gguf: &GgufFile,
-        config: &Qwen4Config,
+        full_cfg: &Qwen4Config,
         layer_idx: usize,
         exp_start: usize,
         exp_count: usize,
+        symmetric_tp2: bool,
     ) -> Result<Qwen4TpPeerLayer> {
-        let d = config.hidden_size;
-        let n_exp = config.n_experts;
-        let moe_ff = config.expert_ff;
+        let d = full_cfg.hidden_size;
+        let n_exp = full_cfg.n_experts;
+        let moe_ff = full_cfg.expert_ff;
+        let attn = if symmetric_tp2 {
+            Some(self.load_attn_sharded(gguf, full_cfg, layer_idx, 1, true, true)?)
+        } else {
+            None
+        };
+        let router = Some(self.upload_matrix_2d_submatrix(
+            gguf,
+            &format!("blk.{layer_idx}.ffn_gate_inp.weight"),
+            d,
+            n_exp,
+            &[(0, n_exp)],
+            &[(0, d)],
+            true,
+        )?);
+        let shexp = if symmetric_tp2 {
+            let (gate_inp, gate, up, down) =
+                self.load_shexp_sharded(gguf, full_cfg, layer_idx, 1, true, true)?;
+            Some(Qwen4TpPeerShexp {
+                gate_inp,
+                gate,
+                up,
+                down,
+            })
+        } else {
+            None
+        };
         let fused_gu_name = format!("blk.{layer_idx}.ffn_gate_up_exps.weight");
         let (gate_exps, up_exps) = if let Some(info) = gguf.tensor(&fused_gu_name) {
             self.upload_fused_moe_gate_up_slice(
@@ -1284,6 +2011,9 @@ impl Qwen4Uploader {
             true,
         )?;
         Ok(Qwen4TpPeerLayer {
+            attn,
+            router,
+            shexp,
             gate_exps,
             up_exps,
             down_exps,
@@ -1338,6 +2068,7 @@ impl Qwen4Uploader {
         config: &Qwen4Config,
         layer_idx: usize,
         local_n_exp: usize,
+        symmetric_tp2: bool,
         evict_moe: bool,
     ) -> Result<Qwen4LayerWeights> {
         let lcfg = &config.layers[layer_idx];
@@ -1496,295 +2227,7 @@ impl Qwen4Uploader {
             hc,
         )?;
 
-        let attn = if lcfg.is_recurrent {
-            let conv_ch = config.ssm_conv_channels();
-            let val_dim = config.ssm_value_dim();
-            let h_v = config.ssm_time_step_rank;
-            let head_dim = config.ssm_state_size;
-            let d_conv = config.ssm_conv_kernel;
-
-            let merged_qkvg_name = format!("blk.{layer_idx}.attn_qkv_gate.weight");
-            let qkv_gate = if gguf.tensor(&merged_qkvg_name).is_some() {
-                Qwen4GdnQkvGate::Merged(self.upload_matrix_2d(
-                    gguf,
-                    &merged_qkvg_name,
-                    d,
-                    conv_ch + val_dim,
-                )?)
-            } else {
-                let qkv = self.upload_matrix_2d(
-                    gguf,
-                    &format!("blk.{layer_idx}.attn_qkv.weight"),
-                    d,
-                    conv_ch,
-                )?;
-                let gate = self.upload_matrix_2d(
-                    gguf,
-                    &format!("blk.{layer_idx}.attn_gate.weight"),
-                    d,
-                    val_dim,
-                )?;
-                Qwen4GdnQkvGate::Split { qkv, gate }
-            };
-
-            let merged_ba_name = format!("blk.{layer_idx}.ssm_beta_alpha.weight");
-            let beta_alpha = if let Some(ba_info) = gguf.tensor(&merged_ba_name) {
-                if ba_info.dims[0] as usize != d || ba_info.dims[1] as usize != 2 * h_v {
-                    return Err(EngineError::InvalidArgument(format!(
-                        "tensor '{merged_ba_name}' dims {:?} != [{d}, {}]",
-                        ba_info.dims,
-                        2 * h_v
-                    )));
-                }
-                // Keep tiny ssm_beta_alpha ([2048, 64] = 512 KiB/layer, 15 MiB total) in exact F32
-                // so all fused GDN conv+beta_alpha and MTP tree3 kernels fire even on Unsloth/bartowski
-                // Q8_0 / UD-Q6_K_XL / UD-Q8_K_XL quants where it is stored as Q8_0 or BF16.
-                let mat = if ba_info.ggml_type == GgmlType::F32 {
-                    self.upload_matrix_2d(gguf, &merged_ba_name, d, 2 * h_v)?
-                } else {
-                    let f32s = gguf.dequantize_tensor(&merged_ba_name)?;
-                    let view = self.upload_f32_slice(&f32s, &merged_ba_name)?;
-                    let byte_size = std::mem::size_of_val(f32s.as_slice());
-                    Qwen4MatrixWeight::F32 {
-                        view,
-                        n_rows: 2 * h_v,
-                        n_cols: d,
-                        byte_size,
-                    }
-                };
-                Qwen4GdnBetaAlpha::Merged(mat)
-            } else {
-                let beta = self.upload_matrix_2d(
-                    gguf,
-                    &format!("blk.{layer_idx}.ssm_beta.weight"),
-                    d,
-                    h_v,
-                )?;
-                let alpha = self.upload_matrix_2d(
-                    gguf,
-                    &format!("blk.{layer_idx}.ssm_alpha.weight"),
-                    d,
-                    h_v,
-                )?;
-                Qwen4GdnBetaAlpha::Split { beta, alpha }
-            };
-
-            let conv_name = format!("blk.{layer_idx}.ssm_conv1d.weight");
-            let conv_info = gguf.require_tensor(&conv_name)?;
-            if conv_info.dims[0] as usize != d_conv || conv_info.n_elements() != d_conv * conv_ch {
-                return Err(EngineError::InvalidArgument(format!(
-                    "tensor '{conv_name}' dims {:?} != [{d_conv}, {conv_ch}]",
-                    conv_info.dims
-                )));
-            }
-            let conv_f32 = gguf.dequantize_tensor(&conv_name)?;
-            let conv1d = self.upload_f32_slice(&conv_f32, &conv_name)?;
-
-            let dt_bias =
-                self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.ssm_dt.bias"), h_v)?;
-            let ssm_a = self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.ssm_a"), h_v)?;
-            let ssm_norm =
-                self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.ssm_norm.weight"), head_dim)?;
-            let ssm_out = self.upload_matrix_2d(
-                gguf,
-                &format!("blk.{layer_idx}.ssm_out.weight"),
-                val_dim,
-                d,
-            )?;
-
-            Qwen4AttentionWeights::Gdn(Qwen4GdnWeights {
-                qkv_gate,
-                beta_alpha,
-                conv1d,
-                dt_bias,
-                ssm_a,
-                ssm_norm,
-                ssm_out,
-            })
-        } else {
-            let n_heads = config.n_heads;
-            let n_kv = config.n_kv_heads;
-            let hd = config.head_dim;
-            let vd = config.value_dim;
-
-            let q_name = format!("blk.{layer_idx}.attn_q.weight");
-            let k_name = format!("blk.{layer_idx}.attn_k.weight");
-            let v_name = format!("blk.{layer_idx}.attn_v.weight");
-            let q_rows = n_heads * 2 * hd;
-            let k_rows = n_kv * hd;
-            let v_rows = n_kv * vd;
-            let q_info = gguf.require_tensor(&q_name)?;
-            let k_info = gguf.require_tensor(&k_name)?;
-            let v_info = gguf.require_tensor(&v_name)?;
-            for (name, info, rows) in [
-                (&q_name, q_info, q_rows),
-                (&k_name, k_info, k_rows),
-                (&v_name, v_info, v_rows),
-            ] {
-                if info.dims[0] as usize != d || info.dims[1] as usize != rows {
-                    return Err(EngineError::InvalidArgument(format!(
-                        "tensor '{name}' dims {:?} != [{d}, {rows}]",
-                        info.dims
-                    )));
-                }
-            }
-            let (attn_qkv, attn_q, attn_k, attn_v) = if hd == vd
-                && d % 32 == 0
-                && q_info.ggml_type == GgmlType::Q8_0
-                && k_info.ggml_type == GgmlType::Q8_0
-                && v_info.ggml_type == GgmlType::Q8_0
-            {
-                let total_rows = q_rows + k_rows + v_rows;
-                let n_blocks = d / 32;
-                let row_bytes = n_blocks * 34;
-                let qkv_label = format!("blk.{layer_idx}.attn_qkv");
-                let qs_buf = self.alloc_buf(total_rows * n_blocks * 32, &qkv_label)?;
-                let sc_buf = self.alloc_buf(total_rows * n_blocks * 2, &qkv_label)?;
-                let q_raw = gguf.tensor_data(q_info);
-                let k_raw = gguf.tensor_data(k_info);
-                let v_raw = gguf.tensor_data(v_info);
-                self.repack_q8_0_rows(q_raw, &qs_buf, &sc_buf, q_rows, n_blocks, row_bytes, 0)?;
-                self.repack_q8_0_rows(k_raw, &qs_buf, &sc_buf, k_rows, n_blocks, row_bytes, q_rows)?;
-                self.repack_q8_0_rows(
-                    v_raw,
-                    &qs_buf,
-                    &sc_buf,
-                    v_rows,
-                    n_blocks,
-                    row_bytes,
-                    q_rows + k_rows,
-                )?;
-                self.evict_tensor_pages(gguf, q_raw);
-                self.evict_tensor_pages(gguf, k_raw);
-                self.evict_tensor_pages(gguf, v_raw);
-                let qs_full = qs_buf.full_view();
-                let sc_full = sc_buf.full_view();
-                let mk = |row_off: usize, rows: usize| -> Result<Qwen4MatrixWeight> {
-                    let qs_bytes = rows * n_blocks * 32;
-                    let sc_bytes = rows * n_blocks * 2;
-                    Ok(Qwen4MatrixWeight::Q8_0(CudaPackedQ8_0Parts {
-                        qs: qs_full.slice(row_off * n_blocks * 32, qs_bytes)?,
-                        scales: sc_full.slice(row_off * n_blocks * 2, sc_bytes)?,
-                        n_rows: rows,
-                        n_cols: d,
-                        byte_size: qs_bytes + sc_bytes,
-                    }))
-                };
-                let qkv = mk(0, total_rows)?;
-                let q = mk(0, q_rows)?;
-                let k = mk(q_rows, k_rows)?;
-                let v = mk(q_rows + k_rows, v_rows)?;
-                (Some(qkv), q, k, v)
-            } else if hd == vd
-                && d % 32 == 0
-                && q_info.ggml_type == GgmlType::Q4_0
-                && k_info.ggml_type == GgmlType::Q4_0
-                && v_info.ggml_type == GgmlType::Q4_0
-            {
-                let total_rows = q_rows + k_rows + v_rows;
-                let n_blocks = d / 32;
-                let row_bytes = n_blocks * 18;
-                let qkv_label = format!("blk.{layer_idx}.attn_qkv");
-                let qs_buf = self.alloc_buf(total_rows * n_blocks * 16, &qkv_label)?;
-                let sc_buf = self.alloc_buf(total_rows * n_blocks * 2, &qkv_label)?;
-                let q_raw = gguf.tensor_data(q_info);
-                let k_raw = gguf.tensor_data(k_info);
-                let v_raw = gguf.tensor_data(v_info);
-                self.repack_q4_0_rows(q_raw, &qs_buf, &sc_buf, q_rows, n_blocks, row_bytes, 0)?;
-                self.repack_q4_0_rows(k_raw, &qs_buf, &sc_buf, k_rows, n_blocks, row_bytes, q_rows)?;
-                self.repack_q4_0_rows(
-                    v_raw,
-                    &qs_buf,
-                    &sc_buf,
-                    v_rows,
-                    n_blocks,
-                    row_bytes,
-                    q_rows + k_rows,
-                )?;
-                self.evict_tensor_pages(gguf, q_raw);
-                self.evict_tensor_pages(gguf, k_raw);
-                self.evict_tensor_pages(gguf, v_raw);
-                let qs_full = qs_buf.full_view();
-                let sc_full = sc_buf.full_view();
-                let mk = |row_off: usize, rows: usize| -> Result<Qwen4MatrixWeight> {
-                    let qs_bytes = rows * n_blocks * 16;
-                    let sc_bytes = rows * n_blocks * 2;
-                    Ok(Qwen4MatrixWeight::Q4_0(CudaPackedQ4Parts {
-                        qs: qs_full.slice(row_off * n_blocks * 16, qs_bytes)?,
-                        scales: sc_full.slice(row_off * n_blocks * 2, sc_bytes)?,
-                        n_rows: rows,
-                        n_cols: d,
-                        byte_size: qs_bytes + sc_bytes,
-                    }))
-                };
-                let qkv = mk(0, total_rows)?;
-                let q = mk(0, q_rows)?;
-                let k = mk(q_rows, k_rows)?;
-                let v = mk(q_rows + k_rows, v_rows)?;
-                (Some(qkv), q, k, v)
-            } else {
-                let q = self.upload_matrix_2d(gguf, &q_name, d, q_rows)?;
-                let k = self.upload_matrix_2d(gguf, &k_name, d, k_rows)?;
-                let v = self.upload_matrix_2d(gguf, &v_name, d, v_rows)?;
-                (None, q, k, v)
-            };
-            let attn_q_norm =
-                self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.attn_q_norm.weight"), hd)?;
-            let attn_k_norm =
-                self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.attn_k_norm.weight"), hd)?;
-            let attn_output = self.upload_matrix_2d(
-                gguf,
-                &format!("blk.{layer_idx}.attn_output.weight"),
-                n_heads * vd,
-                d,
-            )?;
-
-            let indexer = if lcfg.compress_ratio > 0 {
-                let idx_nh = config.indexer_n_heads;
-                let idx_hd = config.indexer_head_dim;
-                let q_proj = self.upload_matrix_2d(
-                    gguf,
-                    &format!("blk.{layer_idx}.indexer.q_proj.weight"),
-                    d,
-                    idx_nh * idx_hd,
-                )?;
-                let k_proj = self.upload_matrix_2d(
-                    gguf,
-                    &format!("blk.{layer_idx}.indexer.k_proj.weight"),
-                    d,
-                    idx_hd,
-                )?;
-                let q_norm = self.upload_1d_f32(
-                    gguf,
-                    &format!("blk.{layer_idx}.indexer.q_norm.weight"),
-                    idx_hd,
-                )?;
-                let k_norm = self.upload_1d_f32(
-                    gguf,
-                    &format!("blk.{layer_idx}.indexer.k_norm.weight"),
-                    idx_hd,
-                )?;
-                Some(Qwen4IndexerWeights {
-                    q_proj,
-                    k_proj,
-                    q_norm,
-                    k_norm,
-                })
-            } else {
-                None
-            };
-
-            Qwen4AttentionWeights::Qsa(Qwen4QsaWeights {
-                attn_qkv,
-                attn_q,
-                attn_k,
-                attn_v,
-                attn_q_norm,
-                attn_k_norm,
-                attn_output,
-                indexer,
-            })
-        };
+        let attn = self.load_attn_sharded(gguf, config, layer_idx, 0, symmetric_tp2, evict_moe)?;
 
         let hc_ffn = self.load_hc_weights(
             gguf,
@@ -1800,13 +2243,15 @@ impl Qwen4Uploader {
 
         let n_exp = config.n_experts;
         let moe_ff = config.expert_ff;
-        let sh_ff = config.shared_expert_ff;
 
-        let router = self.upload_matrix_2d(
+        let router = self.upload_matrix_2d_submatrix(
             gguf,
             &format!("blk.{layer_idx}.ffn_gate_inp.weight"),
             d,
             n_exp,
+            &[(0, n_exp)],
+            &[(0, d)],
+            evict_moe,
         )?;
 
         let fused_gu_name = format!("blk.{layer_idx}.ffn_gate_up_exps.weight");
@@ -1848,29 +2293,8 @@ impl Qwen4Uploader {
             evict_moe,
         )?;
 
-        let shexp_gate_inp = self.upload_1d_f32(
-            gguf,
-            &format!("blk.{layer_idx}.ffn_gate_inp_shexp.weight"),
-            d,
-        )?;
-        let shexp_gate = self.upload_matrix_2d(
-            gguf,
-            &format!("blk.{layer_idx}.ffn_gate_shexp.weight"),
-            d,
-            sh_ff,
-        )?;
-        let shexp_up = self.upload_matrix_2d(
-            gguf,
-            &format!("blk.{layer_idx}.ffn_up_shexp.weight"),
-            d,
-            sh_ff,
-        )?;
-        let shexp_down = self.upload_matrix_2d(
-            gguf,
-            &format!("blk.{layer_idx}.ffn_down_shexp.weight"),
-            sh_ff,
-            d,
-        )?;
+        let (shexp_gate_inp, shexp_gate, shexp_up, shexp_down) =
+            self.load_shexp_sharded(gguf, config, layer_idx, 0, symmetric_tp2, evict_moe)?;
 
         Ok(Qwen4LayerWeights {
             layer_idx,
@@ -1982,6 +2406,12 @@ impl Qwen4Weights {
             (config.n_experts, 0usize, None)
         };
         let evict_moe = tp_size == 1;
+        let symmetric_tp2 = tp_size == 2 && can_tp2_symmetric(&config);
+        let local_config = if symmetric_tp2 {
+            make_tp2_local_config(&config)
+        } else {
+            config.clone()
+        };
         device.set_current()?;
 
         let mut up = Qwen4Uploader::new(device.clone(), &gguf)?;
@@ -2059,7 +2489,14 @@ impl Qwen4Weights {
 
         let mut trunk_layers = Vec::with_capacity(config.n_trunk_layers);
         for i in 0..config.n_trunk_layers {
-            trunk_layers.push(up.load_layer(&gguf, &config, i, local_n_exp, evict_moe)?);
+            trunk_layers.push(up.load_layer(
+                &gguf,
+                &config,
+                i,
+                local_n_exp,
+                symmetric_tp2,
+                evict_moe,
+            )?);
         }
 
         let mut mtp = if load_mtp && config.has_mtp() {
@@ -2073,7 +2510,7 @@ impl Qwen4Weights {
                 2 * d,
                 d,
             )?;
-            let layer = up.load_layer(&gguf, &config, m, local_n_exp, evict_moe)?;
+            let layer = up.load_layer(&gguf, &config, m, local_n_exp, symmetric_tp2, evict_moe)?;
             let hc_head = up.load_hc_weights(
                 &gguf,
                 &format!("blk.{m}.nextn.hc_head_norm.weight"),
@@ -2100,8 +2537,7 @@ impl Qwen4Weights {
         up.stream.synchronize()?;
         up.raw_scratch = None;
 
-        // Zero-NCCL Native CUDA P2P Expert Parallelism (`--tp 2`, `EP=2`):
-        // Upload disjoint experts `[local_n_exp..n_experts)` onto peer GPU 1 in one pass.
+        // Zero-NCCL Native CUDA P2P Symmetric `TP2 + EP2` (`--tp 2`, with automatic `EP=2` fallback):
         let (tp_peer, peer_owned_bufs, peer_vram_bytes) = if let Some(dev1_id) = dev1_id_opt {
             let dev0_id = device.info().device_id;
             let dev1 = CudaDevice::new(dev1_id)?;
@@ -2117,6 +2553,7 @@ impl Qwen4Weights {
                         i,
                         local_n_exp,
                         peer_n_exp,
+                        symmetric_tp2,
                     )?);
                 }
                 let peer_mtp = if mtp.is_some() {
@@ -2126,6 +2563,7 @@ impl Qwen4Weights {
                         config.n_trunk_layers,
                         local_n_exp,
                         peer_n_exp,
+                        symmetric_tp2,
                     )?)
                 } else {
                     None
@@ -2143,8 +2581,9 @@ impl Qwen4Weights {
             if let (Some(ref mut m), Some(pl)) = (mtp.as_mut(), peer_mtp.as_ref()) {
                 m.layer.moe.tp_peer_layer = Some(pl.clone());
             }
+            let mode_tag = if symmetric_tp2 { "TP2+EP2" } else { "EP=2" };
             eprintln!(
-                "[qwen4-apex] tp=2 EP=2 ready: gpu{dev0_id}={:.2} GiB (exp 0..{}), gpu{dev1_id}={:.2} GiB (exp {}..{}), p2p_bar={}",
+                "[qwen4-apex] tp=2 {mode_tag} ready: gpu{dev0_id}={:.2} GiB (exp 0..{}), gpu{dev1_id}={:.2} GiB (exp {}..{}), p2p_bar={}",
                 up.vram_bytes as f64 / (1u64 << 30) as f64,
                 local_n_exp,
                 p_vram as f64 / (1u64 << 30) as f64,
@@ -2158,6 +2597,7 @@ impl Qwen4Weights {
                     dev0_id,
                     dev1_id,
                     p2p_ok,
+                    symmetric_tp2,
                     exp_offset: local_n_exp,
                     n_exp_local: peer_n_exp,
                     layers: peer_layers,
@@ -2214,7 +2654,7 @@ impl Qwen4Weights {
         Ok(Self {
             device,
             gguf,
-            config,
+            config: local_config,
             param_stats,
             ple_gpu,
             owned_bufs: up.owned_bufs,

@@ -267,9 +267,19 @@ pub struct Q4DFlashDebugOut {
     pub confs: Vec<f32>,
 }
 
-/// Maximum concurrent batch slots eligible for Batch DFlash2 (`C = 2..=4`).
-pub const QWEN4_BATCH_DFLASH_MAX_SLOTS: usize = 4;
+/// Maximum concurrent batch slots eligible for Batch DFlash2 (`C = 2..=16`).
+pub const QWEN4_BATCH_DFLASH_MAX_SLOTS: usize = 16;
 const BATCH_DFLASH_RING_CAP: usize = 1024;
+
+/// Selects per-slot ragged speculative draft lengths `keep[0..n_slots]` under a global
+/// verify-token cap `max_verify_tokens` (`T_verify`, including the `n_slots` mandatory anchors)
+/// using `select_nth_unstable_by` over monotonic cumulative survival probabilities
+/// `P_i[j] = (\prod_{m <= j} conf_i[m]).powf(conf_pow)`.
+///
+/// Because `P_i[0] >= P_i[1] >= ...` is monotonically non-increasing within each slot `i`,
+/// taking the top `B_draft = max_verify_tokens - n_slots` draft positions globally automatically
+/// yields a contiguous prefix `0..keep[i]` for every slot `i` with zero straggler truncation!
+pub use crate::qwen4_spec_policy::select_ragged_batch_drafts_by_survival;
 
 /// Decoupled grammar / constrained-decoding hook for Joint FSM + DFlash2 Speculative Decoding.
 pub trait SpecGrammarHook {
@@ -380,6 +390,8 @@ pub struct CudaQwen4DFlash2Drafter {
     draft_graph: Option<CudaGraphExec>,
     draft_sampled_graph: Option<CudaGraphExec>,
     batch_slots: Vec<BatchDFlashSlot>,
+    batch_steps_dev: Option<Arc<CudaBuffer>>,
+    batch_steps_host: Option<PinnedHostBuffer>,
 }
 
 impl CudaQwen4DFlash2Drafter {
@@ -706,6 +718,8 @@ impl CudaQwen4DFlash2Drafter {
             draft_graph: None,
             draft_sampled_graph: None,
             batch_slots: Vec::new(),
+            batch_steps_dev: None,
+            batch_steps_host: None,
         })
     }
 
@@ -869,6 +883,138 @@ impl CudaQwen4DFlash2Drafter {
         let conf_pow = env_f32("LOOPY_QWEN4_DFLASH_CONF_POW").unwrap_or(1.60);
         let keep = select_dflash_draft_count(&confs, k_lim, draft_cost_ms, conf_pow).max(1.min(k_lim));
         Ok(toks[..keep].to_vec())
+    }
+
+    /// Pipelined multi-slot Batch DFlash2 drafting across `C = 2..=16` active slots:
+    /// uploads all `C` `DsStep` anchors in ONE H2D DMA, launches all `C` cached slot draft graphs
+    /// back-to-back on `stream` with ZERO intermediate `stream.synchronize()`, downloads all `C`
+    /// `DsStep` results in ONE D2H DMA, and synchronizes ONCE for the entire batch!
+    pub fn draft_batch_slots_pipelined(
+        &mut self,
+        stream: &CudaStream,
+        slot_anchors: &[(usize, u32)],
+        max_k: usize,
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+        let n_act = slot_anchors.len();
+        if n_act == 0 {
+            return Ok(Vec::new());
+        }
+        if n_act > QWEN4_BATCH_DFLASH_MAX_SLOTS {
+            return Err(EngineError::InvalidArgument(format!(
+                "draft_batch_slots_pipelined: n_act={n_act} exceeds {QWEN4_BATCH_DFLASH_MAX_SLOTS}"
+            )));
+        }
+        for &(slot, _) in slot_anchors {
+            if slot >= self.batch_slots.len() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "batch dflash slot {slot} not initialized (len={})",
+                    self.batch_slots.len()
+                )));
+            }
+        }
+
+        let st_bytes = std::mem::size_of::<DsStep>();
+        let total_bytes = QWEN4_BATCH_DFLASH_MAX_SLOTS * st_bytes;
+        if self.batch_steps_dev.is_none() {
+            self.batch_steps_dev = Some(
+                self.device
+                    .alloc_zeroed(total_bytes, Some("q4df_batch_steps"))?,
+            );
+            self.batch_steps_host = Some(PinnedHostBuffer::alloc(total_bytes)?);
+        }
+
+        self.upload_ids(stream)?;
+        let n_short_u32 = self.n_short() as u32;
+        let mut host_steps = Vec::with_capacity(n_act);
+        for &(slot, anchor) in slot_anchors {
+            host_steps.push(DsStep {
+                n_ctx: self.batch_slots[slot].n_ctx as u32,
+                anchor,
+                prev: anchor,
+                inj_pos0: 0,
+                n_short: n_short_u32,
+                ..DsStep::default()
+            });
+        }
+        let batch_host = self.batch_steps_host.as_mut().unwrap();
+        let batch_dev = Arc::clone(self.batch_steps_dev.as_ref().unwrap());
+        batch_host.write_pod(&host_steps)?;
+        batch_dev.upload_from_pinned_async(stream, batch_host, n_act * st_bytes)?;
+
+        let n_layers = self.layers.len();
+        let saved_ring = self.ring_cap;
+        let saved_n_ctx = self.n_ctx;
+        let mut saved_k = [0u64; Q4DF_MAX_LAYERS];
+        let mut saved_v = [0u64; Q4DF_MAX_LAYERS];
+        for l in 0..n_layers {
+            saved_k[l] = self.layers[l].ctx_k;
+            saved_v[l] = self.layers[l].ctx_v;
+        }
+
+        let launch_res = (|| -> Result<()> {
+            for (idx, &(slot, _anchor)) in slot_anchors.iter().enumerate() {
+                let off_bytes = idx * st_bytes;
+                // Stage slot's DsStep into fixed `self.step_buf` on GPU (zero host sync!).
+                self.step_buf.copy_d2d_async(
+                    0,
+                    batch_dev.dev_ptr() + off_bytes as u64,
+                    st_bytes,
+                    stream,
+                )?;
+                for l in 0..n_layers {
+                    self.layers[l].ctx_k = self.batch_slots[slot].ctx_k[l].dev_ptr();
+                    self.layers[l].ctx_v = self.batch_slots[slot].ctx_v[l].dev_ptr();
+                }
+                self.ring_cap = self.batch_slots[slot].ring_cap;
+                self.n_ctx = self.batch_slots[slot].n_ctx;
+
+                if self.opts.use_graph {
+                    if self.batch_slots[slot].draft_graph.is_none() {
+                        GraphCapture::begin(stream)?;
+                        let r = self.launch_draft(stream, false);
+                        let g = GraphCapture::end_instantiate(stream);
+                        r?;
+                        self.batch_slots[slot].draft_graph = Some(g?);
+                    }
+                    self.batch_slots[slot]
+                        .draft_graph
+                        .as_ref()
+                        .unwrap()
+                        .launch(stream)?;
+                } else {
+                    self.launch_draft(stream, false)?;
+                }
+
+                // Save slot's output DsStep back into `batch_dev[idx]` on GPU!
+                batch_dev.copy_d2d_async(
+                    off_bytes,
+                    self.step_buf.dev_ptr(),
+                    st_bytes,
+                    stream,
+                )?;
+            }
+            Ok(())
+        })();
+
+        for l in 0..n_layers {
+            self.layers[l].ctx_k = saved_k[l];
+            self.layers[l].ctx_v = saved_v[l];
+        }
+        self.ring_cap = saved_ring;
+        self.n_ctx = saved_n_ctx;
+        launch_res?;
+
+        let batch_host = self.batch_steps_host.as_mut().unwrap();
+        batch_dev.download_to_pinned_async(stream, batch_host, n_act * st_bytes)?;
+        stream.synchronize()?;
+
+        let out_steps = batch_host.read_pod_vec::<DsStep>(n_act)?;
+        let k = (self.cfg.dflash_config.block_size - 1).min(max_k);
+        let mut results = Vec::with_capacity(n_act);
+        for st in out_steps {
+            results.push((st.tok[..k].to_vec(), st.conf[..k].to_vec()));
+        }
+        Ok(results)
     }
 
     pub fn n_short(&self) -> usize {

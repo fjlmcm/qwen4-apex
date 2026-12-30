@@ -65,12 +65,16 @@ pub use qwen4_paged_kv::{
 pub use qwen4_dflash::{
     generate_qwen4_dflash2, generate_qwen4_dflash2_with_vision,
     generate_qwen4_dflash2_with_vision_and_grammar,
-    generate_qwen4_dflash2_with_vision_and_grammar_and_policy, warmup_qwen4_dflash2,
-    CudaQwen4DFlash2Drafter, Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, SpecGrammarHook,
+    generate_qwen4_dflash2_with_vision_and_grammar_and_policy,
+    select_ragged_batch_drafts_by_survival, warmup_qwen4_dflash2, CudaQwen4DFlash2Drafter,
+    Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, SpecGrammarHook,
     QWEN4_BATCH_DFLASH_MAX_SLOTS,
 };
 pub use qwen4_audio::CudaQwen4Audio;
-pub use qwen4_tp::{Qwen4TpPeer, Qwen4TpPeerLayer, Qwen4TpScratch};
+pub use qwen4_tp::{
+    can_tp2_symmetric, make_tp2_local_config, Qwen4TpPeer, Qwen4TpPeerLayer, Qwen4TpPeerShexp,
+    Qwen4TpScratch, TpSingleGdnMode,
+};
 pub use qwen4_vision::CudaQwen4Vision;
 pub use qwen4_weights::Qwen4Weights;
 pub use weights::{AssistantWeights, LoadOptions, ModelWeights};

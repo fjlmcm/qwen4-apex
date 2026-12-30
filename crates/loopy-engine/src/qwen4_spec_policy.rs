@@ -3,6 +3,106 @@
 
 use std::f32::consts::LOG2_E;
 
+use loopy_core::Qwen4Config;
+
+/// Returns `true` when `cfg` supports full symmetric `TP2 + EP2` sharding on 256-element
+/// quantization superblock boundaries (`LOOPY_QWEN4_TP_EP_ONLY=1` forces `EP=2`-only fallback).
+pub fn can_tp2_symmetric(cfg: &Qwen4Config) -> bool {
+    if std::env::var("LOOPY_QWEN4_TP_EP_ONLY")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    {
+        return false;
+    }
+    let has_gdn = cfg
+        .layers
+        .iter()
+        .take(cfg.n_trunk_layers)
+        .any(|l| l.is_recurrent);
+    let has_qsa = cfg.layers.iter().any(|l| !l.is_recurrent);
+    let gdn_ok = !has_gdn
+        || (cfg.ssm_group_count >= 2
+            && cfg.ssm_group_count % 2 == 0
+            && cfg.ssm_time_step_rank >= cfg.ssm_group_count
+            && cfg.ssm_time_step_rank % cfg.ssm_group_count == 0
+            && cfg.ssm_state_size == 128
+            && cfg.ssm_inner_size == cfg.ssm_time_step_rank * cfg.ssm_state_size
+            && ((cfg.ssm_group_count / 2) * cfg.ssm_state_size) % 256 == 0);
+    let qsa_ok = !has_qsa
+        || (cfg.n_kv_heads >= 2
+            && cfg.n_kv_heads % 2 == 0
+            && cfg.n_heads == cfg.n_kv_heads * 8
+            && cfg.head_dim == 256
+            && cfg.value_dim == 256
+            && ((cfg.n_heads / 2) * cfg.value_dim) % 256 == 0);
+    let shexp_ok = cfg.shared_expert_ff >= 512 && (cfg.shared_expert_ff / 2) % 256 == 0;
+    gdn_ok && qsa_ok && shexp_ok && cfg.hidden_size % 8 == 0
+}
+
+/// Produces the per-GPU local shard configuration when `can_tp2_symmetric(cfg)` holds.
+pub fn make_tp2_local_config(cfg: &Qwen4Config) -> Qwen4Config {
+    let mut local = cfg.clone();
+    local.ssm_group_count /= 2;
+    local.ssm_time_step_rank /= 2;
+    local.ssm_inner_size /= 2;
+    local.n_heads /= 2;
+    local.n_kv_heads /= 2;
+    local.shared_expert_ff /= 2;
+    local
+}
+
+/// Confidence-gated ragged multi-slot draft pruning across `C = 2..=16` active slots:
+/// picks the highest-survival draft positions across all slots up to `max_verify_tokens`
+/// (`T_verify`), preserving contiguous per-slot prefix validity with ZERO `min_k` straggler
+/// truncation!
+pub fn select_ragged_batch_drafts_by_survival(
+    slot_confs: &[&[f32]],
+    per_slot_max_k: &[usize],
+    max_verify_tokens: usize,
+    min_survival: f32,
+    conf_pow: f32,
+) -> Vec<usize> {
+    let n_slots = slot_confs.len();
+    let mut keeps = vec![0usize; n_slots];
+    if n_slots == 0 || max_verify_tokens <= n_slots {
+        return keeps;
+    }
+    let draft_budget = max_verify_tokens - n_slots;
+    let mut cands: Vec<(f32, usize, usize)> = Vec::with_capacity(n_slots * 7);
+    for (i, &confs) in slot_confs.iter().enumerate() {
+        let cap_k = per_slot_max_k
+            .get(i)
+            .copied()
+            .unwrap_or(confs.len())
+            .min(confs.len());
+        let mut surv = 1.0f32;
+        for (j, &c) in confs.iter().take(cap_k).enumerate() {
+            surv *= c.clamp(0.0, 1.0).powf(conf_pow);
+            if j == 0 || surv >= min_survival {
+                cands.push((surv, i, j));
+            } else {
+                break;
+            }
+        }
+    }
+    if cands.is_empty() {
+        return keeps;
+    }
+    let take = draft_budget.min(cands.len());
+    if take < cands.len() {
+        cands.select_nth_unstable_by(take - 1, |a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+    }
+    for &(_surv, slot_i, pos_j) in &cands[..take] {
+        if pos_j + 1 > keeps[slot_i] {
+            keeps[slot_i] = pos_j + 1;
+        }
+    }
+    keeps
+}
+
 /// Top-2 draft candidates and their softmax probabilities from `loopy_cuda_qwen4_draft_head_q8_0_top2`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DraftTop2 {
@@ -685,5 +785,104 @@ mod tests {
             assert_eq!(s_a[i].to_bits(), s_lin_a[i].to_bits());
             assert_eq!(s_b[i].to_bits(), s_lin_b[i].to_bits());
         }
+    }
+
+    #[test]
+    fn ragged_batch_draft_selection_avoids_min_k_straggler_truncation() {
+        let hi_slot = [0.98f32, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92];
+        let mid_slot = [0.90f32, 0.85, 0.30, 0.20, 0.10, 0.10, 0.10];
+        let low_slot = [0.15f32, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05];
+        let zero_slot = [0.99f32, 0.99, 0.99];
+        let confs: [&[f32]; 4] = [&hi_slot, &mid_slot, &low_slot, &zero_slot];
+        let caps = [7usize, 7, 7, 0];
+        let keeps = select_ragged_batch_drafts_by_survival(&confs, &caps, 14, 0.35, 1.0);
+        assert_eq!(keeps.len(), 4);
+        assert!(keeps[0] >= 6, "high-confidence slot kept {:?}", keeps);
+        assert_eq!(keeps[1], 2);
+        assert_eq!(keeps[2], 1);
+        assert_eq!(keeps[3], 0, "per_slot_max_k=0 must verify anchor only");
+        assert!(
+            4 + keeps.iter().sum::<usize>() <= 14,
+            "total verify tokens must respect max_verify_tokens budget"
+        );
+    }
+
+    #[test]
+    fn tp2_symmetric_config_sharding_and_fallback() {
+        use loopy_core::{Qwen4LayerConfig, SamplingDefaults};
+        let cfg = Qwen4Config {
+            arch: "qwen4exp".into(),
+            model_name: Some("Qwen4-35B-A3B".into()),
+            block_count: 41,
+            nextn_predict_layers: 1,
+            n_trunk_layers: 40,
+            context_length: 1_048_576,
+            vocab_size: 248_320,
+            hidden_size: 2048,
+            hc_count: 4,
+            hc_low_rank: 256,
+            n_heads: 16,
+            n_kv_heads: 2,
+            head_dim: 256,
+            value_dim: 256,
+            rms_norm_eps: 1e-6,
+            full_attention_interval: 4,
+            rope_dim: 64,
+            rope_theta: 10_000_000.0,
+            rope_dimension_sections: [11, 11, 10, 0],
+            n_experts: 256,
+            n_experts_used: 8,
+            expert_ff: 512,
+            shared_expert_ff: 512,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 128,
+            ssm_group_count: 16,
+            ssm_time_step_rank: 32,
+            ssm_inner_size: 4096,
+            indexer_n_heads: 4,
+            indexer_head_dim: 128,
+            indexer_top_k: 2048,
+            compress_ratios: (0..41).map(|i| if (i + 1) % 4 == 0 || i == 40 { 4 } else { 0 }).collect(),
+            ple_layers: vec![1],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 8,
+            ple_conv_kernel: 4,
+            ple_head_dim: 128,
+            ple_eos_token_id: 248044,
+            ple_image_token_id: 248056,
+            ple_layer_multipliers: vec![1, 3, 5],
+            ple_head_offsets: vec![0; 16],
+            ple_head_vocab_sizes: vec![1024; 16],
+            default_sampling: SamplingDefaults::default(),
+            layers: (0..41)
+                .map(|i| Qwen4LayerConfig {
+                    layer_idx: i,
+                    is_recurrent: i < 40 && (i + 1) % 4 != 0,
+                    compress_ratio: if i < 40 && (i + 1) % 4 != 0 { 0 } else { 4 },
+                    has_ple: i == 1,
+                    is_mtp: i == 40,
+                })
+                .collect(),
+        };
+        assert!(can_tp2_symmetric(&cfg));
+        let local = make_tp2_local_config(&cfg);
+        assert_eq!(local.ssm_group_count, 8);
+        assert_eq!(local.ssm_time_step_rank, 16);
+        assert_eq!(local.ssm_inner_size, 2048);
+        assert_eq!(local.ssm_key_dim(), 1024);
+        assert_eq!(local.ssm_value_dim(), 2048);
+        assert_eq!(local.ssm_conv_channels(), 4096);
+        assert_eq!(local.n_heads, 8);
+        assert_eq!(local.n_kv_heads, 1);
+        assert_eq!(local.shared_expert_ff, 256);
+
+        let mut odd_kv = cfg.clone();
+        odd_kv.n_kv_heads = 1;
+        odd_kv.n_heads = 8;
+        assert!(!can_tp2_symmetric(&odd_kv));
+
+        let mut small_shexp = cfg.clone();
+        small_shexp.shared_expert_ff = 384;
+        assert!(!can_tp2_symmetric(&small_shexp));
     }
 }

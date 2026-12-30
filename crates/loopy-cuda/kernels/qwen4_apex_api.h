@@ -450,6 +450,45 @@ int32_t loopy_cuda_q4a_vec_add_f32(
     uint32_t n_elems
 );
 
+// 3. Fast BF16 & LL16 Tagged P2P / Pinned-Host Transport & Fused Reduce (`--tp 2` TP2+EP2):
+int32_t loopy_cuda_q4a_p2p_pack_f32_to_bf16(
+    uint64_t stream,
+    uint64_t src_f32,
+    uint64_t dst_bf16,
+    uint32_t n_elems
+);
+
+int32_t loopy_cuda_q4a_p2p_unpack_bf16_to_f32(
+    uint64_t stream,
+    uint64_t src_bf16,
+    uint64_t dst_f32,
+    uint32_t n_elems
+);
+
+int32_t loopy_cuda_q4a_p2p_add_bf16_to_f32(
+    uint64_t stream,
+    uint64_t dst_f32,
+    uint64_t src_bf16,
+    uint32_t n_elems
+);
+
+int32_t loopy_cuda_q4a_p2p_ll16_send(
+    uint64_t stream,
+    uint64_t src_f32,
+    uint64_t dst_ll16_peer,
+    uint64_t seq_counter_dev,
+    uint32_t n_elems
+);
+
+int32_t loopy_cuda_q4a_p2p_ll16_recv_to_f32(
+    uint64_t stream,
+    uint64_t src_ll16_local,
+    uint64_t dst_f32,
+    uint64_t seq_counter_dev,
+    uint32_t n_elems,
+    int32_t accum
+);
+
 #ifdef __cplusplus
 }
 #endif

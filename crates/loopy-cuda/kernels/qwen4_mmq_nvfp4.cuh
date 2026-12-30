@@ -782,8 +782,8 @@ inline uint32_t min_tok_threshold() {
     static uint32_t cached = 0u;
     if (cached == 0u) {
         const char* v = getenv("LOOPY_QWEN4_NVFP4_TC_MIN_TOK");
-        const int parsed = (v != nullptr && v[0] != '\0') ? atoi(v) : 64;
-        cached = (parsed > 16) ? static_cast<uint32_t>(parsed) : 17u;
+        const int parsed = (v != nullptr && v[0] != '\0') ? atoi(v) : 4;
+        cached = (parsed >= 4) ? static_cast<uint32_t>(parsed) : 4u;
     }
     return cached;
 }
@@ -808,7 +808,7 @@ inline bool dense_w4a8(
     void* scratch,
     uint32_t ldo = 0u
 ) {
-    if (!hardware_enabled() || n_tok < 16u || (K % 64u) != 0u || scratch == nullptr) {
+    if (!hardware_enabled() || n_tok < 4u || (K % 64u) != 0u || scratch == nullptr) {
         return false;
     }
     const size_t q_b = qwen4_align256(static_cast<size_t>(n_tok) * (K >> 1));
@@ -916,7 +916,7 @@ inline bool moe_graph_safe(
         const char* v = getenv("LOOPY_QWEN4_MOE_FUSED_DOWN");
         return v == nullptr || v[0] != '0';
     }();
-    const bool fuse_down = fused_down_on && (n_tok > 16u);
+    const bool fuse_down = fused_down_on && (n_tok >= 4u);
     float* down_dst = fuse_down ? moe_out : slot_out;
     if (fuse_down) {
         cudaMemsetAsync(moe_out, 0, static_cast<size_t>(n_tok) * d * sizeof(float), stream);

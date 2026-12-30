@@ -475,6 +475,44 @@ extern "C" {
         src_f32: u64,
         n_elems: u32,
     ) -> i32;
+
+    fn loopy_cuda_q4a_p2p_pack_f32_to_bf16(
+        stream: u64,
+        src_f32: u64,
+        dst_bf16: u64,
+        n_elems: u32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_p2p_unpack_bf16_to_f32(
+        stream: u64,
+        src_bf16: u64,
+        dst_f32: u64,
+        n_elems: u32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_p2p_add_bf16_to_f32(
+        stream: u64,
+        dst_f32: u64,
+        src_bf16: u64,
+        n_elems: u32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_p2p_ll16_send(
+        stream: u64,
+        src_f32: u64,
+        dst_ll16_peer: u64,
+        seq_counter_dev: u64,
+        n_elems: u32,
+    ) -> i32;
+
+    fn loopy_cuda_q4a_p2p_ll16_recv_to_f32(
+        stream: u64,
+        src_ll16_local: u64,
+        dst_f32: u64,
+        seq_counter_dev: u64,
+        n_elems: u32,
+        accum: i32,
+    ) -> i32;
 }
 
 #[inline]
@@ -1465,4 +1503,79 @@ pub fn p2p_pack_moe_in(
 pub fn vec_add_f32(stream: &CudaStream, dst_f32: u64, src_f32: u64, n_elems: u32) -> Result<()> {
     let rc = unsafe { loopy_cuda_q4a_vec_add_f32(stream.raw(), dst_f32, src_f32, n_elems) };
     chk(rc, "loopy_cuda_q4a_vec_add_f32")
+}
+
+pub fn p2p_pack_f32_to_bf16(
+    stream: &CudaStream,
+    src_f32: u64,
+    dst_bf16: u64,
+    n_elems: u32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_p2p_pack_f32_to_bf16(stream.raw(), src_f32, dst_bf16, n_elems)
+    };
+    chk(rc, "loopy_cuda_q4a_p2p_pack_f32_to_bf16")
+}
+
+pub fn p2p_unpack_bf16_to_f32(
+    stream: &CudaStream,
+    src_bf16: u64,
+    dst_f32: u64,
+    n_elems: u32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_p2p_unpack_bf16_to_f32(stream.raw(), src_bf16, dst_f32, n_elems)
+    };
+    chk(rc, "loopy_cuda_q4a_p2p_unpack_bf16_to_f32")
+}
+
+pub fn p2p_add_bf16_to_f32(
+    stream: &CudaStream,
+    dst_f32: u64,
+    src_bf16: u64,
+    n_elems: u32,
+) -> Result<()> {
+    let rc =
+        unsafe { loopy_cuda_q4a_p2p_add_bf16_to_f32(stream.raw(), dst_f32, src_bf16, n_elems) };
+    chk(rc, "loopy_cuda_q4a_p2p_add_bf16_to_f32")
+}
+
+pub fn p2p_ll16_send(
+    stream: &CudaStream,
+    src_f32: u64,
+    dst_ll16_peer: u64,
+    seq_counter_dev: u64,
+    n_elems: u32,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_p2p_ll16_send(
+            stream.raw(),
+            src_f32,
+            dst_ll16_peer,
+            seq_counter_dev,
+            n_elems,
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_p2p_ll16_send")
+}
+
+pub fn p2p_ll16_recv_to_f32(
+    stream: &CudaStream,
+    src_ll16_local: u64,
+    dst_f32: u64,
+    seq_counter_dev: u64,
+    n_elems: u32,
+    accum: bool,
+) -> Result<()> {
+    let rc = unsafe {
+        loopy_cuda_q4a_p2p_ll16_recv_to_f32(
+            stream.raw(),
+            src_ll16_local,
+            dst_f32,
+            seq_counter_dev,
+            n_elems,
+            i32::from(accum),
+        )
+    };
+    chk(rc, "loopy_cuda_q4a_p2p_ll16_recv_to_f32")
 }

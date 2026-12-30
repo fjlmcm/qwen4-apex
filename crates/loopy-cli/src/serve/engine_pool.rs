@@ -2883,51 +2883,88 @@ fn run_qwen4_batch_drain(
             && (2..=QWEN4_BATCH_DFLASH_MAX_SLOTS).contains(&n_act);
 
         let step_tokens: Result<Vec<(usize, Vec<u32>)>, String> = if can_batch_dflash {
-            // Keep n_ver = C * (k + 1) <= 16 so ALL C=2..=4 stay on the bit-exact decode GEMV
-            // + fast argmax path (C=2 k<=7, C=3 k<=4, C=4 k<=3) without crossing the n_tok>16 cliff!
-            let max_k = (16 / n_act)
-                .saturating_sub(1)
-                .min(QWEN4_BATCH_SPEC_MAX_CHECKPOINTS / n_act)
-                .min(7);
+            // Confidence-gated ragged Batch DFlash2 across C = 2..=16:
+            // Pipelined single-sync multi-slot drafting + global verify-token budget (`T_verify`)
+            // allocated via `select_nth_unstable_by` on monotonic survival probabilities (no `min_k`
+            // straggler truncation, and Tensor-Core MMQ + x16 handles n_ver = 4..64 cleanly!).
+            let t_verify_cap = std::env::var("LOOPY_QWEN4_BATCH_DFLASH_MAX_TOK")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or_else(|| (n_act * 5).clamp(16, 64))
+                .max(n_act + 1);
+            let max_k = (QWEN4_BATCH_SPEC_MAX_CHECKPOINTS / n_act.max(1)).clamp(1, 7);
+            let min_surv = std::env::var("LOOPY_QWEN4_BATCH_DFLASH_MIN_SURV")
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(0.18);
+            let conf_pow = std::env::var("LOOPY_QWEN4_DFLASH_CONF_POW")
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(1.50);
+
+            let mut raw_per_slot: Vec<(Vec<u32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); n_act];
+            let mut need_dflash_indices: Vec<usize> = Vec::with_capacity(n_act);
+            let mut need_dflash_anchors: Vec<(usize, u32)> = Vec::with_capacity(n_act);
+            for (idx, &(sl, tok0)) in active_pairs.iter().enumerate() {
+                let mut used_forced = false;
+                if let Some(Some(ActiveQwen4SlotState::Chat {
+                    grammar: Some(ref g),
+                    ..
+                })) = slots.get(sl)
+                {
+                    let forced = g.forced_draft_tokens(max_k);
+                    if !forced.is_empty() {
+                        let ones = vec![1.0f32; forced.len()];
+                        raw_per_slot[idx] = (forced, ones);
+                        used_forced = true;
+                    }
+                }
+                if !used_forced {
+                    need_dflash_indices.push(idx);
+                    need_dflash_anchors.push((sl, tok0));
+                }
+            }
+
+            let mut draft_ok = true;
+            if !need_dflash_anchors.is_empty() {
+                if let Some(ref mut df) = dflash {
+                    match df.draft_batch_slots_pipelined(
+                        engine.stream(),
+                        &need_dflash_anchors,
+                        max_k,
+                    ) {
+                        Ok(batch_out) => {
+                            for (pos_i, pair) in need_dflash_indices.into_iter().zip(batch_out) {
+                                raw_per_slot[pos_i] = pair;
+                            }
+                        }
+                        Err(_) => {
+                            draft_ok = false;
+                        }
+                    }
+                } else {
+                    draft_ok = false;
+                }
+            }
+
             let mut slot_drafts: Vec<(usize, u32, Vec<u32>)> = Vec::with_capacity(n_act);
+            let mut slot_confs_vec: Vec<Vec<f32>> = Vec::with_capacity(n_act);
+            let mut slot_caps: Vec<usize> = Vec::with_capacity(n_act);
             let mut slot_mask_chains: Vec<Vec<Option<Arc<Vec<u32>>>>> = Vec::with_capacity(n_act);
             let mut any_mask_chain = false;
-            let mut draft_ok = true;
-            if let Some(ref mut df) = dflash {
-                for &(sl, tok0) in &active_pairs {
-                    let mut raw_drafts = if let Some(Some(ActiveQwen4SlotState::Chat {
-                        grammar: Some(ref g),
-                        ..
-                    })) = slots.get(sl)
-                    {
-                        let forced = g.forced_draft_tokens(max_k);
-                        if !forced.is_empty() {
-                            forced
-                        } else {
-                            match df.draft_batch_slot(engine.stream(), sl, tok0, max_k) {
-                                Ok(d) => d,
-                                Err(_) => {
-                                    draft_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        match df.draft_batch_slot(engine.stream(), sl, tok0, max_k) {
-                            Ok(d) => d,
-                            Err(_) => {
-                                draft_ok = false;
-                                break;
-                            }
-                        }
-                    };
+
+            if draft_ok {
+                for ((&(sl, tok0), (mut toks, mut confs)), _) in
+                    active_pairs.iter().zip(raw_per_slot).zip(0..n_act)
+                {
                     if let Some(Some(ActiveQwen4SlotState::Chat {
                         grammar: Some(ref g),
                         ..
                     })) = slots.get(sl)
                     {
-                        let (vlen, mchain) = g.prepare_speculative_chain(&raw_drafts);
-                        raw_drafts.truncate(vlen);
+                        let (vlen, mchain) = g.prepare_speculative_chain(&toks);
+                        toks.truncate(vlen);
+                        confs.truncate(vlen);
                         if mchain.iter().any(Option::is_some) {
                             any_mask_chain = true;
                         }
@@ -2935,21 +2972,38 @@ fn run_qwen4_batch_drain(
                     } else {
                         slot_mask_chains.push(Vec::new());
                     }
-                    slot_drafts.push((sl, tok0, raw_drafts));
+                    let cap_i = toks.len().min(max_k);
+                    toks.truncate(cap_i);
+                    confs.truncate(cap_i);
+                    slot_caps.push(cap_i);
+                    slot_confs_vec.push(confs);
+                    slot_drafts.push((sl, tok0, toks));
                 }
-            } else {
-                draft_ok = false;
             }
-            let min_k = slot_drafts.iter().map(|s| s.2.len()).min().unwrap_or(0);
-            if draft_ok && min_k >= 1 {
-                for s in &mut slot_drafts {
-                    s.2.truncate(min_k);
-                }
+
+            let conf_slices: Vec<&[f32]> = slot_confs_vec.iter().map(Vec::as_slice).collect();
+            let ragged_keeps = loopy_engine::select_ragged_batch_drafts_by_survival(
+                &conf_slices,
+                &slot_caps,
+                t_verify_cap,
+                min_surv,
+                conf_pow,
+            );
+            let mut total_kept_drafts = 0usize;
+            for (i, s) in slot_drafts.iter_mut().enumerate() {
+                let ki = ragged_keeps.get(i).copied().unwrap_or(0).min(s.2.len());
+                s.2.truncate(ki);
+                total_kept_drafts += ki;
+            }
+
+            if draft_ok && total_kept_drafts >= 1 {
                 let mask_refs_owned: Vec<Vec<Option<&[u32]>>> = if any_mask_chain {
                     slot_mask_chains
                         .iter()
-                        .map(|v| {
-                            (0..=min_k)
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let ki = slot_drafts[i].2.len();
+                            (0..=ki)
                                 .map(|j| v.get(j).and_then(|o| o.as_deref().map(Vec::as_slice)))
                                 .collect()
                         })

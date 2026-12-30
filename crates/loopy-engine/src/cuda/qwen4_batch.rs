@@ -50,10 +50,15 @@ const QWEN4_L2_LOGITS_CHUNK: usize = 64;
 /// Dense QSA split count used for small-batch parity.
 const QWEN4_DENSE_ATTN_SPLITS: u32 = 16;
 
-/// `LOOPY_QWEN4_BATCH_EXACT=0` disables exact 2..16 GEMV parity in favor of Tensor Core GEMM.
+/// Default `LOOPY_QWEN4_BATCH_EXACT=0` uses exact 2-plane INT8 Tensor-Core (`qwen4_mmq_x16`)
+/// and grouped Tensor-Core MoE (`n_tok >= 4`) across `C = 2..16`; set `LOOPY_QWEN4_BATCH_EXACT=1`
+/// only when debugging bit-for-bit SIMT GEMV parity.
 fn batch_exact_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LOOPY_QWEN4_BATCH_EXACT").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        std::env::var("LOOPY_QWEN4_BATCH_EXACT")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -684,7 +689,8 @@ pub const QWEN4_BATCH_MTP_MAX_SLOTS: usize = 8;
 /// Maximum speculative draft tokens per slot in `BatchQwen4Engine::step_batch_mtp` (`k = 1..=2`).
 pub const QWEN4_BATCH_MTP_MAX_K: usize = 2;
 /// Total in-kernel zero-replay checkpoints (`8 * 2 = 16`): supports `C=2 (k<=7)`, `C=3 (k<=5)`, `C=4 (k<=4)`, `C=5..8 (k<=2)`.
-pub const QWEN4_BATCH_SPEC_MAX_CHECKPOINTS: usize = QWEN4_BATCH_MTP_MAX_SLOTS * QWEN4_BATCH_MTP_MAX_K;
+/// Maximum speculative checkpoints across all active slots in `step_batch_spec_verify` (`C <= 16, k <= 7`).
+pub const QWEN4_BATCH_SPEC_MAX_CHECKPOINTS: usize = 16 * 7;
 
 /// Output of one batched speculative MTP decode step (`C = 2..=8`, 1..=3 tokens/slot, bit-exact!).
 #[derive(Clone, Debug)]
@@ -827,11 +833,11 @@ impl AdaptiveBatchMtpController {
     }
 }
 
-/// Standalone lazily-allocated 16-checkpoint in-kernel zero-replay GDN/PLE bank.
-/// Shared by BOTH Layer-40 Batch MTP (`C=2..8, k<=2`) AND Batch DFlash2 (`C=2..4, C*k<=16`),
+/// Standalone lazily-allocated up-to-112-checkpoint in-kernel zero-replay GDN/PLE bank.
+/// Shared by BOTH Layer-40 Batch MTP (`C=2..8, k<=2`) AND Batch DFlash2 (`C=2..16, C*k<=112`),
 /// working seamlessly even when `--no-mtp` is enabled!
 struct BatchSpecCheckpoints {
-    allocated: bool,
+    cap_chk: usize,
     chk_gdn_ssm: Vec<Option<Arc<CudaBuffer>>>,
     chk_gdn_conv: Vec<Option<Arc<CudaBuffer>>>,
     chk_ple_conv: Vec<Option<Arc<CudaBuffer>>>,
@@ -840,24 +846,26 @@ struct BatchSpecCheckpoints {
 impl BatchSpecCheckpoints {
     fn new(n_trunk_layers: usize) -> Self {
         Self {
-            allocated: false,
+            cap_chk: 0,
             chk_gdn_ssm: vec![None; n_trunk_layers],
             chk_gdn_conv: vec![None; n_trunk_layers],
             chk_ple_conv: vec![None; n_trunk_layers],
         }
     }
 
-    fn ensure_allocated(
+    fn ensure_allocated_for(
         &mut self,
         device: &CudaDevice,
         gdn_states: &[Option<BatchedGdnState>],
         ple_states: &[Option<Arc<CudaBuffer>>],
         ple_slot_bytes: usize,
+        need_chk: usize,
     ) -> Result<()> {
-        if self.allocated {
+        let target = need_chk.max(16).min(QWEN4_BATCH_SPEC_MAX_CHECKPOINTS);
+        if self.cap_chk >= target {
             return Ok(());
         }
-        let n_chk = QWEN4_BATCH_SPEC_MAX_CHECKPOINTS;
+        let n_chk = target.next_power_of_two().min(QWEN4_BATCH_SPEC_MAX_CHECKPOINTS);
         for (il, gopt) in gdn_states.iter().enumerate() {
             if let Some(gdn) = gopt {
                 self.chk_gdn_ssm[il] = Some(device.alloc_uninit(
@@ -878,8 +886,24 @@ impl BatchSpecCheckpoints {
                 )?);
             }
         }
-        self.allocated = true;
+        self.cap_chk = n_chk;
         Ok(())
+    }
+
+    fn ensure_allocated(
+        &mut self,
+        device: &CudaDevice,
+        gdn_states: &[Option<BatchedGdnState>],
+        ple_states: &[Option<Arc<CudaBuffer>>],
+        ple_slot_bytes: usize,
+    ) -> Result<()> {
+        self.ensure_allocated_for(
+            device,
+            gdn_states,
+            ple_states,
+            ple_slot_bytes,
+            QWEN4_BATCH_MTP_MAX_SLOTS * QWEN4_BATCH_MTP_MAX_K,
+        )
     }
 }
 
@@ -1128,14 +1152,30 @@ impl BatchQwen4Engine {
             ^ ((u64::from(options.gdn_bf16)) << 20)
             ^ ((page_payload_bytes as u64).wrapping_mul(0x9e37_79b9))
             ^ ((gdn_total_bytes as u64).wrapping_mul(0x85eb_ca6b));
+        let eff_prefix_entries = if weights.tp_peer().is_some_and(|p| p.symmetric_tp2) {
+            0
+        } else {
+            options.prefix_cache_entries
+        };
         let prefix_cache = Qwen4PrefixCache::new_tiered(
-            options.prefix_cache_entries,
+            eff_prefix_entries,
             host_budget_bytes,
             options.nvme_kv_dir.clone(),
             nvme_budget_bytes,
             page_payload_bytes,
             nvme_fp,
         );
+        if let (Some(peer), Some(tp_s)) = (weights.tp_peer(), scratch.tp.as_ref()) {
+            tp_s.init_batch_attn_state(
+                peer,
+                cfg,
+                max_batch,
+                qsa_pool.total_pages,
+                qsa_pool.max_pages_per_slot,
+                options.kv_bits,
+                options.gdn_bf16,
+            )?;
+        }
         let slot_mrope_deltas = device.alloc_zeroed((max_batch * 4).max(16), Some("q4b_mrope_deltas"))?;
         let spec_chk = BatchSpecCheckpoints::new(cfg.n_trunk_layers);
         let adaptive_mtp = AdaptiveBatchMtpController::new(batch_mtp_mode());
@@ -1371,6 +1411,44 @@ impl BatchQwen4Engine {
             4,
             &self.stream,
         )?;
+        if let Some(tp_s) = self.scratch.tp.as_ref() {
+            tp_s.reset_batch_slot(&self.stream, slot, self.weights.config().indexer_head_dim)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_scratch_capacity(&mut self, needed: usize) -> Result<()> {
+        if self.scratch.max_tok < needed {
+            let max_moe_tok =
+                (MOE_PREFILL_MAX_PAIRS / self.weights.config().n_experts_used.max(1)).max(1);
+            let target = needed.min(max_moe_tok);
+            if target < needed {
+                return Err(EngineError::InvalidArgument(format!(
+                    "batch scratch size {needed} exceeds MOE_PREFILL_MAX_PAIRS limit ({max_moe_tok})"
+                )));
+            }
+            self.stream.synchronize()?;
+            let mut prev_tp = self.scratch.tp.take();
+            if let (Some(peer), Some(ref mut tp_s)) = (self.weights.tp_peer(), prev_tp.as_mut()) {
+                tp_s.ensure_capacity(&self.device, peer, self.weights.config(), target)?;
+            }
+            self.scratch = BatchQwen4Scratch::alloc(
+                &self.device,
+                self.weights.config(),
+                target,
+                self.max_batch,
+                if prev_tp.is_some() {
+                    None
+                } else {
+                    self.weights.tp_peer()
+                },
+            )?;
+            if prev_tp.is_some() {
+                self.scratch.tp = prev_tp;
+            }
+            self.ensure_dflash_taps_capacity(target)?;
+            self.batch_graphs.clear();
+        }
         Ok(())
     }
 
@@ -2220,6 +2298,25 @@ impl BatchQwen4Engine {
         let moe_ff = cfg.expert_ff as u32;
         let sh_ff = cfg.shared_expert_ff as u32;
 
+        let mut peer_dispatched = false;
+        let mut peer_bf16 = false;
+        if let (Some(peer), Some(tp_s), Some(pl)) =
+            (tp_peer, scratch.tp.as_ref(), moe_w.tp_peer_layer.as_ref())
+        {
+            if pl.router.is_some() {
+                peer_dispatched = tp_s.dispatch_ffn_peer_start(
+                    peer,
+                    pl,
+                    cfg,
+                    kernels,
+                    stream,
+                    scratch.cur.dev_ptr(),
+                    n_tok,
+                )?;
+                peer_bf16 = peer_dispatched;
+            }
+        }
+
         let mut routed = false;
         if qwen4_fuse_router_enabled() {
             if let Qwen4MatrixWeight::F32 {
@@ -2299,27 +2396,32 @@ impl BatchQwen4Engine {
             ))
         })?;
 
-        let peer_dispatched = if let (Some(peer), Some(tp_s), Some(pl)) =
-            (tp_peer, scratch.tp.as_ref(), moe_w.tp_peer_layer.as_ref())
-        {
-            tp_s.dispatch_peer_start(
-                peer,
-                pl,
-                cfg,
-                kernels,
-                stream,
-                scratch.cur.dev_ptr(),
-                scratch.topk_experts.dev_ptr(),
-                scratch.topk_weights.dev_ptr(),
-                n_tok,
-            )?;
-            true
-        } else {
-            false
-        };
+        if !peer_dispatched {
+            if let (Some(peer), Some(tp_s), Some(pl)) =
+                (tp_peer, scratch.tp.as_ref(), moe_w.tp_peer_layer.as_ref())
+            {
+                tp_s.dispatch_peer_start(
+                    peer,
+                    pl,
+                    cfg,
+                    kernels,
+                    stream,
+                    scratch.cur.dev_ptr(),
+                    scratch.topk_experts.dev_ptr(),
+                    scratch.topk_weights.dev_ptr(),
+                    n_tok,
+                )?;
+                peer_dispatched = true;
+            }
+        }
         let local_n_exp = moe_w.local_n_experts as u32;
 
-        let mut fused = if (5..=16).contains(&n_tok) {
+        let tc_moe_from_4 = !batch_exact_enabled()
+            && env_flag("LOOPY_QWEN4_BATCH_TC_MOE", true)
+            && n_tok >= 4;
+        let can_fuse_shexp = sh_ff == moe_ff && !tc_moe_from_4;
+
+        let mut fused = if can_fuse_shexp && (5..=16).contains(&n_tok) {
             kernels.qwen4_moe_shexp_fused_batched(
                 stream,
                 scratch.topk_experts.dev_ptr(),
@@ -2347,7 +2449,7 @@ impl BatchQwen4Engine {
         } else {
             false
         };
-        if !fused && n_tok <= 16 {
+        if !fused && can_fuse_shexp && n_tok <= 16 {
             fused = kernels.qwen4_moe_shexp_fused(
                 stream,
                 scratch.topk_experts.dev_ptr(),
@@ -2411,10 +2513,11 @@ impl BatchQwen4Engine {
             )?;
         }
         if peer_dispatched {
-            scratch.tp.as_ref().unwrap().dispatch_peer_finish(
+            scratch.tp.as_ref().unwrap().dispatch_ffn_peer_finish(
                 stream,
                 scratch.block_out.dev_ptr(),
                 n_tok,
+                peer_bf16,
             )?;
         }
         Ok(())
@@ -2722,6 +2825,37 @@ impl BatchQwen4Engine {
         } else {
             0
         };
+        let tp_n_ragged_segs = ragged.map(|r| r.n_segs);
+        if let (Some(peer), Some(tp_s)) = (self.weights.tp_peer(), self.scratch.tp.as_ref()) {
+            if peer.symmetric_tp2 {
+                let ragged_meta = ragged.map(|r| {
+                    (
+                        r.seg_slots_ptr,
+                        r.seg_offsets_ptr,
+                        r.seg_start_pos_ptr,
+                        r.n_segs,
+                    )
+                });
+                let need_chk = if spec_chk_k > 0 {
+                    (ragged.map_or(self.max_batch, |r| r.n_segs as usize)) * (spec_chk_k as usize)
+                } else {
+                    0
+                };
+                tp_s.sync_batch_step_meta(
+                    &self.stream,
+                    self.qsa_pool.page_table_ptr(),
+                    if is_batched {
+                        self.scratch.batch_pos.dev_ptr()
+                    } else {
+                        0
+                    },
+                    batch_slots_ptr,
+                    n_tok,
+                    ragged_meta,
+                    need_chk,
+                )?;
+            }
+        }
 
         let has_single_vis = slot_single
             .is_some_and(|(_, start_pos)| chunk_has_vision(start_pos as usize, n_tok as usize, vision_spans));
@@ -2927,6 +3061,33 @@ impl BatchQwen4Engine {
                 }
             }
 
+            let tp_attn_dispatched = if let (Some(peer), Some(tp_s)) =
+                (self.weights.tp_peer(), self.scratch.tp.as_ref())
+            {
+                if peer.symmetric_tp2 {
+                    tp_s.dispatch_batch_attn_start(
+                        peer,
+                        Some(il),
+                        cfg,
+                        &self.kernels,
+                        &self.stream,
+                        self.scratch.cur.dev_ptr(),
+                        n_tok,
+                        slot_single,
+                        tp_n_ragged_segs,
+                        spec_chk_k,
+                        attn_splits,
+                        n_dense,
+                        max_blocks,
+                        true,
+                    )?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
             match &lw.attn {
                 Qwen4AttentionWeights::Gdn(gdn_w) => {
                     let gdn_st = self.gdn_states[il].as_ref().unwrap();
@@ -3001,6 +3162,17 @@ impl BatchQwen4Engine {
                         slot_mrope_deltas,
                     )?;
                 }
+            }
+            if tp_attn_dispatched {
+                self.scratch
+                    .tp
+                    .as_ref()
+                    .unwrap()
+                    .dispatch_attn_peer_finish(
+                        &self.stream,
+                        self.scratch.block_out.dev_ptr(),
+                        n_tok,
+                    )?;
             }
 
             if fuse_post {
@@ -6085,6 +6257,58 @@ impl BatchQwen4Engine {
         let Qwen4AttentionWeights::Qsa(qsa_w) = &mtp.layer.attn else {
             return Err(EngineError::Unsupported("MTP layer must use QSA".into()));
         };
+        let tp_mtp_attn = if let (Some(peer), Some(tp_s)) =
+            (self.weights.tp_peer(), self.scratch.tp.as_ref())
+        {
+            if peer.symmetric_tp2 {
+                let is_batched = slot_single.is_none();
+                let ragged_meta = ragged.map(|r| {
+                    (
+                        r.seg_slots_ptr,
+                        r.seg_offsets_ptr,
+                        r.seg_start_pos_ptr,
+                        r.n_segs,
+                    )
+                });
+                tp_s.sync_batch_step_meta(
+                    &self.stream,
+                    self.qsa_pool.page_table_ptr(),
+                    if is_batched {
+                        self.scratch.batch_pos.dev_ptr()
+                    } else {
+                        0
+                    },
+                    if is_batched {
+                        self.scratch.batch_slots.dev_ptr()
+                    } else {
+                        0
+                    },
+                    n_tok,
+                    ragged_meta,
+                    0,
+                )?;
+                tp_s.dispatch_batch_attn_start(
+                    peer,
+                    None,
+                    &cfg,
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.cur.dev_ptr(),
+                    n_tok,
+                    slot_single,
+                    ragged.map(|r| r.n_segs),
+                    0,
+                    attn_splits,
+                    if use_sparse { 0 } else { n_tok },
+                    max_blocks,
+                    run_head,
+                )?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         Self::encode_qsa_layer(
             qsa_w,
             mtp_layer_bufs,
@@ -6107,6 +6331,13 @@ impl BatchQwen4Engine {
             0,
             self.slot_mrope_deltas.dev_ptr(),
         )?;
+        if tp_mtp_attn {
+            self.scratch
+                .tp
+                .as_ref()
+                .unwrap()
+                .dispatch_attn_peer_finish(&self.stream, self.scratch.block_out.dev_ptr(), n_tok)?;
+        }
 
         if !run_head {
             return Ok(());
@@ -6932,6 +7163,9 @@ impl BatchQwen4Engine {
                         }
                     }
                 }
+                if let Some(tp_s) = self.scratch.tp.as_ref() {
+                    tp_s.rollback_batch_slot_checkpoint(&self.stream, slot, chk_idx)?;
+                }
             }
 
             // Truncate slot_history back to exact committed length.
@@ -6978,10 +7212,11 @@ impl BatchQwen4Engine {
         })
     }
 
-    /// Generalized multi-slot speculative verification (`Batch DFlash2 C = 2..=4`) using our
-    /// 16-checkpoint zero-replay in-kernel GDN/PLE rollback (`C * k_draft <= 16`: e.g. `C=2 k<=7`,
-    /// `C=3 k<=5`, `C=4 k<=4`)! Works EVEN WITH `--no-mtp`, captures 5-layer DFlash2 taps for
-    /// immediate post-verify injection, and optionally applies per-slot per-position grammar bitmasks!
+    /// Generalized ragged multi-slot speculative verification (`Batch DFlash2 C = 2..=16`) using
+    /// variable-`k_i` (`0..=7`) per-slot ragged verification and in-kernel GDN/PLE checkpoints
+    /// (`C * max_k <= QWEN4_BATCH_SPEC_MAX_CHECKPOINTS`)! Zero `min_k` straggler truncation:
+    /// high-confidence slots verify up to `7` drafts while low-confidence slots verify `0..=2`
+    /// drafts in the same Tensor-Core ragged pass!
     pub fn step_batch_spec_verify(
         &mut self,
         active: &[(usize, u32, Vec<u32>)],
@@ -7000,33 +7235,36 @@ impl BatchQwen4Engine {
                 wall_ms: 0.0,
             });
         }
-        let k_draft = active.iter().map(|a| a.2.len()).min().unwrap_or(0);
-        if k_draft == 0 || n_active * k_draft > QWEN4_BATCH_SPEC_MAX_CHECKPOINTS {
+        let max_k = active.iter().map(|a| a.2.len()).max().unwrap_or(0);
+        let total_drafted: usize = active.iter().map(|a| a.2.len()).sum();
+        if max_k == 0 || n_active * max_k > QWEN4_BATCH_SPEC_MAX_CHECKPOINTS {
             return Err(EngineError::InvalidArgument(format!(
-                "step_batch_spec_verify: invalid n_active={n_active}, k_draft={k_draft} (max C*k={QWEN4_BATCH_SPEC_MAX_CHECKPOINTS})"
+                "step_batch_spec_verify: invalid n_active={n_active}, max_k={max_k} (max C*max_k={QWEN4_BATCH_SPEC_MAX_CHECKPOINTS})"
             )));
         }
 
         let _fast_gemm = FastNtokGemmGuard::new(None);
         self.warmup()?;
         let cfg = self.weights.config().clone();
-        let stride = k_draft + 1;
-        let n_ver = n_active * stride;
+        let n_ver = n_active + total_drafted;
         let ple_slot_bytes = self.ple_slot_elems * 4;
-        self.spec_chk.ensure_allocated(
+        self.spec_chk.ensure_allocated_for(
             &self.device,
             &self.gdn_states,
             &self.ple_states,
             ple_slot_bytes,
+            n_active * max_k,
         )?;
+        self.ensure_scratch_capacity(n_ver)?;
         if !self.dflash_tap_layers.is_empty() {
             self.ensure_dflash_taps_capacity(n_ver)?;
         }
 
         let mut max_end = 0usize;
-        for &(slot, _, _) in active {
+        for &(slot, _, ref drafts) in active {
+            let seg_len = 1 + drafts.len();
             let pos = self.slot_lens[slot];
-            let end = pos + stride + 1;
+            let end = pos + seg_len + 1;
             max_end = max_end.max(end);
             self.qsa_pool
                 .ensure_slot_writable(&self.stream, slot, pos, end)?;
@@ -7045,26 +7283,28 @@ impl BatchQwen4Engine {
         let mut slot_verify_starts = Vec::with_capacity(n_active);
         let mut slot_tap_offsets = Vec::with_capacity(n_active);
 
-        for (i, (slot, tok0, drafts)) in active.iter().enumerate() {
+        for (slot, tok0, drafts) in active.iter() {
             let slot = *slot;
             let p0 = self.slot_lens[slot];
+            let tok_off = flat_toks.len();
+            let seg_len = 1 + drafts.len();
             slot_verify_starts.push((slot, p0));
-            slot_tap_offsets.push((slot, i * stride));
+            slot_tap_offsets.push((slot, tok_off));
             seg_slots.push(slot as u32);
-            seg_offs.push((i * stride) as u32);
+            seg_offs.push(tok_off as u32);
             seg_start.push(p0 as u32);
 
             flat_toks.push(*tok0);
             flat_slots.push(slot as u32);
             flat_pos.push(p0 as u32);
             self.slot_history[slot].push(*tok0);
-            for (j, &dt) in drafts.iter().take(k_draft).enumerate() {
+            for (j, &dt) in drafts.iter().enumerate() {
                 flat_toks.push(dt);
                 flat_slots.push(slot as u32);
                 flat_pos.push((p0 + 1 + j) as u32);
                 self.slot_history[slot].push(dt);
             }
-            ver_max_end = ver_max_end.max(p0 + stride);
+            ver_max_end = ver_max_end.max(p0 + seg_len);
         }
         seg_offs.push(n_ver as u32);
 
@@ -7112,13 +7352,14 @@ impl BatchQwen4Engine {
             self.scratch.ple_emb.as_ref(),
         ) {
             let ple_dim = hasher.output_dim();
-            for (i, &(slot, _, _)) in active.iter().enumerate() {
+            for (i, &(slot, _, ref drafts)) in active.iter().enumerate() {
                 let p0 = self.slot_lens[slot];
-                let tok_off = i * stride;
+                let tok_off = seg_offs[i] as usize;
+                let seg_len = 1 + drafts.len();
                 hist.copy_d2d_async(
                     (slot * self.ple_hist_slot_elems + p0) * 4,
                     self.scratch.tok_ids.dev_ptr() + (tok_off * 4) as u64,
-                    stride * 4,
+                    seg_len * 4,
                     &self.stream,
                 )?;
                 self.kernels.qwen4_ple_gather(
@@ -7136,7 +7377,7 @@ impl BatchQwen4Engine {
                     hist.dev_ptr() + (slot * self.ple_hist_slot_elems * 4) as u64,
                     0,
                     p0 as u32,
-                    stride as u32,
+                    seg_len as u32,
                     pg.scale,
                     ple_emb.dev_ptr() + (tok_off * ple_dim * 4) as u64,
                 )?;
@@ -7149,16 +7390,17 @@ impl BatchQwen4Engine {
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(host_buf.raw_mut_ptr() as *mut f32, total_elems)
             };
-            for (i, &(slot, _, _)) in active.iter().enumerate() {
+            for (i, &(slot, _, ref drafts)) in active.iter().enumerate() {
                 let p0 = self.slot_lens[slot];
-                let tok_off = i * stride;
+                let tok_off = seg_offs[i] as usize;
+                let seg_len = 1 + drafts.len();
                 gather_ple_rows_parallel(
                     hasher,
                     self.weights.gguf(),
                     &self.slot_history[slot],
                     p0,
-                    stride,
-                    &mut dst[tok_off * ple_dim..(tok_off + stride) * ple_dim],
+                    seg_len,
+                    &mut dst[tok_off * ple_dim..(tok_off + seg_len) * ple_dim],
                 )?;
             }
             dev_buf.upload_from_pinned_async(&self.stream, host_buf, total_elems * 4)?;
@@ -7217,7 +7459,7 @@ impl BatchQwen4Engine {
             top_ptr,
             &[],
             &[],
-            k_draft as u32,
+            max_k as u32,
         )?;
 
         let any_mask = per_slot_masks.is_some_and(|ms| {
@@ -7243,9 +7485,11 @@ impl BatchQwen4Engine {
                     n_ver * mw,
                 )
             };
-            for seg_i in 0..n_active {
-                for j in 0..stride {
-                    let row_i = seg_i * stride + j;
+            for (seg_i, (_, _, ref drafts)) in active.iter().enumerate() {
+                let base_row = seg_offs[seg_i] as usize;
+                let seg_len = 1 + drafts.len();
+                for j in 0..seg_len {
+                    let row_i = base_row + j;
                     if let Some(mwords) = masks_in.get(seg_i).and_then(|v| v.get(j)).copied().flatten()
                     {
                         let row = &mut dst[row_i * mw..(row_i + 1) * mw];
@@ -7325,11 +7569,12 @@ impl BatchQwen4Engine {
         let mut total_accepted = 0usize;
         for (seg_i, (slot, _, drafts)) in active.iter().enumerate() {
             let slot = *slot;
-            let base = seg_i * stride;
+            let k_slot = drafts.len();
+            let base = seg_offs[seg_i] as usize;
             let old_len = self.slot_lens[slot];
-            let mut accepted_toks = Vec::with_capacity(stride);
+            let mut accepted_toks = Vec::with_capacity(1 + k_slot);
             let mut n_draft_acc = 0usize;
-            for j in 0..k_draft {
+            for j in 0..k_slot {
                 let y = target_toks[base + j];
                 accepted_toks.push(y);
                 if y == drafts[j] {
@@ -7338,14 +7583,14 @@ impl BatchQwen4Engine {
                     break;
                 }
             }
-            if n_draft_acc == k_draft {
-                accepted_toks.push(target_toks[base + k_draft]);
+            if n_draft_acc == k_slot {
+                accepted_toks.push(target_toks[base + k_slot]);
             }
             total_accepted += n_draft_acc;
             let n_committed = 1 + n_draft_acc;
 
-            if n_draft_acc < k_draft {
-                let chk_idx = seg_i * k_draft + n_draft_acc;
+            if n_draft_acc < k_slot {
+                let chk_idx = seg_i * max_k + n_draft_acc;
                 for (il, gdn_opt) in self.gdn_states.iter().enumerate() {
                     if let Some(gdn) = gdn_opt {
                         let cb = gdn.conv_slot_bytes();
@@ -7374,6 +7619,9 @@ impl BatchQwen4Engine {
                         }
                     }
                 }
+                if let Some(tp_s) = self.scratch.tp.as_ref() {
+                    tp_s.rollback_batch_slot_checkpoint(&self.stream, slot, chk_idx)?;
+                }
             }
 
             self.slot_history[slot].truncate(old_len + n_committed);
@@ -7393,7 +7641,7 @@ impl BatchQwen4Engine {
             slot_tokens,
             slot_verify_starts,
             slot_tap_offsets,
-            total_drafted: n_active * k_draft,
+            total_drafted,
             total_accepted,
             gpu_ms,
             wall_ms: wall_start.elapsed().as_secs_f64() * 1000.0,

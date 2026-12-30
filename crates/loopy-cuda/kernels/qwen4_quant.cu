@@ -18662,7 +18662,7 @@ bool qwen4_try_moe_mmq_graph_safe(
         const char* v = getenv("LOOPY_QWEN4_MOE_FUSED_DOWN");
         return v == nullptr || v[0] != '0';
     }();
-    const bool fuse_down = fused_down_gs && (n_tok > 16u);
+    const bool fuse_down = fused_down_gs && (n_tok >= 4u);
     if (fuse_down) {
         cudaMemsetAsync(moe_out, 0, static_cast<size_t>(n_tok) * d * sizeof(float), stream);
     }
@@ -19501,7 +19501,7 @@ void launch_lm_head_q8_0_logits(
         } else if (qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, logits)) {
             return;
         }
-    } else if (n_tok >= 8u
+    } else if (n_tok >= 2u && (g_qwen4_batch_x16 || !g_qwen4_ntok_exact)
                && qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, logits)) {
         return;
     }
@@ -19534,6 +19534,24 @@ void launch_q8_0_gemm_packed(
                 return;
             }
         } else if (qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, out)) {
+            return;
+        }
+    } else if (n_tok >= 2u && (g_qwen4_batch_x16 || !g_qwen4_ntok_exact)) {
+        static const bool fp8_q8_small = [] {
+            const char* v = getenv("LOOPY_QWEN4_FP8_DENSE_Q8");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (fp8_q8_small && qwen4_mmq_fp8::hardware_enabled()
+            && (n_cols % 128u) == 0u && (n_cols % 32u) == 0u) {
+            void* sc_fp8 = qwen4_get_graph_scratch(
+                stream, qwen4_mmq_fp8::scratch_bytes_with_w(n_tok, n_rows, n_cols)
+            );
+            if (sc_fp8 != nullptr && qwen4_mmq_fp8::dense_q8_0(
+                    stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, out, sc_fp8)) {
+                return;
+            }
+        }
+        if (qwen4_try_batch_x16_dense(stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, out)) {
             return;
         }
     }
@@ -20051,8 +20069,13 @@ void launch_qwen4_moe_routed_forward(
         const float* t_x = x + static_cast<size_t>(t_off) * d;
         float* t_out = moe_out + static_cast<size_t>(t_off) * d;
 
-        if (tc_tok > 16u) {
-            if (capturing) {
+        static const uint32_t moe_mmq_min_tok = [] {
+            const char* v = getenv("LOOPY_QWEN4_MOE_MMQ_MIN_TOK");
+            const int p = (v != nullptr && v[0] != '\0') ? atoi(v) : 4;
+            return static_cast<uint32_t>(p < 2 ? 2 : p);
+        }();
+        if (tc_tok >= moe_mmq_min_tok) {
+            if (capturing || tc_tok <= 16u) {
                 if (qwen4_try_moe_mmq_graph_safe(
                         stream, t_exp, t_w, tc_tok, top_k, n_experts, d, moe_ff, t_x,
                         gate_qtype, gate_p0, gate_p1, gate_p2, gate_p3,
@@ -22032,6 +22055,13 @@ void launch_qwen4_shexp_swiglu_add(
                 return;
             }
         } else if (qwen4_try_shexp_mmq_x16_graph_safe(
+                stream, x, gate_inp_shexp, qtype,
+                g_p0, g_p1, u_p0, u_p1, d_p0, d_p1,
+                d, shexp_ff, n_tok, shexp_inter, out_accum)) {
+            return;
+        }
+    } else if (n_tok >= 2u && (g_qwen4_batch_x16 || !g_qwen4_ntok_exact)) {
+        if (qwen4_try_shexp_mmq_x16_graph_safe(
                 stream, x, gate_inp_shexp, qtype,
                 g_p0, g_p1, u_p0, u_p1, d_p0, d_p1,
                 d, shexp_ff, n_tok, shexp_inter, out_accum)) {

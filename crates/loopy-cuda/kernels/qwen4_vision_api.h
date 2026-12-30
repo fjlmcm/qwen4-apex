@@ -94,6 +94,16 @@ int32_t loopy_q4v_encode_batch(
     float* out_embeds_f32
 );
 
+// Zero-bounce device-direct ViT batch encoding: writes [sum(grid_h*grid_w/4), llm_dim] F32 visual
+// embeddings directly into `dst_dev_f32` and synchronizes asynchronously with `dst_stream`.
+int32_t loopy_q4v_encode_batch_to_device(
+    Q4VisContext* ctx,
+    const Q4VisBatchItem* items,
+    uint32_t n_items,
+    uint64_t dst_dev_f32,
+    uint64_t dst_stream
+);
+
 #ifdef __cplusplus
 }
 #endif

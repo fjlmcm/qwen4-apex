@@ -1,9 +1,10 @@
 //! GPU weight loader for Qwen3.5 Dense Hybrid / SenseNova-Decision-4B GGUF checkpoints.
 //!
-//! Reuses `Qwen4Uploader` & `Qwen4MatrixWeight` so `Q8_0`, `Q4_K`, `Q6_K`, `BF16`, `F16`, and
-//! `F32` linear layers automatically use our fastest packed MMQ / Tensor-Core GEMM kernels,
-//! while keeping the 255-class `cls.output` and 4 `ScalarHead` localization MLPs in exact FP32
-//! (matching PyTorch `enforce_fp32_heads` and SenseNova `qwen35.cpp` verbatim).
+//! Reuses `Qwen4Uploader` & `Qwen4MatrixWeight` so `Q8_0`, `Q4_K`, `Q6_K`, `BF16`, `FP8`, `NVFP4`,
+//! `F16`, and `F32` linear layers automatically use our fastest packed MMQ / Tensor-Core GEMM
+//! kernels, packing `attn_q + attn_k + attn_v` and `ffn_gate + ffn_up` (`[18432, 2560]`) into
+//! single matrices so each sublayer quantizes activations ONCE, while uploading the 255-class
+//! `cls.output` and 4 `ScalarHead` localization MLPs in exact FP32 on GPU.
 
 use std::sync::Arc;
 
@@ -14,8 +15,18 @@ use loopy_gguf::{GgmlType, GgufFile};
 use super::qwen4_weights::{Qwen4MatrixWeight, Qwen4Uploader};
 use crate::error::{EngineError, Result};
 
+/// GPU-resident exact FP32 buffers for a `ScalarHead` localization MLP.
+#[derive(Clone)]
+pub struct Qwen35ScalarHeadGpu {
+    pub norm_w: CudaBufferView,
+    pub norm_b: CudaBufferView,
+    pub in_w: CudaBufferView,
+    pub in_b: CudaBufferView,
+    pub out_w: CudaBufferView,
+}
+
 /// Exact FP32 `ScalarHead` MLP (`LayerNorm(eps=1e-5) -> Linear -> SiLU -> Linear -> Sigmoid`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Qwen35ScalarHeadWeights {
     pub hidden: usize,
     pub slots: usize,
@@ -26,6 +37,19 @@ pub struct Qwen35ScalarHeadWeights {
     pub in_b: Vec<f32>,   // [width]
     pub out_w: Vec<f32>,  // [width]
     pub out_b: f32,
+    pub gpu: Option<Qwen35ScalarHeadGpu>,
+}
+
+impl std::fmt::Debug for Qwen35ScalarHeadWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qwen35ScalarHeadWeights")
+            .field("hidden", &self.hidden)
+            .field("slots", &self.slots)
+            .field("width", &self.width)
+            .field("out_b", &self.out_b)
+            .field("has_gpu", &self.gpu.is_some())
+            .finish()
+    }
 }
 
 impl Qwen35ScalarHeadWeights {
@@ -79,13 +103,22 @@ impl Qwen35ScalarHeadWeights {
             in_b,
             out_w,
             out_b: out_b_vec[0],
+            gpu: None,
         }))
     }
 
+    pub(crate) fn upload_gpu(&mut self, up: &mut Qwen4Uploader, prefix: &str) -> Result<()> {
+        self.gpu = Some(Qwen35ScalarHeadGpu {
+            norm_w: up.upload_f32_slice(&self.norm_w, &format!("{prefix}.norm.w"))?,
+            norm_b: up.upload_f32_slice(&self.norm_b, &format!("{prefix}.norm.b"))?,
+            in_w: up.upload_f32_slice(&self.in_w, &format!("{prefix}.in.w"))?,
+            in_b: up.upload_f32_slice(&self.in_b, &format!("{prefix}.in.b"))?,
+            out_w: up.upload_f32_slice(&self.out_w, &format!("{prefix}.out.w"))?,
+        });
+        Ok(())
+    }
+
     /// Evaluate exact FP32 `ScalarHead` on `n_rows` hidden vectors (`states.len() == n_rows * hidden`).
-    /// - When `slots == 1`: predicts one sigmoid scalar per input row (`n_rows` outputs).
-    /// - When `slots > 1`: expects `n_rows == slots`, flattens all normed rows into `[slots * hidden]`,
-    ///   and predicts one joint sigmoid quality score (`1` output).
     pub fn forward_sigmoid(&self, states: &[f32]) -> Result<Vec<f32>> {
         let n_rows = states.len() / self.hidden;
         if states.len() != n_rows * self.hidden || n_rows == 0 {
@@ -95,7 +128,6 @@ impl Qwen35ScalarHeadWeights {
                 states.len()
             )));
         }
-        // Standard affine LayerNorm (eps = 1e-5, matching PyTorch nn.LayerNorm & qwen35.cpp).
         let mut normed = vec![0.0f32; states.len()];
         let inv_h = 1.0f64 / (self.hidden as f64);
         for r in 0..n_rows {
@@ -183,10 +215,17 @@ pub struct Qwen35GdnLayerWeights {
     pub ssm_out: Qwen4MatrixWeight,  // [hidden, h_v * head_v_dim]
 }
 
+pub enum Qwen35FullAttnQkvWeight {
+    Packed(Qwen4MatrixWeight),
+    Split {
+        attn_q: Qwen4MatrixWeight,
+        attn_k: Qwen4MatrixWeight,
+        attn_v: Qwen4MatrixWeight,
+    },
+}
+
 pub struct Qwen35FullAttnLayerWeights {
-    pub attn_q: Qwen4MatrixWeight,      // [n_heads * 2 * head_dim, hidden]
-    pub attn_k: Qwen4MatrixWeight,      // [n_kv * head_dim, hidden]
-    pub attn_v: Qwen4MatrixWeight,      // [n_kv * head_dim, hidden]
+    pub qkv: Qwen35FullAttnQkvWeight,
     pub attn_q_norm: CudaBufferView,    // [head_dim] f32
     pub attn_k_norm: CudaBufferView,    // [head_dim] f32
     pub attn_output: Qwen4MatrixWeight, // [hidden, n_heads * head_dim]
@@ -197,12 +236,19 @@ pub enum Qwen35AttnKind {
     FullAttn(Qwen35FullAttnLayerWeights),
 }
 
+pub enum Qwen35FfnGateUpWeight {
+    Packed(Qwen4MatrixWeight),
+    Split {
+        ffn_gate: Qwen4MatrixWeight,
+        ffn_up: Qwen4MatrixWeight,
+    },
+}
+
 pub struct Qwen35LayerWeights {
     pub attn_norm: CudaBufferView,      // [hidden] f32
     pub attn: Qwen35AttnKind,
     pub post_attn_norm: CudaBufferView, // [hidden] f32
-    pub ffn_gate: Qwen4MatrixWeight,    // [intermediate, hidden]
-    pub ffn_up: Qwen4MatrixWeight,      // [intermediate, hidden]
+    pub ffn_gu: Qwen35FfnGateUpWeight,  // Packed [2 * intermediate, hidden] or Split
     pub ffn_down: Qwen4MatrixWeight,    // [hidden, intermediate]
 }
 
@@ -215,6 +261,7 @@ pub struct Qwen35DecisionWeights {
     pub output_norm: CudaBufferView, // [hidden] f32
     /// Exact FP32 `[num_classes, hidden]` classifier projection (`cls.output.weight`).
     pub cls_output_f32: Option<Vec<f32>>,
+    pub cls_output_gpu: Option<CudaBufferView>,
     pub bbox_head: Option<Qwen35ScalarHeadWeights>,
     pub bbox_quality_head: Option<Qwen35ScalarHeadWeights>,
     pub time_head: Option<Qwen35ScalarHeadWeights>,
@@ -260,7 +307,7 @@ impl Qwen35DecisionWeights {
             }
         };
 
-        // 2. 32 hybrid layers (24 GDN + 8 Full Attention)
+        // 2. 32 hybrid layers (24 GDN + 8 Full Attention) with packed QKV and packed FFN Gate+Up!
         let mut layers = Vec::with_capacity(config.block_count);
         for lc in &config.layers {
             let il = lc.layer_idx;
@@ -270,49 +317,49 @@ impl Qwen35DecisionWeights {
                 up.upload_1d_f32(gguf, &format!("{pfx}.post_attention_norm.weight"), d)?;
 
             let attn = if lc.is_recurrent {
-                let qkv_gate = if gguf.tensor(&format!("{pfx}.attn_qkv_gate.weight")).is_some() {
+                let qkvg_name = format!("{pfx}.attn_qkv_gate.weight");
+                let qkv_name = format!("{pfx}.attn_qkv.weight");
+                let gate_name = format!("{pfx}.attn_gate.weight");
+                let qkv_gate = if gguf.tensor(&qkvg_name).is_some() {
                     Qwen35GdnQkvGateWeight::Fused(up.upload_matrix_2d(
                         gguf,
-                        &format!("{pfx}.attn_qkv_gate.weight"),
+                        &qkvg_name,
                         d,
                         qkv_dim + z_dim,
                     )?)
+                } else if let Some(packed) = up.try_upload_concat_matrices_2d(
+                    gguf,
+                    &[(&qkv_name, qkv_dim), (&gate_name, z_dim)],
+                    d,
+                    &qkvg_name,
+                )? {
+                    Qwen35GdnQkvGateWeight::Fused(packed)
                 } else {
-                    let qkv = up.upload_matrix_2d(
-                        gguf,
-                        &format!("{pfx}.attn_qkv.weight"),
-                        d,
-                        qkv_dim,
-                    )?;
-                    let gate = up.upload_matrix_2d(
-                        gguf,
-                        &format!("{pfx}.attn_gate.weight"),
-                        d,
-                        z_dim,
-                    )?;
+                    let qkv = up.upload_matrix_2d(gguf, &qkv_name, d, qkv_dim)?;
+                    let gate = up.upload_matrix_2d(gguf, &gate_name, d, z_dim)?;
                     Qwen35GdnQkvGateWeight::Split { qkv, gate }
                 };
 
-                let beta_alpha = if gguf.tensor(&format!("{pfx}.ssm_beta_alpha.weight")).is_some() {
+                let ba_name = format!("{pfx}.ssm_beta_alpha.weight");
+                let b_name = format!("{pfx}.ssm_beta.weight");
+                let a_name = format!("{pfx}.ssm_alpha.weight");
+                let beta_alpha = if gguf.tensor(&ba_name).is_some() {
                     Qwen35GdnBetaAlphaWeight::Fused(up.upload_matrix_2d(
                         gguf,
-                        &format!("{pfx}.ssm_beta_alpha.weight"),
+                        &ba_name,
                         d,
                         2 * h_v,
                     )?)
+                } else if let Some(packed) = up.try_upload_concat_matrices_2d(
+                    gguf,
+                    &[(&b_name, h_v), (&a_name, h_v)],
+                    d,
+                    &ba_name,
+                )? {
+                    Qwen35GdnBetaAlphaWeight::Fused(packed)
                 } else {
-                    let beta = up.upload_matrix_2d(
-                        gguf,
-                        &format!("{pfx}.ssm_beta.weight"),
-                        d,
-                        h_v,
-                    )?;
-                    let alpha = up.upload_matrix_2d(
-                        gguf,
-                        &format!("{pfx}.ssm_alpha.weight"),
-                        d,
-                        h_v,
-                    )?;
+                    let beta = up.upload_matrix_2d(gguf, &b_name, d, h_v)?;
+                    let alpha = up.upload_matrix_2d(gguf, &a_name, d, h_v)?;
                     Qwen35GdnBetaAlphaWeight::Split { beta, alpha }
                 };
 
@@ -331,12 +378,7 @@ impl Qwen35DecisionWeights {
                 }
                 let ssm_conv1d = up.upload_f32_slice(&conv_f32, &format!("{pfx}.ssm_conv1d"))?;
                 let ssm_norm = up.upload_1d_f32(gguf, &format!("{pfx}.ssm_norm.weight"), head_v)?;
-                let ssm_out = up.upload_matrix_2d(
-                    gguf,
-                    &format!("{pfx}.ssm_out.weight"),
-                    z_dim,
-                    d,
-                )?;
+                let ssm_out = up.upload_matrix_2d(gguf, &format!("{pfx}.ssm_out.weight"), z_dim, d)?;
                 Qwen35AttnKind::Gdn(Qwen35GdnLayerWeights {
                     qkv_gate,
                     beta_alpha,
@@ -350,12 +392,26 @@ impl Qwen35DecisionWeights {
                 let q_rows = config.n_heads * 2 * config.head_dim;
                 let kv_rows = config.n_kv_heads * config.head_dim;
                 let o_cols = config.n_heads * config.head_dim;
-                let attn_q =
-                    up.upload_matrix_2d(gguf, &format!("{pfx}.attn_q.weight"), d, q_rows)?;
-                let attn_k =
-                    up.upload_matrix_2d(gguf, &format!("{pfx}.attn_k.weight"), d, kv_rows)?;
-                let attn_v =
-                    up.upload_matrix_2d(gguf, &format!("{pfx}.attn_v.weight"), d, kv_rows)?;
+                let q_name = format!("{pfx}.attn_q.weight");
+                let k_name = format!("{pfx}.attn_k.weight");
+                let v_name = format!("{pfx}.attn_v.weight");
+                let qkv = if let Some(packed) = up.try_upload_concat_matrices_2d(
+                    gguf,
+                    &[(&q_name, q_rows), (&k_name, kv_rows), (&v_name, kv_rows)],
+                    d,
+                    &format!("{pfx}.attn_qkv.packed"),
+                )? {
+                    Qwen35FullAttnQkvWeight::Packed(packed)
+                } else {
+                    let attn_q = up.upload_matrix_2d(gguf, &q_name, d, q_rows)?;
+                    let attn_k = up.upload_matrix_2d(gguf, &k_name, d, kv_rows)?;
+                    let attn_v = up.upload_matrix_2d(gguf, &v_name, d, kv_rows)?;
+                    Qwen35FullAttnQkvWeight::Split {
+                        attn_q,
+                        attn_k,
+                        attn_v,
+                    }
+                };
                 let attn_q_norm =
                     up.upload_1d_f32(gguf, &format!("{pfx}.attn_q_norm.weight"), config.head_dim)?;
                 let attn_k_norm =
@@ -363,33 +419,42 @@ impl Qwen35DecisionWeights {
                 let attn_output =
                     up.upload_matrix_2d(gguf, &format!("{pfx}.attn_output.weight"), o_cols, d)?;
                 Qwen35AttnKind::FullAttn(Qwen35FullAttnLayerWeights {
-                    attn_q,
-                    attn_k,
-                    attn_v,
+                    qkv,
                     attn_q_norm,
                     attn_k_norm,
                     attn_output,
                 })
             };
 
-            let ffn_gate = up.upload_matrix_2d(gguf, &format!("{pfx}.ffn_gate.weight"), d, ff)?;
-            let ffn_up = up.upload_matrix_2d(gguf, &format!("{pfx}.ffn_up.weight"), d, ff)?;
+            let fg_name = format!("{pfx}.ffn_gate.weight");
+            let fu_name = format!("{pfx}.ffn_up.weight");
+            let ffn_gu = if let Some(packed) = up.try_upload_concat_matrices_2d(
+                gguf,
+                &[(&fg_name, ff), (&fu_name, ff)],
+                d,
+                &format!("{pfx}.ffn_gate_up.packed"),
+            )? {
+                Qwen35FfnGateUpWeight::Packed(packed)
+            } else {
+                let ffn_gate = up.upload_matrix_2d(gguf, &fg_name, d, ff)?;
+                let ffn_up = up.upload_matrix_2d(gguf, &fu_name, d, ff)?;
+                Qwen35FfnGateUpWeight::Split { ffn_gate, ffn_up }
+            };
             let ffn_down = up.upload_matrix_2d(gguf, &format!("{pfx}.ffn_down.weight"), ff, d)?;
 
             layers.push(Qwen35LayerWeights {
                 attn_norm,
                 attn,
                 post_attn_norm,
-                ffn_gate,
-                ffn_up,
+                ffn_gu,
                 ffn_down,
             });
         }
 
-        // 3. Final norm + FP32 classification & localization heads
+        // 3. Final norm + GPU & CPU exact FP32 classification & localization heads
         let output_norm = up.upload_1d_f32(gguf, "output_norm.weight", d)?;
 
-        let cls_output_f32 = if gguf.tensor("cls.output.weight").is_some() {
+        let (cls_output_f32, cls_output_gpu) = if gguf.tensor("cls.output.weight").is_some() {
             let f32s = gguf.dequantize_tensor("cls.output.weight")?;
             let expected = config.num_classes * d;
             if f32s.len() != expected {
@@ -398,17 +463,30 @@ impl Qwen35DecisionWeights {
                     reason: format!("expected {expected} elems, got {}", f32s.len()),
                 });
             }
-            Some(f32s)
+            let gpu_view = up.upload_f32_slice(&f32s, "cls.output.weight")?;
+            (Some(f32s), Some(gpu_view))
         } else {
-            None
+            (None, None)
         };
 
-        let bbox_head = Qwen35ScalarHeadWeights::load_optional(gguf, "decision.bbox", d, 1)?;
-        let bbox_quality_head =
+        let mut bbox_head = Qwen35ScalarHeadWeights::load_optional(gguf, "decision.bbox", d, 1)?;
+        if let Some(ref mut h) = bbox_head {
+            h.upload_gpu(&mut up, "decision.bbox")?;
+        }
+        let mut bbox_quality_head =
             Qwen35ScalarHeadWeights::load_optional(gguf, "decision.bbox_quality", d, 4)?;
-        let time_head = Qwen35ScalarHeadWeights::load_optional(gguf, "decision.time", d, 1)?;
-        let time_quality_head =
+        if let Some(ref mut h) = bbox_quality_head {
+            h.upload_gpu(&mut up, "decision.bbox_quality")?;
+        }
+        let mut time_head = Qwen35ScalarHeadWeights::load_optional(gguf, "decision.time", d, 1)?;
+        if let Some(ref mut h) = time_head {
+            h.upload_gpu(&mut up, "decision.time")?;
+        }
+        let mut time_quality_head =
             Qwen35ScalarHeadWeights::load_optional(gguf, "decision.time_quality", d, 2)?;
+        if let Some(ref mut h) = time_quality_head {
+            h.upload_gpu(&mut up, "decision.time_quality")?;
+        }
 
         up.stream.synchronize()?;
 
@@ -420,6 +498,7 @@ impl Qwen35DecisionWeights {
             layers,
             output_norm,
             cls_output_f32,
+            cls_output_gpu,
             bbox_head,
             bbox_quality_head,
             time_head,

@@ -19542,12 +19542,12 @@ void launch_q8_0_gemm_packed(
             return v != nullptr && v[0] == '1';
         }();
         if (fp8_q8_small && qwen4_mmq_fp8::hardware_enabled()
-            && (n_cols % 128u) == 0u && (n_cols % 32u) == 0u) {
+            && n_tok >= 8u && (n_cols % 64u) == 0u && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
             void* sc_fp8 = qwen4_get_graph_scratch(
-                stream, qwen4_mmq_fp8::scratch_bytes_with_w(n_tok, n_rows, n_cols)
+                stream, qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols)
             );
             if (sc_fp8 != nullptr && qwen4_mmq_fp8::dense_q8_0(
-                    stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, out, sc_fp8)) {
+                    stream, w_qs, w_scales, n_rows, n_cols, x, n_tok, out, sc_fp8, 0u, true)) {
                 return;
             }
         }

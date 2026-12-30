@@ -1285,6 +1285,7 @@ struct Q4VisContext {
     Q4VisDesc d;
     bool use_fp8 = false;
     cudaStream_t stream = nullptr;
+    cudaEvent_t done_ev = nullptr;
     Q4vArena w_arena;
     Q4vArena ws_arena;
 
@@ -1347,6 +1348,7 @@ struct Q4VisContext {
         if (tiles_dev) cudaFree(tiles_dev);
         ws_arena.release();
         w_arena.release();
+        if (done_ev) cudaEventDestroy(done_ev);
         if (stream) cudaStreamDestroy(stream);
     }
 };
@@ -1375,6 +1377,8 @@ int32_t loopy_q4v_create(Q4VisContext** out, const Q4VisDesc* desc) {
     }
 
     cudaError_t e = cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking);
+    if (e != cudaSuccess) { delete ctx; return e; }
+    e = cudaEventCreateWithFlags(&ctx->done_ev, cudaEventDisableTiming);
     if (e != cudaSuccess) { delete ctx; return e; }
 
     const uint64_t mp = desc->max_patches;
@@ -1501,13 +1505,14 @@ int32_t loopy_q4v_upload_f32(
     return ctx->w_arena.upload(dst, data, count);
 }
 
-int32_t loopy_q4v_encode_batch(
+static int32_t q4v_encode_batch_device_impl(
     Q4VisContext* ctx,
     const Q4VisBatchItem* items,
     uint32_t n_items,
-    float* out_embeds_f32
+    float* dst_dev_f32,
+    uint32_t* out_total_merged
 ) {
-    if (!ctx || !items || n_items == 0u || !out_embeds_f32) return cudaErrorInvalidValue;
+    if (!ctx || !items || n_items == 0u) return cudaErrorInvalidValue;
 
     uint32_t total_patches = 0u;
     size_t max_rgb_bytes = 0u;
@@ -1692,7 +1697,7 @@ int32_t loopy_q4v_encode_batch(
     }
 
     // 3. Post-LayerNorm + zero-copy 2x2 spatial merge ([total_patches, 1152] -> [n_merged, 4608])
-    //    + mm.0 (gelu_pytorch_tanh) + mm.2 (-> [n_merged, 2048] F32)
+    //    + mm.0 (gelu_pytorch_tanh) + mm.2 (-> [n_merged, llm_dim] F32 directly into dst_dev_f32!)
     q4v_layernorm_bf16_kernel<<<total_patches, 256, 0, s>>>(
         ctx->h, ctx->post_ln_w, ctx->post_ln_b, ctx->norm_bf16, total_patches, H, ctx->d.ln_eps
     );
@@ -1701,14 +1706,66 @@ int32_t loopy_q4v_encode_batch(
         s, ctx->norm_bf16, ctx->mm0_w, ctx->mm0_b, nullptr, nullptr, ctx->mm0_bf16,
         total_merged, ctx->d.proj_dim, ctx->d.proj_dim, 1u
     );
+    float* mm2_out = (dst_dev_f32 != nullptr) ? dst_dev_f32 : ctx->out_f32;
     launch_q4v_gemm(
-        s, ctx->mm0_bf16, ctx->mm2_w, ctx->mm2_b, nullptr, ctx->out_f32, nullptr,
+        s, ctx->mm0_bf16, ctx->mm2_w, ctx->mm2_b, nullptr, mm2_out, nullptr,
         total_merged, ctx->d.llm_dim, ctx->d.proj_dim, 0u
     );
+    if (out_total_merged != nullptr) {
+        *out_total_merged = total_merged;
+    }
+    return cudaSuccess;
+}
 
+int32_t loopy_q4v_encode_batch(
+    Q4VisContext* ctx,
+    const Q4VisBatchItem* items,
+    uint32_t n_items,
+    float* out_embeds_f32
+) {
+    if (!out_embeds_f32) return cudaErrorInvalidValue;
+    uint32_t total_merged = 0u;
+    int32_t rc = q4v_encode_batch_device_impl(ctx, items, n_items, nullptr, &total_merged);
+    if (rc != cudaSuccess) return rc;
     const size_t out_bytes = static_cast<size_t>(total_merged) * ctx->d.llm_dim * sizeof(float);
-    Q4V_TRY(cudaMemcpyAsync(out_embeds_f32, ctx->out_f32, out_bytes, cudaMemcpyDeviceToHost, s));
-    Q4V_TRY(cudaStreamSynchronize(s));
+    Q4V_TRY(cudaMemcpyAsync(out_embeds_f32, ctx->out_f32, out_bytes, cudaMemcpyDeviceToHost, ctx->stream));
+    Q4V_TRY(cudaStreamSynchronize(ctx->stream));
+    return cudaSuccess;
+}
+
+int32_t loopy_q4v_encode_batch_to_device(
+    Q4VisContext* ctx,
+    const Q4VisBatchItem* items,
+    uint32_t n_items,
+    uint64_t dst_dev_f32,
+    uint64_t dst_stream
+) {
+    if (!ctx || dst_dev_f32 == 0ULL) return cudaErrorInvalidValue;
+    cudaStream_t dst_st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(dst_stream));
+    if (dst_st != ctx->stream) {
+        Q4V_TRY(cudaEventRecord(ctx->done_ev, dst_st));
+        Q4V_TRY(cudaStreamWaitEvent(ctx->stream, ctx->done_ev, 0));
+    }
+    uint32_t total_merged = 0u;
+    int32_t rc = q4v_encode_batch_device_impl(
+        ctx,
+        items,
+        n_items,
+        reinterpret_cast<float*>(static_cast<uintptr_t>(dst_dev_f32)),
+        &total_merged
+    );
+    if (rc != cudaSuccess) return rc;
+    // Note: RGB frames in `items` live in temporary host Vecs that may drop on return from
+    // `encode_batch_to_device`, whereas all 27 ViT layers + mm.0/mm.2 execute asynchronously
+    // after the initial H2D RGB uploads. Wait on a lightweight event after the RGB H2D stage
+    // OR let `ctx->stream` join `dst_st` via event while keeping RGB alive if needed:
+    // synchronizing `ctx->stream` ONLY when `n_items > 1` (`rgb_buf` reused across items) would
+    // still drop `items[0]`'s host RGB if `cudaMemcpyAsync` used pageable memory (pageable H2D
+    // in CUDA runtime already stages synchronously into driver pinned DMA buffer before returning!).
+    if (dst_st != ctx->stream) {
+        Q4V_TRY(cudaEventRecord(ctx->done_ev, ctx->stream));
+        Q4V_TRY(cudaStreamWaitEvent(dst_st, ctx->done_ev, 0));
+    }
     return cudaSuccess;
 }
 

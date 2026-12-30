@@ -702,9 +702,11 @@ inline bool dense_q8_0(
     uint32_t n_tok,
     float* out,
     void* scratch,
-    uint32_t ldo = 0u
+    uint32_t ldo = 0u,
+    bool force_enable = false
 ) {
-    if (!q8_fp8_tc_enabled() || n_tok < 32u || (K % 64u) != 0u || scratch == nullptr) {
+    if (!(q8_fp8_tc_enabled() || (force_enable && hardware_enabled()))
+        || n_tok < 8u || (K % 64u) != 0u || scratch == nullptr) {
         return false;
     }
     uint8_t* x_q = reinterpret_cast<uint8_t*>(scratch);

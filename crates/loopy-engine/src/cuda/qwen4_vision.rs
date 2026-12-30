@@ -11,6 +11,7 @@ use loopy_cuda::qwen4_vision::{
     Q4V_F32_QKV_B, Q4V_MAT_FFN_DN, Q4V_MAT_FFN_UP, Q4V_MAT_MM0, Q4V_MAT_MM2, Q4V_MAT_OUT,
     Q4V_MAT_PATCH_STATIC, Q4V_MAT_PATCH_T0, Q4V_MAT_PATCH_T1, Q4V_MAT_QKV,
 };
+use loopy_cuda::{CudaBuffer, CudaDevice, CudaStream};
 use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 
 use crate::error::{EngineError, Result};
@@ -71,6 +72,13 @@ struct VitCacheEntry {
     pw: u32,
 }
 
+struct VitGpuCacheEntry {
+    buf: Arc<CudaBuffer>,
+    n_tokens: usize,
+    ph: u32,
+    pw: u32,
+}
+
 pub struct CudaQwen4Vision {
     ctx: Q4VisionContext,
     llm_dim: usize,
@@ -78,6 +86,8 @@ pub struct CudaQwen4Vision {
     max_patches: u32,
     embed_cache: HashMap<u64, VitCacheEntry>,
     embed_cache_lru: VecDeque<u64>,
+    gpu_embed_cache: HashMap<u64, VitGpuCacheEntry>,
+    gpu_embed_cache_lru: VecDeque<u64>,
     embed_cache_cap: usize,
     pub vit_cache_hits: u64,
     pub vit_cache_misses: u64,
@@ -304,6 +314,8 @@ impl CudaQwen4Vision {
             max_patches,
             embed_cache: HashMap::with_capacity(embed_cache_cap),
             embed_cache_lru: VecDeque::with_capacity(embed_cache_cap),
+            gpu_embed_cache: HashMap::with_capacity(embed_cache_cap),
+            gpu_embed_cache_lru: VecDeque::with_capacity(embed_cache_cap),
             embed_cache_cap,
             vit_cache_hits: 0,
             vit_cache_misses: 0,
@@ -311,7 +323,12 @@ impl CudaQwen4Vision {
     }
 
     pub fn vram_bytes(&self) -> u64 {
-        self.ctx.vram_bytes()
+        let gpu_cache_b: u64 = self
+            .gpu_embed_cache
+            .values()
+            .map(|e| e.buf.len() as u64)
+            .sum();
+        self.ctx.vram_bytes() + gpu_cache_b
     }
 
     pub fn cache_stats(&self) -> (u64, u64) {
@@ -515,6 +532,316 @@ impl CudaQwen4Vision {
         Ok(results
             .into_iter()
             .map(|r| r.expect("all media spans resolved"))
+            .collect())
+    }
+
+    fn lookup_gpu_embed_cache(
+        &mut self,
+        hash: u64,
+        n_merged: usize,
+        ph: u32,
+        pw: u32,
+    ) -> Option<Arc<CudaBuffer>> {
+        if self.embed_cache_cap == 0 {
+            return None;
+        }
+        let ent = self.gpu_embed_cache.get(&hash)?;
+        if ent.n_tokens == n_merged && ent.ph == ph && ent.pw == pw {
+            let buf = Arc::clone(&ent.buf);
+            if let Some(pos) = self.gpu_embed_cache_lru.iter().position(|&k| k == hash) {
+                self.gpu_embed_cache_lru.remove(pos);
+            }
+            self.gpu_embed_cache_lru.push_back(hash);
+            self.vit_cache_hits += 1;
+            return Some(buf);
+        }
+        None
+    }
+
+    fn insert_gpu_embed_cache(
+        &mut self,
+        hash: u64,
+        n_tokens: usize,
+        ph: u32,
+        pw: u32,
+        buf: Arc<CudaBuffer>,
+    ) {
+        if self.embed_cache_cap == 0 {
+            return;
+        }
+        if self.gpu_embed_cache.contains_key(&hash) {
+            if let Some(pos) = self.gpu_embed_cache_lru.iter().position(|&k| k == hash) {
+                self.gpu_embed_cache_lru.remove(pos);
+            }
+        } else {
+            while self.gpu_embed_cache.len() >= self.embed_cache_cap {
+                if let Some(old) = self.gpu_embed_cache_lru.pop_front() {
+                    self.gpu_embed_cache.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.gpu_embed_cache.insert(
+            hash,
+            VitGpuCacheEntry {
+                buf,
+                n_tokens,
+                ph,
+                pw,
+            },
+        );
+        self.gpu_embed_cache_lru.push_back(hash);
+    }
+
+    /// Zero-bounce device-direct ViT encoding: writes all `[total_vis_tokens, llm_dim]` F32
+    /// embeddings directly into `dst_buf` on `dst_stream` (eliminating `D2H Vec<f32> +
+    /// cudaStreamSynchronize + pageable H2D`), using a GPU-resident D2D LRU cache + intra-batch
+    /// deduplication, and returns metadata-only `Qwen4ImageSpan`s (`embeds` empty) for M-RoPE!
+    pub fn encode_raw_media_to_device(
+        &mut self,
+        device: &CudaDevice,
+        dst_stream: &CudaStream,
+        items: &[Qwen4RawMedia],
+        dst_buf: &CudaBuffer,
+    ) -> Result<Vec<Qwen4ImageSpan>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let empty_emb = Arc::new(Vec::new());
+        let row_bytes = self.llm_dim * 4;
+        let mut item_tok_offs = Vec::with_capacity(items.len());
+        let mut acc_toks = 0usize;
+        for it in items {
+            item_tok_offs.push(acc_toks);
+            acc_toks += it.n_merged;
+        }
+        if acc_toks * row_bytes > dst_buf.len() {
+            return Err(EngineError::InvalidArgument(format!(
+                "dst_buf len {} < required {} bytes for {} visual tokens",
+                dst_buf.len(),
+                acc_toks * row_bytes,
+                acc_toks
+            )));
+        }
+
+        let hashes: Vec<u64> = items.iter().map(qwen4_media_content_hash).collect();
+        let mut miss_indices: Vec<usize> = Vec::new();
+        let mut seen_miss: HashMap<u64, usize> = HashMap::new();
+        let mut dup_of: Vec<(usize, usize)> = Vec::new();
+
+        for (i, it) in items.iter().enumerate() {
+            let h = hashes[i];
+            let dst_byte_off = item_tok_offs[i] * row_bytes;
+            let span_bytes = it.n_merged * row_bytes;
+            if let Some(cached_gpu) = self.lookup_gpu_embed_cache(h, it.n_merged, it.ph, it.pw) {
+                dst_buf.copy_d2d_async(dst_byte_off, cached_gpu.dev_ptr(), span_bytes, dst_stream)?;
+            } else if let Some(cached_cpu) = self.lookup_embed_cache(h, it.n_merged, it.ph, it.pw) {
+                let raw = unsafe {
+                    std::slice::from_raw_parts(cached_cpu.as_ptr() as *const u8, span_bytes)
+                };
+                dst_buf.upload_range_async(dst_stream, dst_byte_off, raw)?;
+                if it.n_merged <= 4096 {
+                    if let Ok(gbuf) = device.alloc_uninit(span_bytes.max(16), Some("q4v_gpu_lru")) {
+                        let _ = gbuf.copy_d2d_async(
+                            0,
+                            dst_buf.dev_ptr() + dst_byte_off as u64,
+                            span_bytes,
+                            dst_stream,
+                        );
+                        self.insert_gpu_embed_cache(h, it.n_merged, it.ph, it.pw, gbuf);
+                    }
+                }
+            } else if let Some(&first_miss_idx) = seen_miss.get(&h) {
+                if items[first_miss_idx].n_merged == it.n_merged
+                    && items[first_miss_idx].ph == it.ph
+                    && items[first_miss_idx].pw == it.pw
+                {
+                    dup_of.push((i, first_miss_idx));
+                } else {
+                    self.vit_cache_misses += 1;
+                    miss_indices.push(i);
+                }
+            } else {
+                self.vit_cache_misses += 1;
+                seen_miss.insert(h, i);
+                miss_indices.push(i);
+            }
+        }
+
+        if !miss_indices.is_empty() {
+            let mut decoded_imgs: Vec<Option<Qwen4DecodedRgb>> =
+                Vec::with_capacity(miss_indices.len());
+            for &idx in &miss_indices {
+                let it = &items[idx];
+                if it.temporal_pair.is_some() {
+                    decoded_imgs.push(None);
+                } else {
+                    let d = decode_qwen4_rgb(&it.bytes, self.max_image_tokens)?;
+                    if d.n_merged != it.n_merged || d.grid_h != it.grid_h || d.grid_w != it.grid_w {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "Qwen4 vision token mismatch: expected {} ({}x{}), decoded {} ({}x{})",
+                            it.n_merged, it.grid_h, it.grid_w, d.n_merged, d.grid_h, d.grid_w
+                        )));
+                    }
+                    decoded_imgs.push(Some(d));
+                }
+            }
+
+            // Fast contiguous direct-write check when all misses occupy a single contiguous slice
+            let mut start = 0usize;
+            while start < miss_indices.len() {
+                let mut end = start;
+                let mut batch_patches = 0u32;
+                let mut batch_merged = 0usize;
+                let mut is_contiguous = true;
+                while end < miss_indices.len() {
+                    let idx = miss_indices[end];
+                    let it = &items[idx];
+                    let np = it.grid_h * it.grid_w;
+                    if np > self.max_patches {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "image patches {np} exceed ViT workspace limit {}",
+                            self.max_patches
+                        )));
+                    }
+                    if end > start && batch_patches + np > self.max_patches {
+                        break;
+                    }
+                    if end > start {
+                        let prev_idx = miss_indices[end - 1];
+                        if item_tok_offs[idx] != item_tok_offs[prev_idx] + items[prev_idx].n_merged {
+                            is_contiguous = false;
+                        }
+                    }
+                    batch_patches += np;
+                    batch_merged += it.n_merged;
+                    end += 1;
+                }
+
+                let mut batch_items = Vec::with_capacity(end - start);
+                for k in start..end {
+                    let it = &items[miss_indices[k]];
+                    if let Some(pair) = it.temporal_pair.as_ref() {
+                        batch_items.push(Q4VisBatchItem {
+                            rgb_t0: pair.rgb_t0.as_ptr(),
+                            rgb_t1: pair.rgb_t1.as_ptr(),
+                            orig_h: pair.orig_h,
+                            orig_w: pair.orig_w,
+                            grid_h: it.grid_h,
+                            grid_w: it.grid_w,
+                        });
+                    } else {
+                        let dec = decoded_imgs[k].as_ref().expect("decoded image");
+                        batch_items.push(Q4VisBatchItem {
+                            rgb_t0: dec.rgb.as_ptr(),
+                            rgb_t1: std::ptr::null(),
+                            orig_h: dec.orig_h,
+                            orig_w: dec.orig_w,
+                            grid_h: dec.grid_h,
+                            grid_w: dec.grid_w,
+                        });
+                    }
+                }
+
+                if is_contiguous {
+                    let base_off = item_tok_offs[miss_indices[start]] * row_bytes;
+                    let dst_ptr = dst_buf.dev_ptr() + base_off as u64;
+                    self.ctx
+                        .encode_batch_to_device(&batch_items, dst_ptr, dst_stream.raw())?;
+                    let mut cur_off = base_off;
+                    for k in start..end {
+                        let idx = miss_indices[k];
+                        let it = &items[idx];
+                        let sb = it.n_merged * row_bytes;
+                        if it.n_merged <= 4096 && self.embed_cache_cap > 0 {
+                            if let Ok(gbuf) = device.alloc_uninit(sb.max(16), Some("q4v_gpu_lru")) {
+                                let _ = gbuf.copy_d2d_async(
+                                    0,
+                                    dst_buf.dev_ptr() + cur_off as u64,
+                                    sb,
+                                    dst_stream,
+                                );
+                                self.insert_gpu_embed_cache(
+                                    hashes[idx],
+                                    it.n_merged,
+                                    it.ph,
+                                    it.pw,
+                                    gbuf,
+                                );
+                            }
+                        }
+                        cur_off += sb;
+                    }
+                } else {
+                    let tmp_dev =
+                        device.alloc_uninit((batch_merged * row_bytes).max(16), Some("q4v_tmp"))?;
+                    self.ctx.encode_batch_to_device(
+                        &batch_items,
+                        tmp_dev.dev_ptr(),
+                        dst_stream.raw(),
+                    )?;
+                    let mut src_off = 0usize;
+                    for k in start..end {
+                        let idx = miss_indices[k];
+                        let it = &items[idx];
+                        let sb = it.n_merged * row_bytes;
+                        let dst_off = item_tok_offs[idx] * row_bytes;
+                        dst_buf.copy_d2d_async(
+                            dst_off,
+                            tmp_dev.dev_ptr() + src_off as u64,
+                            sb,
+                            dst_stream,
+                        )?;
+                        if it.n_merged <= 4096 && self.embed_cache_cap > 0 {
+                            if let Ok(gbuf) = device.alloc_uninit(sb.max(16), Some("q4v_gpu_lru")) {
+                                let _ = gbuf.copy_d2d_async(
+                                    0,
+                                    tmp_dev.dev_ptr() + src_off as u64,
+                                    sb,
+                                    dst_stream,
+                                );
+                                self.insert_gpu_embed_cache(
+                                    hashes[idx],
+                                    it.n_merged,
+                                    it.ph,
+                                    it.pw,
+                                    gbuf,
+                                );
+                            }
+                        }
+                        src_off += sb;
+                    }
+                }
+                start = end;
+            }
+        }
+
+        for (dup_idx, src_idx) in dup_of {
+            let it = &items[dup_idx];
+            let sb = it.n_merged * row_bytes;
+            let src_off = item_tok_offs[src_idx] * row_bytes;
+            let dst_off = item_tok_offs[dup_idx] * row_bytes;
+            self.vit_cache_hits += 1;
+            dst_buf.copy_d2d_async(
+                dst_off,
+                dst_buf.dev_ptr() + src_off as u64,
+                sb,
+                dst_stream,
+            )?;
+        }
+
+        Ok(items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| Qwen4ImageSpan {
+                token_offset: it.token_offset,
+                n_tokens: it.n_merged,
+                ph: it.ph,
+                pw: it.pw,
+                content_hash: hashes[i],
+                embeds: Arc::clone(&empty_emb),
+            })
             .collect())
     }
 }

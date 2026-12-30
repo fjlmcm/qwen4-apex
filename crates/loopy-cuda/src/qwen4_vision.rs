@@ -88,6 +88,13 @@ extern "C" {
         n_items: u32,
         out_embeds_f32: *mut f32,
     ) -> i32;
+    fn loopy_q4v_encode_batch_to_device(
+        ctx: *mut Q4VisContextOpaque,
+        items: *const Q4VisBatchItem,
+        n_items: u32,
+        dst_dev_f32: u64,
+        dst_stream: u64,
+    ) -> i32;
 }
 
 fn check(rc: i32, op: &'static str) -> Result<()> {
@@ -159,6 +166,26 @@ impl Q4VisionContext {
             )
         };
         check(rc, "loopy_q4v_encode_batch")
+    }
+
+    /// Zero-bounce device-direct ViT batch encoding: writes `[total_merged, llm_dim]` F32 visual
+    /// embeddings directly into `dst_dev_ptr` and synchronizes asynchronously with `dst_stream`.
+    pub fn encode_batch_to_device(
+        &mut self,
+        items: &[Q4VisBatchItem],
+        dst_dev_ptr: u64,
+        dst_stream: u64,
+    ) -> Result<()> {
+        let rc = unsafe {
+            loopy_q4v_encode_batch_to_device(
+                self.ptr.as_ptr(),
+                items.as_ptr(),
+                items.len() as u32,
+                dst_dev_ptr,
+                dst_stream,
+            )
+        };
+        check(rc, "loopy_q4v_encode_batch_to_device")
     }
 }
 

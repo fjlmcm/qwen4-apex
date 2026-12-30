@@ -14,14 +14,15 @@ use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
 use loopy_core::{ModelArch, SamplingParams};
 use loopy_engine::{
-    decode_data_url_image, inspect_qwen4_image_tokens, Qwen4RawMedia, QWEN4_IMAGE_PAD_ID,
-    QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
+    build_sensenova_video_from_rgb_frames, decode_data_url_image, decode_data_url_video,
+    decode_sensenova_video, inspect_qwen4_image_tokens, Qwen4RawMedia, SenseNovaPreparedVideo,
+    QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
 };
 use loopy_gguf::{ChatMessage, ChatRole};
 use serde::Deserialize;
@@ -29,9 +30,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::decision::{
-    builtin_head_for, evaluate_condition, CalibrationConfig, CascadePolicy, DecisionHeadKind,
-    DecisionPreset, DecisionProfileKind, DecisionQuestionSpec, DecisionRoutingMode, RawHeadSignal,
-    SENSENOVA_CODES, SENSENOVA_MAX_CHOICES,
+    builtin_head_for, evaluate_condition, resolve_decision_profile_routing, CalibrationConfig,
+    CascadePolicy, DecisionHeadKind, DecisionPreset, DecisionProfileKind, DecisionQuestionSpec,
+    DecisionRoutingMode, OrderedCriteria, RawHeadSignal, SENSENOVA_CODES, SENSENOVA_MAX_CHOICES,
 };
 #[cfg(not(target_os = "macos"))]
 use super::decision::HeadEvalTelemetry;
@@ -56,6 +57,7 @@ const SENSENOVA_ASSISTANT: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const SENSENOVA_READOUT: &str = "<|fim_suffix|>";
 const SENSENOVA_IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+const SENSENOVA_VIDEO_PLACEHOLDER: &str = "<|vision_start|><|video_pad|><|vision_end|>";
 const SENSENOVA_BBOX_MARKERS: [&str; 4] = [
     "<|bbox_x1|>",
     "<|bbox_y1|>",
@@ -81,32 +83,88 @@ fn sanitize_sensenova_text(v: &Value) -> String {
         .replace("</think>", "＜/think＞")
 }
 
-/// Extract ordered `(key, description)` pairs from `criteria` for `choice`, `score`, `boolean`/`noul`, `multi_label`.
+/// Extract ordered `(key, description)` pairs from `criteria` for `choice`, `score`, `boolean`/`noul`, `multi_label`,
+/// preserving exact caller JSON wire key order on 2-key `noul` dicts and `choice` objects.
 fn normalize_criteria(
     kind: DecisionHeadKind,
-    criteria: Option<&Value>,
+    criteria: Option<&OrderedCriteria>,
 ) -> Result<(Vec<(String, String)>, Option<BTreeMap<String, Value>>), String> {
     match kind {
         DecisionHeadKind::Boolean => {
-            let mut true_desc = "Yes".to_string();
-            let mut false_desc = "No".to_string();
-            if let Some(Value::Object(map)) = criteria {
-                if let Some(tv) = map.get("true").filter(|v| !v.is_null()) {
-                    true_desc = sanitize_sensenova_text(tv);
-                }
-                if let Some(fv) = map.get("false").filter(|v| !v.is_null()) {
-                    false_desc = sanitize_sensenova_text(fv);
+            let Some(crit) = criteria else {
+                return Ok((
+                    vec![
+                        ("true".into(), "Yes".into()),
+                        ("false".into(), "No".into()),
+                    ],
+                    None,
+                ));
+            };
+            if crit.as_value().is_null() {
+                return Ok((
+                    vec![
+                        ("true".into(), "Yes".into()),
+                        ("false".into(), "No".into()),
+                    ],
+                    None,
+                ));
+            }
+            let Some(entries) = crit.ordered_object_entries() else {
+                return Err("noul/boolean criteria must be a JSON object or null".into());
+            };
+            if entries.is_empty() {
+                return Ok((
+                    vec![
+                        ("true".into(), "Yes".into()),
+                        ("false".into(), "No".into()),
+                    ],
+                    None,
+                ));
+            }
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(2);
+            let mut seen_true = false;
+            let mut seen_false = false;
+            for (k, v) in entries {
+                if k == "true" {
+                    if seen_true {
+                        return Err("duplicate 'true' key in noul criteria".into());
+                    }
+                    seen_true = true;
+                    let desc = if v.is_null() {
+                        "Yes".to_string()
+                    } else {
+                        sanitize_sensenova_text(v)
+                    };
+                    pairs.push(("true".into(), desc));
+                } else if k == "false" {
+                    if seen_false {
+                        return Err("duplicate 'false' key in noul criteria".into());
+                    }
+                    seen_false = true;
+                    let desc = if v.is_null() {
+                        "No".to_string()
+                    } else {
+                        sanitize_sensenova_text(v)
+                    };
+                    pairs.push(("false".into(), desc));
+                } else {
+                    return Err(format!(
+                        "noul/boolean criteria only accepts 'true' and 'false' keys, got '{k}'"
+                    ));
                 }
             }
-            Ok((
-                vec![("true".into(), true_desc), ("false".into(), false_desc)],
-                None,
-            ))
+            if !seen_true {
+                pairs.push(("true".into(), "Yes".into()));
+            }
+            if !seen_false {
+                pairs.push(("false".into(), "No".into()));
+            }
+            Ok((pairs, None))
         }
         DecisionHeadKind::Score | DecisionHeadKind::Rank => {
             let mut pairs = Vec::new();
             let mut legend = BTreeMap::new();
-            match criteria {
+            match criteria.map(OrderedCriteria::as_value) {
                 Some(Value::Array(arr)) if !arr.is_empty() && arr.len() <= 10 => {
                     for (i, item) in arr.iter().enumerate() {
                         let k = i.to_string();
@@ -118,7 +176,10 @@ fn normalize_criteria(
                     for i in 0..map.len() {
                         let k = i.to_string();
                         let v = map.get(&k).ok_or_else(|| {
-                            format!("score criteria object must contain sequential keys '0'..'{}'", map.len() - 1)
+                            format!(
+                                "score criteria object must contain sequential keys '0'..'{}'",
+                                map.len() - 1
+                            )
                         })?;
                         pairs.push((k.clone(), sanitize_sensenova_text(v)));
                         legend.insert(k, v.clone());
@@ -131,26 +192,29 @@ fn normalize_criteria(
             Ok((pairs, Some(legend)))
         }
         DecisionHeadKind::Choice | DecisionHeadKind::Pairwise | DecisionHeadKind::MultiLabel => {
-            let Some(Value::Object(map)) = criteria else {
+            let Some(entries) = criteria.and_then(OrderedCriteria::ordered_object_entries) else {
                 return Err(format!(
                     "{} requires a non-empty JSON object in `criteria`",
                     kind.canonical_name()
                 ));
             };
-            if map.is_empty() || map.len() > SENSENOVA_MAX_CHOICES {
+            if entries.is_empty() || entries.len() > SENSENOVA_MAX_CHOICES {
                 return Err(format!(
                     "{} requires 1..={SENSENOVA_MAX_CHOICES} options in `criteria`",
                     kind.canonical_name()
                 ));
             }
-            let mut pairs = Vec::with_capacity(map.len());
-            for (k, v) in map {
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                if k.is_empty() {
+                    return Err("option keys must be non-empty strings".into());
+                }
                 let desc = if v.is_null() {
-                    k.clone()
+                    k.to_string()
                 } else {
                     sanitize_sensenova_text(v)
                 };
-                pairs.push((k.clone(), desc));
+                pairs.push((k.to_string(), desc));
             }
             Ok((pairs, None))
         }
@@ -220,13 +284,14 @@ pub fn render_sensenova_prompt(
     }
 }
 
-/// Tokenize a rendered SenseNova prompt, expanding `<|image_pad|>` slots into exact
-/// merged patch token counts and resolving marker token IDs (`<|bbox_*|>`, `<|time_*|>`).
+/// Tokenize a rendered SenseNova prompt, expanding `<|image_pad|>` and `<|video_pad|>` slots into
+/// exact merged patch token counts and resolving marker token IDs (`<|bbox_*|>`, `<|time_*|>`).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn tokenize_sensenova_prompt(
     tokenizer: &loopy_gguf::Tokenizer,
     prompt: &str,
     raw_images: &[Vec<u8>],
+    prepared_video: Option<&SenseNovaPreparedVideo>,
     kind: DecisionHeadKind,
 ) -> Result<(Vec<u32>, Vec<Qwen4RawMedia>, Vec<usize>), String> {
     let max_img_toks: u32 = std::env::var("LOOPY_QWEN4_MAX_IMAGE_TOKENS")
@@ -234,18 +299,55 @@ fn tokenize_sensenova_prompt(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(1600);
 
-    // Encode text chunks around `<|image_pad|>` and localization markers so special IDs are exact.
     let mut tokens: Vec<u32> = Vec::new();
     let mut media: Vec<Qwen4RawMedia> = Vec::new();
     let mut img_cursor = 0usize;
+    let mut vid_cursor = 0usize;
+    let mut rest = prompt;
 
-    let parts: Vec<&str> = prompt.split(SENSENOVA_IMAGE_PLACEHOLDER).collect();
-    for (pi, part) in parts.iter().enumerate() {
-        if !part.is_empty() {
-            let chunk_toks = encode_with_sensenova_markers(tokenizer, part)?;
+    while !rest.is_empty() {
+        let next_img = rest.find(SENSENOVA_IMAGE_PLACEHOLDER);
+        let next_vid = rest.find(SENSENOVA_VIDEO_PLACEHOLDER);
+        let next_slot = match (next_img, next_vid) {
+            (Some(i), Some(v)) => {
+                if i <= v {
+                    Some((i, false))
+                } else {
+                    Some((v, true))
+                }
+            }
+            (Some(i), None) => Some((i, false)),
+            (None, Some(v)) => Some((v, true)),
+            (None, None) => None,
+        };
+
+        let Some((pos, is_video)) = next_slot else {
+            let chunk_toks = encode_with_sensenova_markers(tokenizer, rest)?;
+            tokens.extend_from_slice(&chunk_toks);
+            break;
+        };
+
+        if pos > 0 {
+            let chunk_toks = encode_with_sensenova_markers(tokenizer, &rest[..pos])?;
             tokens.extend_from_slice(&chunk_toks);
         }
-        if pi + 1 < parts.len() {
+
+        if is_video {
+            let vid = prepared_video
+                .ok_or_else(|| "video placeholder present without supplied video".to_string())?;
+            if vid_cursor >= vid.pairs.len() {
+                return Err("more video placeholders than decoded temporal pairs".into());
+            }
+            let mut pair_item = vid.pairs[vid_cursor].clone();
+            vid_cursor += 1;
+            tokens.push(QWEN4_VISION_START_ID);
+            let token_offset = tokens.len();
+            tokens.extend(std::iter::repeat_n(QWEN4_VIDEO_PAD_ID, pair_item.n_merged));
+            tokens.push(QWEN4_VISION_END_ID);
+            pair_item.token_offset = token_offset;
+            media.push(pair_item);
+            rest = &rest[pos + SENSENOVA_VIDEO_PLACEHOLDER.len()..];
+        } else {
             if img_cursor >= raw_images.len() {
                 return Err("more image placeholders than supplied images".into());
             }
@@ -270,6 +372,7 @@ fn tokenize_sensenova_prompt(
                 audio_mel: None,
                 audio_mel_frames: 0,
             });
+            rest = &rest[pos + SENSENOVA_IMAGE_PLACEHOLDER.len()..];
         }
     }
 
@@ -366,7 +469,13 @@ pub struct DecisionsRequest {
     pub questions: Option<BTreeMap<String, DecisionQuestionSpec>>,
     /// Native images array (data URLs or base64 strings).
     pub images: Vec<Value>,
-    /// Structured JSON assets map (`{id: {type, format, data_base64}}`).
+    /// Optional single-image shorthand alias.
+    pub image: Option<Value>,
+    /// Native videos array for `Video-187` temporal grounding & video decision tasks.
+    pub videos: Vec<Value>,
+    /// Optional single-video shorthand alias.
+    pub video: Option<Value>,
+    /// Structured JSON assets map (`{id: {kind/type, format, data_base64/url}}`).
     pub assets: Option<BTreeMap<String, Value>>,
     /// Output calibration profile (`"raw"`, `"decisive"`, `"calibrated"`, `"tri_state"`).
     pub profile: Option<String>,
@@ -479,25 +588,239 @@ fn decode_image_value(v: &Value) -> Result<Vec<u8>, String> {
     }
 }
 
-fn resolve_state_and_images(
+fn is_video_asset_value(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.trim().starts_with("data:video/"),
+        Value::Object(obj) => {
+            if let Some(k) = obj
+                .get("kind")
+                .or_else(|| obj.get("type"))
+                .and_then(Value::as_str)
+            {
+                if k.eq_ignore_ascii_case("video") {
+                    return true;
+                }
+            }
+            if let Some(fmt) = obj.get("format").and_then(Value::as_str) {
+                let fl = fmt.to_ascii_lowercase();
+                if fl.starts_with("video/")
+                    || matches!(fl.as_str(), "mp4" | "webm" | "mov" | "avi" | "mkv")
+                {
+                    return true;
+                }
+            }
+            if obj.get("frames").is_some() {
+                return true;
+            }
+            obj.get("url")
+                .or_else(|| obj.get("data"))
+                .or_else(|| obj.get("data_base64"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().starts_with("data:video/"))
+        }
+        _ => false,
+    }
+}
+
+fn decode_video_value(v: &Value) -> Result<SenseNovaPreparedVideo, String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("data:") {
+                let (mime, bytes) =
+                    decode_data_url_video(trimmed).map_err(|e| format!("invalid video data URL: {e}"))?;
+                decode_sensenova_video(&mime, &bytes, None)
+                    .map_err(|e| format!("failed to decode video: {e}"))
+            } else {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(trimmed)
+                    .map_err(|e| format!("invalid base64 video: {e}"))?;
+                decode_sensenova_video("video/mp4", &bytes, None)
+                    .map_err(|e| format!("failed to decode video: {e}"))
+            }
+        }
+        Value::Object(obj) => {
+            if obj.get("start").is_some()
+                || obj.get("end").is_some()
+                || obj.get("start_time").is_some()
+                || obj.get("end_time").is_some()
+                || obj.get("crop").is_some()
+            {
+                return Err("video questions require the full uncropped video".into());
+            }
+            let duration_hint = obj
+                .get("duration")
+                .or_else(|| obj.get("duration_secs"))
+                .and_then(Value::as_f64);
+
+            // Support pre-decoded / frame-list videos (`{"frames": [...], "timestamps": [...], "duration": 12.0}`)
+            if let Some(frames_val) = obj.get("frames") {
+                if obj.get("url").is_some()
+                    || obj.get("data").is_some()
+                    || obj.get("data_base64").is_some()
+                    || obj.get("path").is_some()
+                {
+                    return Err("supply either `frames` or a single video source, not both".into());
+                }
+                let frames_arr = frames_val
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| "video `frames` must be a non-empty array".to_string())?;
+                let dur = duration_hint
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .ok_or_else(|| "video `frames` requires a positive finite `duration` in seconds".to_string())?;
+                let ts_opt = obj.get("timestamps").and_then(Value::as_array);
+                if let Some(ts_arr) = ts_opt {
+                    if ts_arr.len() != frames_arr.len() {
+                        return Err("video `timestamps` length must match `frames` length".into());
+                    }
+                }
+                let mut timed = Vec::with_capacity(frames_arr.len());
+                let mut prev_t = -1.0f64;
+                for (idx, fv) in frames_arr.iter().enumerate() {
+                    let ts = if let Some(ts_arr) = ts_opt {
+                        ts_arr[idx]
+                            .as_f64()
+                            .ok_or_else(|| format!("invalid timestamp at index {idx}"))?
+                    } else if frames_arr.len() == 1 {
+                        0.0
+                    } else {
+                        (idx as f64) * dur / (frames_arr.len() as f64)
+                    };
+                    if !ts.is_finite() || ts < 0.0 || ts > dur || (idx > 0 && ts <= prev_t) {
+                        return Err(
+                            "video frame timestamps must increase strictly within [0, duration]"
+                                .into(),
+                        );
+                    }
+                    prev_t = ts;
+                    let img_bytes = decode_image_value(fv)?;
+                    let img = image::load_from_memory(&img_bytes)
+                        .map_err(|e| format!("failed to decode video frame[{idx}]: {e}"))?;
+                    let rgb = img.to_rgb8();
+                    let (w, h) = rgb.dimensions();
+                    timed.push((ts, w, h, rgb.into_raw()));
+                }
+                return build_sensenova_video_from_rgb_frames(timed, dur)
+                    .map_err(|e| format!("failed to prepare video frames: {e}"));
+            }
+
+            let fmt_mime = obj
+                .get("format")
+                .or_else(|| obj.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(|f| {
+                    let fl = f.trim().to_ascii_lowercase();
+                    if fl.contains('/') {
+                        fl
+                    } else {
+                        format!("video/{fl}")
+                    }
+                })
+                .unwrap_or_else(|| "video/mp4".to_string());
+
+            if let Some(url) = obj.get("url").and_then(Value::as_str) {
+                let (mime, bytes) =
+                    decode_data_url_video(url).map_err(|e| format!("invalid video url: {e}"))?;
+                return decode_sensenova_video(&mime, &bytes, duration_hint)
+                    .map_err(|e| format!("failed to decode video: {e}"));
+            }
+            if let Some(b64) = obj
+                .get("data_base64")
+                .or_else(|| obj.get("data"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = b64.trim();
+                if trimmed.starts_with("data:") {
+                    let (mime, bytes) = decode_data_url_video(trimmed)
+                        .map_err(|e| format!("invalid video data URL: {e}"))?;
+                    return decode_sensenova_video(&mime, &bytes, duration_hint)
+                        .map_err(|e| format!("failed to decode video: {e}"));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(trimmed)
+                    .map_err(|e| format!("invalid video data_base64: {e}"))?;
+                return decode_sensenova_video(&fmt_mime, &bytes, duration_hint)
+                    .map_err(|e| format!("failed to decode video: {e}"));
+            }
+            if let Some(p_str) = obj.get("path").and_then(Value::as_str) {
+                let path = std::path::Path::new(p_str.trim());
+                let bytes = std::fs::read(path)
+                    .map_err(|e| format!("failed to read video file '{}': {e}", path.display()))?;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mp4")
+                    .to_ascii_lowercase();
+                return decode_sensenova_video(&format!("video/{ext}"), &bytes, duration_hint)
+                    .map_err(|e| format!("failed to decode video: {e}"));
+            }
+            Err("video object must contain 'url', 'data', 'data_base64', 'path', or 'frames'".into())
+        }
+        _ => Err("unsupported video input type".into()),
+    }
+}
+
+fn resolve_state_and_media(
     state_val: &Value,
     images: &[Value],
+    single_image: Option<&Value>,
+    videos: &[Value],
+    single_video: Option<&Value>,
     assets: Option<&BTreeMap<String, Value>>,
-) -> Result<(String, Vec<Vec<u8>>), String> {
+) -> Result<(String, Vec<Vec<u8>>, Option<SenseNovaPreparedVideo>), String> {
+    if single_image.is_some() && !images.is_empty() {
+        return Err("Specify either `image` or `images`, not both".into());
+    }
+    if single_video.is_some() && !videos.is_empty() {
+        return Err("Specify either `video` or `videos`, not both".into());
+    }
+
     let mut state_text = sanitize_sensenova_text(state_val);
     let mut decoded_images = Vec::new();
+    let mut video_values: Vec<&Value> = Vec::new();
+
+    if let Some(img) = single_image {
+        decoded_images.push(decode_image_value(img)?);
+    }
     for img in images {
         decoded_images.push(decode_image_value(img)?);
     }
+    if let Some(vid) = single_video {
+        video_values.push(vid);
+    }
+    for vid in videos {
+        video_values.push(vid);
+    }
+
     if let Some(asset_map) = assets {
         for (aid, asset_val) in asset_map {
-            if state_text.contains(aid) {
+            if is_video_asset_value(asset_val) {
+                if state_text.contains(aid) {
+                    state_text = state_text.replace(aid, "").trim().to_string();
+                }
+                video_values.push(asset_val);
+            } else if state_text.contains(aid) {
                 state_text = state_text.replace(aid, "<image>");
                 decoded_images.push(decode_image_value(asset_val)?);
             }
         }
     }
-    Ok((state_text, decoded_images))
+
+    if !decoded_images.is_empty() && !video_values.is_empty() {
+        return Err("Use either images or a single video per request, not both".into());
+    }
+    if video_values.len() > 1 {
+        return Err("At most one video is supported per decision request".into());
+    }
+
+    let prepared_video = if let Some(v) = video_values.first() {
+        Some(decode_video_value(v)?)
+    } else {
+        None
+    };
+
+    Ok((state_text, decoded_images, prepared_video))
 }
 
 // ---------------------------------------------------------------------------
@@ -897,10 +1220,13 @@ async fn dispatch_fast_brain_batch(
 // ---------------------------------------------------------------------------
 
 struct ExecutedDecisions {
+    response_model: String,
     answers: BTreeMap<String, Value>,
     brain_trace: BTreeMap<String, Value>,
     profile: DecisionProfileKind,
     profile_sha256: String,
+    noul_rule: &'static str,
+    box_confidence_rule: &'static str,
     preset_id: Option<String>,
     preset_sha256: Option<String>,
     routing: DecisionRoutingMode,
@@ -912,9 +1238,31 @@ struct ExecutedDecisions {
     escalated_count: usize,
 }
 
+fn collect_valid_decision_models(state: &AppState) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !models.contains(&s) {
+            models.push(s);
+        }
+    };
+    if let Some(ref fb) = state.fast_brain {
+        push_unique(fb.model_id.clone());
+    }
+    push_unique(state.model_id.clone());
+    for alias in &state.model_aliases {
+        push_unique(alias.clone());
+    }
+    if state.fast_brain.is_some() || state.arch == ModelArch::Qwen35Decision {
+        push_unique("SenseNova-Decision".to_string());
+        push_unique("SenseNova-Decision-4B".to_string());
+    }
+    models
+}
+
 async fn execute_unified_decisions(
     state: &AppState,
     req: DecisionsRequest,
+    header_profile: Option<&str>,
 ) -> Result<ExecutedDecisions, (StatusCode, String)> {
     let t_start = Instant::now();
 
@@ -930,20 +1278,16 @@ async fn execute_unified_decisions(
         None
     };
 
-    let profile = if let Some(ref p_str) = req.profile {
-        DecisionProfileKind::parse_str(p_str).ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "Unsupported profile '{p_str}'; expected one of: raw, decisive, calibrated, tri_state"
-                ),
-            )
-        })?
-    } else if let Some(ref p) = preset_opt {
-        p.default_profile
-    } else {
-        state.default_decision_profile
-    };
+    let valid_models = collect_valid_decision_models(state);
+    let (response_model, profile) = resolve_decision_profile_routing(
+        req.model.as_deref(),
+        req.profile.as_deref(),
+        header_profile,
+        preset_opt.as_ref().map(|p| p.default_profile),
+        state.default_decision_profile,
+        &valid_models,
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
     let cal = req
         .calibration
@@ -991,9 +1335,17 @@ async fn execute_unified_decisions(
         .state
         .or(req.input)
         .unwrap_or_else(|| Value::String(String::new()));
-    let (state_text, raw_images) =
-        resolve_state_and_images(&state_val, &req.images, req.assets.as_ref())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (state_text, raw_images, prepared_video) = resolve_state_and_media(
+        &state_val,
+        &req.images,
+        req.image.as_ref(),
+        &req.videos,
+        req.video.as_ref(),
+        req.assets.as_ref(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    #[cfg(target_os = "macos")]
+    let _ = &prepared_video;
 
     let has_fast = state.fast_brain.is_some();
     let has_deep = deep_brain_supports_decide(state);
@@ -1083,6 +1435,7 @@ async fn execute_unified_decisions(
             legend: Option<BTreeMap<String, Value>>,
             qspec: DecisionQuestionSpec,
             instructions: String,
+            video_duration_secs: Option<f64>,
         }
         #[cfg(not(target_os = "macos"))]
         let mut fast_inputs: Vec<loopy_engine::Qwen35DecisionInput> = Vec::new();
@@ -1109,6 +1462,8 @@ async fn execute_unified_decisions(
                     } else {
                         format!("[Policy]\n{sys_policy}\n\n{state_text}")
                     };
+                    let vid_prefix = prepared_video.as_ref().map(|v| v.prompt_block.as_str());
+                    let vid_dur = prepared_video.as_ref().map(|v| v.duration_secs);
                     match qspec.kind {
                         DecisionHeadKind::MultiLabel => {
                             let (opts, _) =
@@ -1128,12 +1483,13 @@ async fn execute_unified_decisions(
                                     &sub_instr,
                                     &b_opts,
                                     raw_images.len(),
-                                    None,
+                                    vid_prefix,
                                 );
                                 let (toks, media, _) = tokenize_sensenova_prompt(
                                     fast_tok,
                                     &prompt,
                                     &raw_images,
+                                    prepared_video.as_ref(),
                                     DecisionHeadKind::Boolean,
                                 )
                                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1153,10 +1509,17 @@ async fn execute_unified_decisions(
                                     legend: None,
                                     qspec: qspec.clone(),
                                     instructions: sub_instr,
+                                    video_duration_secs: vid_dur,
                                 });
                             }
                         }
                         DecisionHeadKind::Bbox => {
+                            if raw_images.is_empty() {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    "bbox requires an image in `images` or `assets`".into(),
+                                ));
+                            }
                             let prompt = render_sensenova_prompt(
                                 DecisionHeadKind::Bbox,
                                 &state_text,
@@ -1169,6 +1532,7 @@ async fn execute_unified_decisions(
                                 fast_tok,
                                 &prompt,
                                 &raw_images,
+                                None,
                                 DecisionHeadKind::Bbox,
                             )
                             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1189,21 +1553,41 @@ async fn execute_unified_decisions(
                                 legend: None,
                                 qspec,
                                 instructions: instr,
+                                video_duration_secs: None,
                             });
                         }
                         DecisionHeadKind::TemporalGrounding => {
+                            let Some(ref vid) = prepared_video else {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    "temporal_grounding requires a video in `videos` or `assets`".into(),
+                                ));
+                            };
+                            if qspec.video.is_some_and(|vi| vi != 0) {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    "only video index 0 is supported".into(),
+                                ));
+                            }
+                            if instr.trim().is_empty() {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    "temporal_grounding requires non-empty `instructions`".into(),
+                                ));
+                            }
                             let prompt = render_sensenova_prompt(
                                 DecisionHeadKind::TemporalGrounding,
                                 &state_text,
                                 &instr,
                                 &[],
-                                raw_images.len(),
-                                None,
+                                0,
+                                Some(&vid.prompt_block),
                             );
                             let (toks, media, mpos) = tokenize_sensenova_prompt(
                                 fast_tok,
                                 &prompt,
-                                &raw_images,
+                                &[],
+                                Some(vid),
                                 DecisionHeadKind::TemporalGrounding,
                             )
                             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1226,6 +1610,7 @@ async fn execute_unified_decisions(
                                 legend: None,
                                 qspec,
                                 instructions: instr,
+                                video_duration_secs: Some(vid.duration_secs),
                             });
                         }
                         _ => {
@@ -1238,12 +1623,13 @@ async fn execute_unified_decisions(
                                 &instr,
                                 &opts,
                                 raw_images.len(),
-                                None,
+                                vid_prefix,
                             );
                             let (toks, media, _) = tokenize_sensenova_prompt(
                                 fast_tok,
                                 &prompt,
                                 &raw_images,
+                                prepared_video.as_ref(),
                                 qspec.kind,
                             )
                             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1264,6 +1650,7 @@ async fn execute_unified_decisions(
                                 legend: legend.clone(),
                                 qspec: qspec.clone(),
                                 instructions: instr.clone(),
+                                video_duration_secs: vid_dur,
                             });
 
                             // Position-bias debiasing for `pairwise`: run reversed option order & average!
@@ -1279,12 +1666,13 @@ async fn execute_unified_decisions(
                                     &instr,
                                     &rev_opts,
                                     raw_images.len(),
-                                    None,
+                                    vid_prefix,
                                 );
                                 let (toks2, media2, _) = tokenize_sensenova_prompt(
                                     fast_tok,
                                     &prompt2,
                                     &raw_images,
+                                    prepared_video.as_ref(),
                                     qspec.kind,
                                 )
                                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1304,6 +1692,7 @@ async fn execute_unified_decisions(
                                     legend,
                                     qspec,
                                     instructions: instr,
+                                    video_duration_secs: vid_dur,
                                 });
                             }
                         }
@@ -1512,7 +1901,7 @@ async fn execute_unified_decisions(
                                 &RawHeadSignal::Localization {
                                     coords,
                                     predicted_iou,
-                                    duration_secs: Some(1.0),
+                                    duration_secs: meta.video_duration_secs.or(Some(1.0)),
                                     ltrb_format: ltrb,
                                 },
                                 profile,
@@ -1636,7 +2025,10 @@ async fn execute_unified_decisions(
                         &sys_policy,
                         &state_text,
                         &instr,
-                        qspec.schema.as_ref().or(qspec.criteria.as_ref()),
+                        qspec
+                            .schema
+                            .as_ref()
+                            .or_else(|| qspec.criteria.as_ref().map(OrderedCriteria::as_value)),
                         cascade.max_tokens.max(128),
                     )
                     .await
@@ -1700,7 +2092,7 @@ async fn execute_unified_decisions(
                                 &sub_instr,
                                 &b_opts,
                                 &raw_images,
-                                cal.boolean_temperature as f32,
+                                cal.eff_boolean_temperature() as f32,
                                 false,
                                 &cascade,
                             )
@@ -1868,10 +2260,13 @@ async fn execute_unified_decisions(
     }
 
     Ok(ExecutedDecisions {
+        response_model,
         answers,
         brain_trace,
         profile,
         profile_sha256: cal.fingerprint_sha256(profile),
+        noul_rule: cal.canonical_noul_rule(profile),
+        box_confidence_rule: cal.canonical_box_confidence_rule(profile),
         preset_id: preset_opt.as_ref().map(|p| p.id.clone()),
         preset_sha256: preset_opt.as_ref().map(|p| p.sha256.clone()),
         routing,
@@ -1995,6 +2390,7 @@ async fn maybe_cascade_to_deep(
 
 pub async fn decisions_endpoint(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     body: Result<Json<DecisionsRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -2008,15 +2404,11 @@ pub async fn decisions_endpoint(
             );
         }
     };
-    let req_model = req.model.clone().unwrap_or_else(|| {
-        state
-            .fast_brain
-            .as_ref()
-            .map(|f| f.model_id.clone())
-            .unwrap_or_else(|| state.model_id.clone())
-    });
+    let header_profile = req_headers
+        .get("x-sensenova-profile")
+        .and_then(|v| v.to_str().ok());
 
-    let exec = match execute_unified_decisions(&state, req).await {
+    let exec = match execute_unified_decisions(&state, req, header_profile).await {
         Ok(e) => e,
         Err((status, msg)) => {
             return openai_error(status, "invalid_request_error", "decision_error", msg);
@@ -2036,7 +2428,7 @@ pub async fn decisions_endpoint(
         "id": format!("decs-loopy-{seq}"),
         "object": "decisions",
         "created": unix_timestamp(),
-        "model": req_model,
+        "model": exec.response_model,
         "preset": exec.preset_id,
         "preset_sha256": exec.preset_sha256,
         "profile": exec.profile.as_str(),
@@ -2059,6 +2451,12 @@ pub async fn decisions_endpoint(
     }
     if let Ok(v) = HeaderValue::from_str(&exec.profile_sha256) {
         headers.insert(HeaderName::from_static("x-sensenova-profile-config-sha256"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(exec.noul_rule) {
+        headers.insert(HeaderName::from_static("x-sensenova-noul-rule"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(exec.box_confidence_rule) {
+        headers.insert(HeaderName::from_static("x-sensenova-box-confidence-rule"), v);
     }
     if let Ok(v) = HeaderValue::from_str(&brain_label) {
         headers.insert(HeaderName::from_static("x-decision-brain"), v);
@@ -2131,7 +2529,7 @@ pub async fn moderations_endpoint(
             profile: req.profile.clone(),
             ..DecisionsRequest::default()
         };
-        let exec = match execute_unified_decisions(&state, dec_req).await {
+        let exec = match execute_unified_decisions(&state, dec_req, None).await {
             Ok(e) => e,
             Err((status, msg)) => {
                 return openai_error(status, "invalid_request_error", "moderation_error", msg);
@@ -2287,6 +2685,7 @@ pub async fn rerank_endpoint(
                     fast_tok,
                     &prompt,
                     &[],
+                    None,
                     DecisionHeadKind::Score,
                 ) {
                     Ok(v) => v,
@@ -2512,9 +2911,32 @@ mod tests {
         assert_eq!(b[0].0, "true");
         assert_eq!(b[1].0, "false");
 
+        // Caller key order preserved on 2-key `noul` dicts: `{"false": ..., "true": ...}`
+        let crit_ft: OrderedCriteria =
+            serde_json::from_str(r#"{"false":"Parcel intact","true":"Parcel damaged"}"#).unwrap();
+        let (b_ft, _) = normalize_criteria(DecisionHeadKind::Boolean, Some(&crit_ft)).unwrap();
+        assert_eq!(b_ft[0], ("false".into(), "Parcel intact".into()));
+        assert_eq!(b_ft[1], ("true".into(), "Parcel damaged".into()));
+        let prompt_ft = render_sensenova_prompt(
+            DecisionHeadKind::Boolean,
+            "Box photo",
+            "Is the parcel damaged?",
+            &b_ft,
+            0,
+            None,
+        );
+        assert!(prompt_ft.contains("Options:\nA: false: Parcel intact\nB: true: Parcel damaged\n"));
+
+        // Caller key order preserved on `{"true": ..., "false": ...}`
+        let crit_tf: OrderedCriteria =
+            serde_json::from_str(r#"{"true":"Parcel damaged","false":"Parcel intact"}"#).unwrap();
+        let (b_tf, _) = normalize_criteria(DecisionHeadKind::Boolean, Some(&crit_tf)).unwrap();
+        assert_eq!(b_tf[0], ("true".into(), "Parcel damaged".into()));
+        assert_eq!(b_tf[1], ("false".into(), "Parcel intact".into()));
+
         let (sc, leg) = normalize_criteria(
             DecisionHeadKind::Score,
-            Some(&json!(["bad", "ok", "great"])),
+            Some(&OrderedCriteria::from(json!(["bad", "ok", "great"]))),
         )
         .unwrap();
         assert_eq!(sc.len(), 3);
@@ -2525,11 +2947,69 @@ mod tests {
         for i in 0..255 {
             big.insert(format!("opt_{i:03}"), json!(format!("Option {i}")));
         }
-        let (ch, _) = normalize_criteria(DecisionHeadKind::Choice, Some(&Value::Object(big))).unwrap();
+        let (ch, _) = normalize_criteria(
+            DecisionHeadKind::Choice,
+            Some(&OrderedCriteria::from(Value::Object(big))),
+        )
+        .unwrap();
         assert_eq!(ch.len(), 255);
 
-        let err = normalize_criteria(DecisionHeadKind::Score, Some(&json!([])));
+        let err = normalize_criteria(
+            DecisionHeadKind::Score,
+            Some(&OrderedCriteria::from(json!([]))),
+        );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn video_187_temporal_grounding_prompt_and_tokenization_work_end_to_end() {
+        use loopy_gguf::{build_mini_gemma4_moe_gguf, GgufFile, MiniGemma4MoeSpec, Tokenizer};
+
+        let spec = MiniGemma4MoeSpec::default();
+        let bytes = build_mini_gemma4_moe_gguf(&spec);
+        let gguf = GgufFile::from_bytes(bytes).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+
+        let rgb = vec![64u8; 64 * 64 * 3];
+        let vid = build_sensenova_video_from_rgb_frames(
+            vec![
+                (0.0, 64, 64, rgb.clone()),
+                (4.0, 64, 64, rgb.clone()),
+                (8.0, 64, 64, rgb.clone()),
+                (12.0, 64, 64, rgb),
+            ],
+            15.0,
+        )
+        .unwrap();
+        assert_eq!(vid.pairs.len(), 2);
+        assert_eq!(vid.tokens_per_pair, 4);
+
+        let prompt = render_sensenova_prompt(
+            DecisionHeadKind::TemporalGrounding,
+            "Warehouse camera.",
+            "forklift enters loading bay",
+            &[],
+            0,
+            Some(&vid.prompt_block),
+        );
+        assert!(prompt.contains("Video:\n<2.0 seconds><|vision_start|><|video_pad|><|vision_end|><10.0 seconds><|vision_start|><|video_pad|><|vision_end|>\nFull video duration: 15.000000 seconds.\nState:\nWarehouse camera.\nEvent to locate:\nforklift enters loading bay\n"));
+
+        let (toks, media, markers) = tokenize_sensenova_prompt(
+            &tokenizer,
+            &prompt,
+            &[],
+            Some(&vid),
+            DecisionHeadKind::TemporalGrounding,
+        )
+        .unwrap();
+        assert_eq!(media.len(), 2);
+        assert!(media[0].temporal_pair.is_some());
+        assert!(media[1].temporal_pair.is_some());
+        assert_eq!(markers.len(), 2);
+        assert_eq!(toks[markers[0]], SENSENOVA_TIME_IDS[0]);
+        assert_eq!(toks[markers[1]], SENSENOVA_TIME_IDS[1]);
+        let video_pad_count = toks.iter().filter(|&&t| t == QWEN4_VIDEO_PAD_ID).count();
+        assert_eq!(video_pad_count, vid.total_video_tokens);
     }
 
     #[test]

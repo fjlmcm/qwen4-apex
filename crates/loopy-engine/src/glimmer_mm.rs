@@ -295,7 +295,7 @@ pub fn decode_data_url_video(url: &str) -> Result<(String, Vec<u8>)> {
     ))
 }
 
-fn parse_ppm_stream(mut buf: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>> {
+pub(crate) fn parse_ppm_stream(mut buf: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>> {
     fn next_token<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
         loop {
             while let Some(&c) = b.first() {

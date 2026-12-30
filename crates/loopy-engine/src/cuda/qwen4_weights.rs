@@ -812,6 +812,53 @@ impl Qwen4Uploader {
         Ok(mat)
     }
 
+    /// Concatenates 2 or more row-major 2D GGUF matrices `[(name, expected_rows), ...]` sharing
+    /// the same `expected_cols` and quantization format into ONE packed `Qwen4MatrixWeight` so a
+    /// sublayer quantizes activations once and launches 1 GEMM instead of 2-3 separate GEMMs.
+    /// Returns `Ok(None)` if tensors have mixed quantization types (allowing clean split fallback).
+    pub(crate) fn try_upload_concat_matrices_2d(
+        &mut self,
+        gguf: &GgufFile,
+        specs: &[(&str, usize)],
+        expected_cols: usize,
+        label: &str,
+    ) -> Result<Option<Qwen4MatrixWeight>> {
+        if specs.len() < 2 {
+            return Ok(None);
+        }
+        let mut infos = Vec::with_capacity(specs.len());
+        let mut total_rows = 0usize;
+        for &(name, exp_rows) in specs {
+            let info = gguf.require_tensor(name)?;
+            if info.dims[0] as usize != expected_cols || info.dims[1] as usize != exp_rows {
+                return Err(EngineError::InvalidArgument(format!(
+                    "tensor '{name}' dims {:?} != [{expected_cols}, {exp_rows}]",
+                    info.dims
+                )));
+            }
+            infos.push(info);
+            total_rows += exp_rows;
+        }
+        let gt = infos[0].ggml_type;
+        if infos.iter().any(|inf| inf.ggml_type != gt) {
+            return Ok(None);
+        }
+        // Skip F8_E4M3 / NVFP4 if separate `.scale` companions exist on some but not all tensors.
+        if matches!(gt, GgmlType::F8_E4M3 | GgmlType::NVFP4) {
+            return Ok(None);
+        }
+        let row_bytes = gt.row_byte_size(expected_cols as u64)?;
+        let mut concat_raw = Vec::with_capacity(total_rows * row_bytes);
+        for info in &infos {
+            concat_raw.extend_from_slice(gguf.tensor_data(info));
+        }
+        let mat = self.upload_matrix_rows(gt, &concat_raw, total_rows, expected_cols, label)?;
+        for info in &infos {
+            self.evict_tensor_pages(gguf, gguf.tensor_data(info));
+        }
+        Ok(Some(mat))
+    }
+
     fn upload_ple_conv1d_f16(
         &mut self,
         gguf: &GgufFile,

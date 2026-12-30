@@ -121,11 +121,15 @@ pub use qwen4_audio_fe::{
 };
 pub use qwen4_mm::{
     build_qwen4_mrope_positions, build_qwen4_prefix_cache_key_raw,
-    build_qwen4_prefix_cache_key_spans, decode_qwen4_rgb, default_qwen4_max_image_tokens,
-    default_qwen4_max_video_frame_tokens, inspect_qwen4_image_tokens,
-    inspect_qwen4_video_frame_tokens, qwen4_media_content_hash, qwen4_smart_resize,
-    qwen4_span_content_hash, Qwen4DecodedRgb, Qwen4ImageSpan, Qwen4RawMedia, QWEN4_IMAGE_PAD_ID,
-    QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
+    build_qwen4_prefix_cache_key_spans, build_sensenova_video_from_rgb_frames, decode_qwen4_rgb,
+    decode_sensenova_video, default_qwen4_max_image_tokens, default_qwen4_max_video_frame_tokens,
+    inspect_qwen4_image_tokens, inspect_qwen4_video_frame_tokens, qwen4_media_content_hash,
+    qwen4_smart_resize, qwen4_span_content_hash, render_sensenova_video_prompt_block,
+    sensenova_video_resize, sensenova_video_tier_frames, Qwen4DecodedRgb, Qwen4ImageSpan,
+    Qwen4RawMedia, SenseNovaPreparedVideo, QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID,
+    QWEN4_VISION_END_ID, QWEN4_VISION_START_ID, SENSENOVA_VIDEO_BASE_DURATION_SECS,
+    SENSENOVA_VIDEO_BASE_FRAMES, SENSENOVA_VIDEO_MAX_DURATION_SECS, SENSENOVA_VIDEO_MAX_FRAMES,
+    SENSENOVA_VIDEO_MAX_PIXELS, SENSENOVA_VIDEO_MAX_TOTAL_TOKENS, SENSENOVA_VIDEO_MIN_PIXELS,
 };
 pub use speculative::{
     generate_until_with_policy, generate_with_callback, GenerateConfig, GeneratePolicy,

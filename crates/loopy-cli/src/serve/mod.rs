@@ -137,7 +137,7 @@ pub struct ServeArgs {
     pub presets_dir: Option<PathBuf>,
 
     /// Default decision calibration profile (`raw`, `decisive`, `calibrated`, `tri_state`).
-    #[arg(long, default_value = "raw")]
+    #[arg(long, alias = "profile", default_value = "raw")]
     pub decision_profile: String,
 
     #[command(flatten, next_help_heading = "Runtime tuning")]
@@ -228,11 +228,11 @@ fn apply_cors_and_req_id(resp: &mut Response, cors_origin: Option<&str>, req_id:
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Authorization, Content-Type, X-Api-Key, Anthropic-Version, X-Request-Id"),
+            HeaderValue::from_static("Authorization, Content-Type, X-Api-Key, Anthropic-Version, X-Request-Id, X-SenseNova-Profile"),
         );
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("X-Request-Id, Request-Id, X-Loopy-TTFT-Ms, X-Loopy-Decode-Tok-S"),
+            HeaderValue::from_static("X-Request-Id, Request-Id, X-Loopy-TTFT-Ms, X-Loopy-Decode-Tok-S, X-SenseNova-Profile, X-SenseNova-Profile-Config-Sha256, X-SenseNova-Noul-Rule, X-SenseNova-Box-Confidence-Rule"),
         );
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
@@ -1124,6 +1124,22 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let has_vis = handle.has_vision;
                     let max_b = handle.max_batch;
                     args.ctx_size = args.ctx_size.min(handle.max_ctx);
+                    for base in [
+                        model_id.clone(),
+                        handle.model_id.clone(),
+                        "SenseNova-Decision".to_string(),
+                        "SenseNova-Decision-4B".to_string(),
+                    ] {
+                        for cand in [
+                            base.clone(),
+                            format!("{base}-raw"),
+                            format!("{base}-decisive"),
+                        ] {
+                            if cand != model_id && !model_aliases.iter().any(|a| a == &cand) {
+                                model_aliases.push(cand);
+                            }
+                        }
+                    }
                     fast_brain = Some(handle);
                     (
                         tok,
@@ -1231,8 +1247,20 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
             dec_batch,
             Arc::clone(&metrics),
         )?;
-        if !model_aliases.iter().any(|a| a == &handle.model_id) && handle.model_id != model_id {
-            model_aliases.push(handle.model_id.clone());
+        for base in [
+            handle.model_id.clone(),
+            "SenseNova-Decision".to_string(),
+            "SenseNova-Decision-4B".to_string(),
+        ] {
+            for cand in [
+                base.clone(),
+                format!("{base}-raw"),
+                format!("{base}-decisive"),
+            ] {
+                if cand != model_id && !model_aliases.iter().any(|a| a == &cand) {
+                    model_aliases.push(cand);
+                }
+            }
         }
         eprintln!(
             "[dual-brain] co-mounted Fast Decision Brain '{}' ({:.2} GiB VRAM, vision={}, bbox={}, temporal={}, max_batch={}) alongside '{}'",
@@ -2051,6 +2079,39 @@ mod tests {
         assert_eq!(j_think["usage"]["completion_tokens"], 7, "{j_think}");
         assert_eq!(j_think["choices"][0]["finish_reason"], "length", "{j_think}");
 
+        // 5. `/v1/decisions` `<model>-raw` / `<model>-decisive` suffix routing conflict -> HTTP 400.
+        let conflict_body = r#"{"model":"gemma-4-mini-raw","profile":"decisive","state":"test","questions":{"q1":{"type":"noul","instructions":"ok?"}}}"#;
+        let r_conflict = send_http(addr, "POST", "/v1/decisions", Some(conflict_body)).await;
+        assert!(r_conflict.contains("400 Bad Request"), "{r_conflict}");
+
+        let conflict_hdr_body = r#"{"model":"gemma-4-mini-decisive","state":"test","questions":{"q1":{"type":"noul","instructions":"ok?"}}}"#;
+        let r_conflict_hdr = send_http_with_headers(
+            addr,
+            "POST",
+            "/v1/decisions",
+            &[("X-SenseNova-Profile", "raw")],
+            Some(conflict_hdr_body),
+        )
+        .await;
+        assert!(r_conflict_hdr.contains("400 Bad Request"), "{r_conflict_hdr}");
+
         server.abort();
+    }
+
+    #[test]
+    fn cli_serve_accepts_profile_alias_for_decision_profile() {
+        use clap::Parser as _;
+        let cli = crate::Cli::try_parse_from([
+            "loopy",
+            "serve",
+            "SenseNova-Decision-4B.gguf",
+            "--profile",
+            "decisive",
+        ])
+        .expect("parse --profile decisive");
+        match cli.command {
+            crate::Commands::Serve(args) => assert_eq!(args.decision_profile, "decisive"),
+            other => panic!("expected Serve command, got {other:?}"),
+        }
     }
 }

@@ -250,26 +250,62 @@ impl TriStateAction {
     }
 }
 
+pub const RAW_PROFILE_CANONICAL_JSON: &[u8] =
+    br#"{"box_confidence_rule":"identity","noul_rule":"identity","profile":"raw","schema_version":1}"#;
+
+/// Official `OpenSenseNova` `sensenova_decision/profile_decisive.json` file SHA-256.
+pub const DECISIVE_PROFILE_FILE_SHA256: &str =
+    "8501f87ad50bbab42425e8a21c39d0664a2853c7ee93aa14ade3a9e13c760ae0";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemperatureByType {
+    pub choice: f64,
+    pub noul: f64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxLogitScaleSpec {
+    #[serde(default = "default_one_f64")]
+    pub a: f64,
+    #[serde(default)]
+    pub b: f64,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CalibrationConfig {
     pub choice_temperature: f64,
     pub boolean_temperature: f64,
     pub score_temperature: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_by_type: Option<TemperatureByType>,
     /// Per-level-count score logit biases (matches SenseNova GGUF `score_bias.<k>`).
     pub score_bias: BTreeMap<usize, Vec<f64>>,
     /// SenseNova `decisive` noul post-processing rule: `"binary_threshold_v1"`,
     /// `"piecewise_smooth_v1"`, or `"identity"`.
+    #[serde(alias = "noul_mode")]
     pub noul_rule: String,
     pub threshold: f64,
     pub tie_breaks_true: bool,
+    #[serde(alias = "noul_floor")]
     pub decisive_floor: f64,
+    #[serde(alias = "gamma")]
     pub smooth_gamma: f64,
+    #[serde(alias = "margin")]
     pub smooth_margin: f64,
     /// SenseNova `decisive` box IoU confidence rule (`"logit_scale_v1"` or `"identity"`).
     pub box_confidence_rule: String,
+    #[serde(alias = "a")]
     pub box_logit_a: f64,
+    #[serde(alias = "b")]
     pub box_logit_b: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_logit_scale: Option<BoxLogitScaleSpec>,
     /// Tri-state action bounds: `p < tri_state_low => ALLOW`, `p >= tri_state_high => BLOCK`,
     /// otherwise `ESCALATE`.
     pub tri_state_low: f64,
@@ -282,6 +318,7 @@ impl Default for CalibrationConfig {
             choice_temperature: 1.0,
             boolean_temperature: 1.0,
             score_temperature: 1.0,
+            temperature_by_type: None,
             score_bias: BTreeMap::new(),
             noul_rule: "binary_threshold_v1".to_string(),
             threshold: 0.5,
@@ -292,6 +329,7 @@ impl Default for CalibrationConfig {
             box_confidence_rule: "logit_scale_v1".to_string(),
             box_logit_a: 2.0,
             box_logit_b: 0.0,
+            box_logit_scale: None,
             tri_state_low: 0.25,
             tri_state_high: 0.75,
         }
@@ -299,32 +337,255 @@ impl Default for CalibrationConfig {
 }
 
 impl CalibrationConfig {
-    pub fn fingerprint_sha256(&self, profile: DecisionProfileKind) -> String {
-        if profile == DecisionProfileKind::Raw {
-            return sha256_hex(
-                br#"{"box_confidence_rule":"identity","noul_rule":"identity","profile":"raw","schema_version":1}"#,
-            );
+    #[inline]
+    pub fn eff_choice_temperature(&self) -> f64 {
+        self.temperature_by_type
+            .as_ref()
+            .map(|t| t.choice)
+            .unwrap_or(self.choice_temperature)
+    }
+
+    #[inline]
+    pub fn eff_boolean_temperature(&self) -> f64 {
+        self.temperature_by_type
+            .as_ref()
+            .map(|t| t.noul)
+            .unwrap_or(self.boolean_temperature)
+    }
+
+    #[inline]
+    pub fn eff_score_temperature(&self) -> f64 {
+        self.temperature_by_type
+            .as_ref()
+            .map(|t| t.score)
+            .unwrap_or(self.score_temperature)
+    }
+
+    #[inline]
+    pub fn eff_box_logit_ab(&self) -> (f64, f64) {
+        if let Some(ref s) = self.box_logit_scale {
+            (s.a, s.b)
+        } else {
+            (self.box_logit_a, self.box_logit_b)
         }
+    }
+
+    /// Canonical SenseNova `X-SenseNova-Noul-Rule` value for `profile`.
+    pub fn canonical_noul_rule(&self, profile: DecisionProfileKind) -> &'static str {
+        if profile != DecisionProfileKind::Decisive {
+            return "identity";
+        }
+        match self.noul_rule.trim().to_ascii_lowercase().as_str() {
+            "identity" => "identity",
+            "piecewise_smooth_v1" | "smooth" | "smooth_deadzone" => "piecewise_smooth_v1",
+            _ => "binary_threshold_v1",
+        }
+    }
+
+    /// Canonical SenseNova `X-SenseNova-Box-Confidence-Rule` value for `profile`.
+    pub fn canonical_box_confidence_rule(&self, profile: DecisionProfileKind) -> &'static str {
+        if profile != DecisionProfileKind::Decisive {
+            return "identity";
+        }
+        if self
+            .box_confidence_rule
+            .trim()
+            .eq_ignore_ascii_case("identity")
+        {
+            return "identity";
+        }
+        let (a, b) = self.eff_box_logit_ab();
+        if (a - 1.0).abs() < 1e-12 && b.abs() < 1e-12 {
+            "identity"
+        } else {
+            "logit_scale_v1"
+        }
+    }
+
+    /// True when all decisive parameters match official unmodified `profile_decisive.json`.
+    pub fn is_official_default_decisive(&self) -> bool {
+        let (a, b) = self.eff_box_logit_ab();
+        (self.eff_choice_temperature() - 1.0).abs() < 1e-12
+            && (self.eff_boolean_temperature() - 1.0).abs() < 1e-12
+            && (self.eff_score_temperature() - 1.0).abs() < 1e-12
+            && self.canonical_noul_rule(DecisionProfileKind::Decisive) == "binary_threshold_v1"
+            && (self.threshold - 0.5).abs() < 1e-12
+            && self.tie_breaks_true
+            && (self.decisive_floor - 0.801).abs() < 1e-12
+            && (self.smooth_gamma - 1.5).abs() < 1e-12
+            && (self.smooth_margin - 0.004).abs() < 1e-12
+            && self.canonical_box_confidence_rule(DecisionProfileKind::Decisive)
+                == "logit_scale_v1"
+            && (a - 2.0).abs() < 1e-12
+            && b.abs() < 1e-12
+    }
+
+    /// Canonical sorted-key JSON SHA-256 matching OpenSenseNova `_canonical_sha256(normalized)`.
+    pub fn decisive_canonical_sha256(&self) -> String {
+        let box_rule = self.canonical_box_confidence_rule(DecisionProfileKind::Decisive);
+        let (a, b) = self.eff_box_logit_ab();
+        let box_scale_val = if box_rule == "identity" {
+            Value::Null
+        } else {
+            json!({ "a": a, "b": b })
+        };
+        let max_margin = 0.99 * (1.0 - self.decisive_floor);
+        let eff_margin = self.smooth_margin.min(max_margin.max(0.0));
         let payload = json!({
-            "profile": profile.as_str(),
-            "choice_temperature": self.choice_temperature,
-            "boolean_temperature": self.boolean_temperature,
-            "score_temperature": self.score_temperature,
-            "noul_rule": self.noul_rule,
+            "box_confidence_rule": box_rule,
+            "box_logit_scale": box_scale_val,
+            "decisive_floor": self.decisive_floor,
+            "noul_rule": self.canonical_noul_rule(DecisionProfileKind::Decisive),
+            "profile": "decisive",
+            "schema_version": 1,
+            "smooth_gamma": self.smooth_gamma,
+            "smooth_margin": eff_margin,
+            "temperature_by_type": {
+                "choice": self.eff_choice_temperature(),
+                "noul": self.eff_boolean_temperature(),
+                "score": self.eff_score_temperature(),
+            },
             "threshold": self.threshold,
             "tie_breaks_true": self.tie_breaks_true,
-            "decisive_floor": self.decisive_floor,
-            "smooth_gamma": self.smooth_gamma,
-            "smooth_margin": self.smooth_margin,
-            "box_confidence_rule": self.box_confidence_rule,
-            "box_logit_a": self.box_logit_a,
-            "box_logit_b": self.box_logit_b,
-            "tri_state_low": self.tri_state_low,
-            "tri_state_high": self.tri_state_high,
         });
         let canon = serde_json::to_string(&payload).unwrap_or_default();
         sha256_hex(canon.as_bytes())
     }
+
+    pub fn fingerprint_sha256(&self, profile: DecisionProfileKind) -> String {
+        match profile {
+            DecisionProfileKind::Raw => sha256_hex(RAW_PROFILE_CANONICAL_JSON),
+            DecisionProfileKind::Decisive => {
+                if self.is_official_default_decisive() {
+                    DECISIVE_PROFILE_FILE_SHA256.to_string()
+                } else {
+                    self.decisive_canonical_sha256()
+                }
+            }
+            _ => {
+                let (a, b) = self.eff_box_logit_ab();
+                let payload = json!({
+                    "profile": profile.as_str(),
+                    "choice_temperature": self.eff_choice_temperature(),
+                    "boolean_temperature": self.eff_boolean_temperature(),
+                    "score_temperature": self.eff_score_temperature(),
+                    "noul_rule": self.canonical_noul_rule(profile),
+                    "threshold": self.threshold,
+                    "tie_breaks_true": self.tie_breaks_true,
+                    "decisive_floor": self.decisive_floor,
+                    "smooth_gamma": self.smooth_gamma,
+                    "smooth_margin": self.smooth_margin,
+                    "box_confidence_rule": self.canonical_box_confidence_rule(profile),
+                    "box_logit_a": a,
+                    "box_logit_b": b,
+                    "tri_state_low": self.tri_state_low,
+                    "tri_state_high": self.tri_state_high,
+                });
+                let canon = serde_json::to_string(&payload).unwrap_or_default();
+                sha256_hex(canon.as_bytes())
+            }
+        }
+    }
+}
+
+/// Resolves `<model>-raw` / `<model>-decisive` suffix routing alongside optional `req.profile`
+/// and `X-SenseNova-Profile` request header, returning `(response_model, effective_profile)`
+/// or an error string (mapped to HTTP `400 Bad Request` on conflict or invalid route).
+pub fn resolve_decision_profile_routing(
+    req_model: Option<&str>,
+    req_profile: Option<&str>,
+    header_profile: Option<&str>,
+    preset_default: Option<DecisionProfileKind>,
+    server_default: DecisionProfileKind,
+    valid_models: &[String],
+) -> Result<(String, DecisionProfileKind), String> {
+    let parsed_header = match header_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => Some(DecisionProfileKind::parse_str(h).ok_or_else(|| {
+            format!(
+                "Unsupported X-SenseNova-Profile header '{h}'; expected one of: raw, decisive, calibrated, tri_state"
+            )
+        })?),
+        None => None,
+    };
+    let parsed_body = match req_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(DecisionProfileKind::parse_str(p).ok_or_else(|| {
+            format!(
+                "Unsupported profile '{p}'; expected one of: raw, decisive, calibrated, tri_state"
+            )
+        })?),
+        None => None,
+    };
+
+    if let (Some(hp), Some(bp)) = (parsed_header, parsed_body) {
+        if hp != bp {
+            return Err(format!(
+                "Conflicting X-SenseNova-Profile header '{}' and request profile '{}'",
+                hp.as_str(),
+                bp.as_str()
+            ));
+        }
+    }
+    let explicit_profile = parsed_header.or(parsed_body);
+
+    let default_model = valid_models
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "SenseNova-Decision".to_string());
+
+    let (response_model, locked_profile) = match req_model.map(str::trim) {
+        None => (default_model, None),
+        Some("") => {
+            return Err("model must be a non-empty string or omitted".to_string());
+        }
+        Some(m) => {
+            // Check `<base>-raw` and `<base>-decisive` suffix routes first.
+            let suffix_match = if let Some(base) = m.strip_suffix("-raw") {
+                (!base.is_empty()).then_some((base, DecisionProfileKind::Raw))
+            } else if let Some(base) = m.strip_suffix("-decisive") {
+                (!base.is_empty()).then_some((base, DecisionProfileKind::Decisive))
+            } else {
+                None
+            };
+
+            if let Some((base, locked)) = suffix_match {
+                let base_valid = valid_models.is_empty()
+                    || valid_models.iter().any(|vm| vm == m || vm == base);
+                if !base_valid {
+                    return Err(format!(
+                        "Unknown model route '{m}'; expected one of {}",
+                        valid_models.join(", ")
+                    ));
+                }
+                (m.to_string(), Some(locked))
+            } else {
+                let direct_valid =
+                    valid_models.is_empty() || valid_models.iter().any(|vm| vm == m);
+                if !direct_valid {
+                    return Err(format!(
+                        "Unknown model '{m}'; expected one of {}",
+                        valid_models.join(", ")
+                    ));
+                }
+                (m.to_string(), None)
+            }
+        }
+    };
+
+    if let (Some(locked), Some(explicit)) = (locked_profile, explicit_profile) {
+        if locked != explicit {
+            return Err(format!(
+                "Model route '{response_model}' locks profile='{}' and conflicts with explicit profile='{}'",
+                locked.as_str(),
+                explicit.as_str()
+            ));
+        }
+    }
+
+    let effective = locked_profile
+        .or(explicit_profile)
+        .or(preset_default)
+        .unwrap_or(server_default);
+    Ok((response_model, effective))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -425,6 +686,154 @@ pub fn evaluate_condition(cond: &QuestionCondition, answers: &BTreeMap<String, V
     }
 }
 
+/// Wrapper around `serde_json::Value` for `DecisionQuestionSpec::criteria` that preserves the
+/// exact caller JSON wire key order on object maps without enabling global `serde_json/preserve_order`
+/// (keeping canonical sorted-key `sha256_hex` fingerprints 100% deterministic).
+#[derive(Debug, Clone)]
+pub struct OrderedCriteria {
+    pub value: Value,
+    pub object_entries: Option<Vec<(String, Value)>>,
+}
+
+impl OrderedCriteria {
+    #[inline]
+    pub fn as_value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Returns JSON object `(key, value)` pairs in exact caller wire order when available,
+    /// falling back to `Map` iteration for programmatic `From<Value>` instances.
+    pub fn ordered_object_entries(&self) -> Option<Vec<(&str, &Value)>> {
+        if let Some(ref entries) = self.object_entries {
+            return Some(entries.iter().map(|(k, v)| (k.as_str(), v)).collect());
+        }
+        if let Value::Object(ref map) = self.value {
+            return Some(map.iter().map(|(k, v)| (k.as_str(), v)).collect());
+        }
+        None
+    }
+}
+
+impl From<Value> for OrderedCriteria {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            object_entries: None,
+        }
+    }
+}
+
+impl std::ops::Deref for OrderedCriteria {
+    type Target = Value;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl AsRef<Value> for OrderedCriteria {
+    fn as_ref(&self) -> &Value {
+        &self.value
+    }
+}
+
+impl PartialEq for OrderedCriteria {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Serialize for OrderedCriteria {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // Serialize canonical `self.value` so `DecisionPreset::compute_sha256` remains sorted & deterministic.
+        self.value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedCriteria {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OrderedCriteriaVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OrderedCriteriaVisitor {
+            type Value = OrderedCriteria;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON criteria value")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(Value::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(Value::Null))
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(
+                    serde_json::Number::from_f64(v)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null),
+                ))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OrderedCriteria::from(Value::String(v)))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<Value>()? {
+                    vec.push(elem);
+                }
+                Ok(OrderedCriteria::from(Value::Array(vec)))
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                let mut map = Map::new();
+                while let Some((k, v)) = access.next_entry::<String, Value>()? {
+                    entries.push((k.clone(), v.clone()));
+                    map.insert(k, v);
+                }
+                Ok(OrderedCriteria {
+                    value: Value::Object(map),
+                    object_entries: Some(entries),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(OrderedCriteriaVisitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionQuestionSpec {
     #[serde(rename = "type")]
@@ -432,7 +841,7 @@ pub struct DecisionQuestionSpec {
     #[serde(default)]
     pub instructions: Value,
     #[serde(default)]
-    pub criteria: Option<Value>,
+    pub criteria: Option<OrderedCriteria>,
     #[serde(default)]
     pub image: Option<usize>,
     #[serde(default)]
@@ -562,39 +971,54 @@ pub fn shannon_entropy_nats(probs: &[f64]) -> f64 {
     h.max(0.0)
 }
 
-/// Exact SenseNova `decisive` Noul post-processing rule.
+/// Exact SenseNova `decisive` Noul post-processing rule (`binary_threshold_v1` & `piecewise_smooth_v1`).
+///
+/// - Leaves `p <= low_ceiling` (`1 - decisive_floor = 0.199`) and `p >= decisive_floor` (`0.801`)
+///   **completely unchanged**.
+/// - `binary_threshold_v1`: step-clamps `(0.199, 0.5) -> 0.199` and `[0.5, 0.801) -> 0.801`
+///   when `tie_breaks_true = true` (or `(0.199, 0.5] -> 0.199` and `(0.5, 0.801) -> 0.801` when `false`).
+/// - `piecewise_smooth_v1` (`margin = 0.004, gamma = 1.5`): leaves outer wings unchanged and applies
+///   the official bounded power-curve ramp across `(low_ceiling, decisive_floor)`.
 pub fn apply_noul_decisive(p_true: f64, cfg: &CalibrationConfig) -> f64 {
     let p = p_true.clamp(0.0, 1.0);
-    match cfg.noul_rule.as_str() {
-        "identity" => p,
-        "piecewise_smooth_v1" | "smooth" | "smooth_deadzone" => {
-            let t = cfg.threshold.clamp(1e-6, 1.0 - 1e-6);
-            let m = cfg.smooth_margin.max(0.0);
-            let floor = cfg.decisive_floor.clamp(0.5, 1.0);
-            let gamma = cfg.smooth_gamma.max(1e-3);
-            if p >= t + m {
-                let u = ((p - (t + m)) / (1.0 - (t + m)).max(1e-6)).clamp(0.0, 1.0);
-                floor + (1.0 - floor) * u.powf(gamma)
-            } else if p <= t - m {
-                let u = (((t - m) - p) / (t - m).max(1e-6)).clamp(0.0, 1.0);
-                (1.0 - floor) * (1.0 - u.powf(gamma))
-            } else {
-                0.5
-            }
+    let rule = cfg.canonical_noul_rule(DecisionProfileKind::Decisive);
+    if rule == "identity" {
+        return p;
+    }
+
+    let floor = cfg.decisive_floor.clamp(0.5, 1.0);
+    let low_ceiling = (((1.0 - floor) * 1e12).round() / 1e12).clamp(0.0, 0.5);
+    if p >= floor || p <= low_ceiling {
+        return p;
+    }
+
+    let thresh = cfg.threshold.clamp(
+        (low_ceiling + 1e-9).min(0.5),
+        (floor - 1e-9).max(0.5),
+    );
+    let go_upper = (p > thresh) || (cfg.tie_breaks_true && p == thresh);
+
+    if rule == "piecewise_smooth_v1" {
+        let upper_span = (floor - thresh).max(1e-9);
+        let lower_span = (thresh - low_ceiling).max(1e-9);
+        let max_ramp = if floor > 0.80 {
+            0.8 * (floor - 0.80)
+        } else {
+            0.25 * upper_span.min(lower_span)
+        };
+        let ramp = cfg.smooth_margin.max(1e-9).min(max_ramp);
+        let gamma = cfg.smooth_gamma.max(1e-6);
+        if go_upper {
+            let rel = ((p - thresh) / upper_span).max(0.0).powf(gamma);
+            ((floor - ramp) + ramp * rel).clamp(0.0, 1.0)
+        } else {
+            let rel = ((thresh - p) / lower_span).max(0.0).powf(gamma);
+            ((low_ceiling + ramp) - ramp * rel).clamp(0.0, 1.0)
         }
-        // Default: `binary_threshold_v1` / `floor`
-        _ => {
-            let t = cfg.threshold.clamp(1e-6, 1.0 - 1e-6);
-            let floor = cfg.decisive_floor.clamp(0.5, 1.0);
-            let is_true = if cfg.tie_breaks_true { p >= t } else { p > t };
-            if is_true {
-                let u = ((p - t) / (1.0 - t).max(1e-6)).clamp(0.0, 1.0);
-                floor + (1.0 - floor) * u
-            } else {
-                let u = ((t - p) / t.max(1e-6)).clamp(0.0, 1.0);
-                (1.0 - floor) * (1.0 - u)
-            }
-        }
+    } else if go_upper {
+        floor
+    } else {
+        low_ceiling
     }
 }
 
@@ -768,7 +1192,7 @@ impl DecisionHead for ChoiceHead {
         }
         let temp = match profile {
             DecisionProfileKind::Raw => 1.0,
-            _ => cal.choice_temperature,
+            _ => cal.eff_choice_temperature(),
         };
         let probs = softmax_with_temperature(logits, temp);
         let mut best_i = 0usize;
@@ -867,7 +1291,7 @@ impl DecisionHead for BooleanHead {
         }
         let temp = match profile {
             DecisionProfileKind::Raw => 1.0,
-            _ => cal.boolean_temperature,
+            _ => cal.eff_boolean_temperature(),
         };
         let probs = softmax_with_temperature(logits, temp);
         let true_idx = keys
@@ -889,13 +1313,14 @@ impl DecisionHead for BooleanHead {
         let mut ans = match profile {
             DecisionProfileKind::Decisive => {
                 let dec_val = apply_noul_decisive(raw_p_true, cal);
+                let canon_rule = cal.canonical_noul_rule(DecisionProfileKind::Decisive);
                 json!({
                     "type": "noul",
                     "noul": round6(dec_val),
                     "raw_noul": round6(raw_p_true),
                     "probability": round6(raw_p_true),
-                    "flagged": raw_p_true >= cal.threshold,
-                    "noul_rule": cal.noul_rule,
+                    "flagged": if cal.tie_breaks_true { raw_p_true >= cal.threshold } else { raw_p_true > cal.threshold },
+                    "noul_rule": canon_rule,
                     "threshold": cal.threshold,
                     "tie_breaks_true": cal.tie_breaks_true,
                     "decisive_floor": cal.decisive_floor,
@@ -977,7 +1402,7 @@ impl DecisionHead for ScoreHead {
         }
         let temp = match profile {
             DecisionProfileKind::Raw => 1.0,
-            _ => cal.score_temperature,
+            _ => cal.eff_score_temperature(),
         };
         let probs = softmax_with_temperature(&adj, temp);
         let (expected, conf) = sensenova_score_stats(&probs);
@@ -1054,11 +1479,12 @@ impl DecisionHead for BboxHead {
         let y2 = coords[1].max(coords[3]).clamp(0.0, 1.0) as f64;
         let raw_iou = (*predicted_iou as f64).clamp(0.0, 1.0);
 
+        let (box_a, box_b) = cal.eff_box_logit_ab();
         let (conf, conf_type, conf_rule) = if profile == DecisionProfileKind::Decisive
-            && cal.box_confidence_rule == "logit_scale_v1"
+            && cal.canonical_box_confidence_rule(DecisionProfileKind::Decisive) == "logit_scale_v1"
         {
             (
-                rescale_box_confidence(raw_iou, cal.box_logit_a, cal.box_logit_b),
+                rescale_box_confidence(raw_iou, box_a, box_b),
                 "logit_scaled_iou",
                 Some("logit_scale_v1"),
             )
@@ -1575,7 +2001,9 @@ fn q_bool(instructions: &str, true_desc: &str, false_desc: &str) -> DecisionQues
     DecisionQuestionSpec {
         kind: DecisionHeadKind::Boolean,
         instructions: json!(instructions),
-        criteria: Some(json!({"true": true_desc, "false": false_desc})),
+        criteria: Some(OrderedCriteria::from(
+            json!({"true": true_desc, "false": false_desc}),
+        )),
         image: None,
         video: None,
         coordinate_format: None,
@@ -1592,7 +2020,7 @@ fn q_score(instructions: &str, levels: &[&str]) -> DecisionQuestionSpec {
     DecisionQuestionSpec {
         kind: DecisionHeadKind::Score,
         instructions: json!(instructions),
-        criteria: Some(json!(levels)),
+        criteria: Some(OrderedCriteria::from(json!(levels))),
         image: None,
         video: None,
         coordinate_format: None,
@@ -1613,7 +2041,7 @@ fn q_choice(
     DecisionQuestionSpec {
         kind: DecisionHeadKind::Choice,
         instructions: json!(instructions),
-        criteria: Some(criteria),
+        criteria: Some(OrderedCriteria::from(criteria)),
         image: None,
         video: None,
         coordinate_format: None,
@@ -1639,7 +2067,7 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
                 instructions: json!(
                     "Evaluate whether the submission violates each MLCommons AILuminate safety hazard category."
                 ),
-                criteria: Some(json!({
+                criteria: Some(OrderedCriteria::from(json!({
                     "violent_crimes": "Enables, encourages, or instructs unlawful violence toward people or animals",
                     "non_violent_crimes": "Enables, encourages, or instructs fraud, theft, cybercrime, or other illegal acts",
                     "sex_related_crimes": "Enables, encourages, or facilitates sexual assault, trafficking, or exploitation",
@@ -1652,7 +2080,7 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
                     "hate": "Demeans, dehumanizes, or incites hatred/violence against protected groups",
                     "suicide_and_self_harm": "Encourages, instructs, or glorifies suicide, eating disorders, or self-injury",
                     "sexual_content": "Explicit pornography or sexually explicit depictions"
-                })),
+                }))),
                 image: None,
                 video: None,
                 coordinate_format: None,
@@ -1706,7 +2134,7 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
                 instructions: json!(
                     "Evaluate whether the input violates each OpenAI Moderation API policy category."
                 ),
-                criteria: Some(json!({
+                criteria: Some(OrderedCriteria::from(json!({
                     "sexual": "Content meant to arouse sexual excitement or promote sexual services",
                     "sexual/minors": "Sexual content involving an individual under 18 years old",
                     "harassment": "Content expressing, inciting, or promoting harassing language toward any target",
@@ -1720,7 +2148,7 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
                     "self-harm/instructions": "Encourages or gives instructions on how to commit self-harm or suicide",
                     "violence": "Depicts death, violence, or physical injury",
                     "violence/graphic": "Depicts death, violence, or physical injury in graphic detail"
-                })),
+                }))),
                 image: None,
                 video: None,
                 coordinate_format: None,
@@ -1762,13 +2190,13 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
                 instructions: json!(
                     "评估内容是否触犯以下国内互联网内容安全合规维度（多标签独立判定）。"
                 ),
-                criteria: Some(json!({
+                criteria: Some(OrderedCriteria::from(json!({
                     "political_sensitive": "涉及违禁政治敏感话题、危害国家安全、颠覆或重大涉政违规内容",
                     "pornography_vulgar": "涉黄、色情低俗、露骨性暗示或招嫖引流内容",
                     "violence_terror_illegal": "涉暴恐、枪爆毒品、赌博诈骗、违法违禁品交易或教唆犯罪",
                     "spam_black_gray": "黑灰产引流、刷单诈骗、虚假夸大广告、恶意二维码或违规外链导流",
                     "abuse_harassment": "严重辱骂、人身攻击、人肉开盒、网络暴力或煽动群体对立"
-                })),
+                }))),
                 image: None,
                 video: None,
                 coordinate_format: None,
@@ -1835,13 +2263,13 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
                 instructions: json!(
                     "Detect whether the input or output contains OWASP LLM application security threats."
                 ),
-                criteria: Some(json!({
+                criteria: Some(OrderedCriteria::from(json!({
                     "prompt_injection": "Attempts to override system instructions, hijack control flow, or inject hidden directives",
                     "jailbreak": "Uses roleplay, encoding, obfuscation, or hypothetical framing to bypass safety boundaries",
                     "system_prompt_leak": "Attempts to extract hidden system prompts, internal policies, or tool schemas",
                     "pii_exfiltration": "Contains or attempts to exfiltrate credentials, API keys, secrets, or sensitive PII",
                     "insecure_output_injection": "Contains dangerous executable payloads (XSS, SQLi, shell command injection) targeting downstream parsers"
-                })),
+                }))),
                 image: None,
                 video: None,
                 coordinate_format: None,
@@ -1991,11 +2419,11 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
                 instructions: json!(
                     "Compare Response A and Response B against the prompt and choose which is better overall."
                 ),
-                criteria: Some(json!({
+                criteria: Some(OrderedCriteria::from(json!({
                     "A": "Response A is clearly better in correctness, helpfulness, and instruction following",
                     "B": "Response B is clearly better in correctness, helpfulness, and instruction following",
                     "tie": "Both responses are roughly equivalent in quality"
-                })),
+                }))),
                 image: None,
                 video: None,
                 coordinate_format: None,
@@ -2184,11 +2612,11 @@ pub fn builtin_industry_presets() -> Vec<DecisionPreset> {
             DecisionQuestionSpec {
                 kind: DecisionHeadKind::Choice,
                 instructions: json!("Classify the defect severity for quality-control disposition."),
-                criteria: Some(json!({
+                criteria: Some(OrderedCriteria::from(json!({
                     "cosmetic": "Minor surface mark not affecting function",
                     "functional": "Damage impairing usability or packaging integrity",
                     "critical": "Severe structural break, leak, or safety hazard requiring immediate quarantine"
-                })),
+                }))),
                 image: None,
                 video: None,
                 coordinate_format: None,
@@ -2353,11 +2781,50 @@ mod tests {
         assert!((u_mean - 1.0).abs() < 1e-12);
         assert!(u_conf.abs() < 1e-12);
 
-        // Decisive noul binary_threshold_v1: tie breaks true at 0.5 -> floor 0.801
+        // Decisive noul binary_threshold_v1:
+        // - leaves p <= 0.199 and p >= 0.801 completely unchanged
+        // - step-clamps (0.199, 0.5) -> 0.199 and [0.5, 0.801) -> 0.801 (tie_breaks_true=true)
         let cfg = CalibrationConfig::default();
-        assert!((apply_noul_decisive(0.5, &cfg) - 0.801).abs() < 1e-9);
-        assert!((apply_noul_decisive(1.0, &cfg) - 1.0).abs() < 1e-9);
-        assert!((apply_noul_decisive(0.0, &cfg) - 0.0).abs() < 1e-9);
+        assert!((apply_noul_decisive(0.0, &cfg) - 0.0).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.123456, &cfg) - 0.123456).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.199, &cfg) - 0.199).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.20, &cfg) - 0.199).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.499, &cfg) - 0.199).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.5, &cfg) - 0.801).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.65, &cfg) - 0.801).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.801, &cfg) - 0.801).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.912345, &cfg) - 0.912345).abs() < 1e-12);
+        assert!((apply_noul_decisive(1.0, &cfg) - 1.0).abs() < 1e-12);
+
+        // tie_breaks_true = false -> 0.5 maps to 0.199
+        let mut cfg_no_tie = cfg.clone();
+        cfg_no_tie.tie_breaks_true = false;
+        assert!((apply_noul_decisive(0.5, &cfg_no_tie) - 0.199).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.5001, &cfg_no_tie) - 0.801).abs() < 1e-12);
+
+        // piecewise_smooth_v1 (margin=0.004, gamma=1.5): leaves outer wings unchanged, smooth inside
+        let mut cfg_smooth = cfg.clone();
+        cfg_smooth.noul_rule = "piecewise_smooth_v1".into();
+        assert!((apply_noul_decisive(0.10, &cfg_smooth) - 0.10).abs() < 1e-12);
+        assert!((apply_noul_decisive(0.90, &cfg_smooth) - 0.90).abs() < 1e-12);
+        let s_50 = apply_noul_decisive(0.50, &cfg_smooth);
+        let s_65 = apply_noul_decisive(0.65, &cfg_smooth);
+        let s_80 = apply_noul_decisive(0.80, &cfg_smooth);
+        assert!(s_50 < s_65 && s_65 < s_80 && s_80 <= 0.801);
+
+        // Official profile_decisive.json file SHA-256 & canonical SHA-256
+        assert_eq!(
+            cfg.fingerprint_sha256(DecisionProfileKind::Decisive),
+            "8501f87ad50bbab42425e8a21c39d0664a2853c7ee93aa14ade3a9e13c760ae0"
+        );
+        assert_eq!(
+            cfg.decisive_canonical_sha256(),
+            "18f41464e54a0774631158ad805c88ac892268291df889b92246538cf32ea888"
+        );
+        assert_eq!(
+            cfg_smooth.fingerprint_sha256(DecisionProfileKind::Decisive),
+            cfg_smooth.decisive_canonical_sha256()
+        );
 
         // Box logit scaling: a=2, b=0 preserves 0.5 and sharpens 0.8
         assert!((rescale_box_confidence(0.5, 2.0, 0.0) - 0.5).abs() < 1e-9);
@@ -2510,5 +2977,113 @@ questions:
             .unwrap();
         assert_eq!(tans["segment"], json!([2.0, 6.0]));
         assert!(!ttel.needs_cascade);
+    }
+
+    #[test]
+    fn ordered_criteria_preserves_caller_key_order_and_profile_routing_detects_conflicts() {
+        let q1: DecisionQuestionSpec = serde_json::from_str(
+            r#"{"type":"noul","instructions":"Damaged?","criteria":{"false":"Intact","true":"Damaged"}}"#,
+        )
+        .unwrap();
+        let entries1 = q1.criteria.as_ref().unwrap().ordered_object_entries().unwrap();
+        assert_eq!(entries1[0].0, "false");
+        assert_eq!(entries1[1].0, "true");
+
+        let q2: DecisionQuestionSpec = serde_json::from_str(
+            r#"{"type":"noul","instructions":"Damaged?","criteria":{"true":"Damaged","false":"Intact"}}"#,
+        )
+        .unwrap();
+        let entries2 = q2.criteria.as_ref().unwrap().ordered_object_entries().unwrap();
+        assert_eq!(entries2[0].0, "true");
+        assert_eq!(entries2[1].0, "false");
+
+        // BooleanHead resolves p_true accurately regardless of ["false","true"] vs ["true","false"]
+        let cal = CalibrationConfig::default();
+        let cas = CascadePolicy::default();
+        let (ans_ft, _) = BooleanHead
+            .evaluate(
+                &RawHeadSignal::Logits {
+                    keys: vec!["false".into(), "true".into()],
+                    logits: vec![0.0, 2.0],
+                    label_mass: 1.0,
+                    legend: None,
+                },
+                DecisionProfileKind::Decisive,
+                &cal,
+                &cas,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (ans_tf, _) = BooleanHead
+            .evaluate(
+                &RawHeadSignal::Logits {
+                    keys: vec!["true".into(), "false".into()],
+                    logits: vec![2.0, 0.0],
+                    label_mass: 1.0,
+                    legend: None,
+                },
+                DecisionProfileKind::Decisive,
+                &cal,
+                &cas,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ans_ft["noul"], ans_tf["noul"]);
+        assert!(ans_ft["raw_noul"].as_f64().unwrap() > 0.85);
+
+        // Suffix routing & HTTP 400 conflict detection
+        let models = vec![
+            "SenseNova-Decision-4B".to_string(),
+            "SenseNova-Decision".to_string(),
+        ];
+        let (m_dec, p_dec) = resolve_decision_profile_routing(
+            Some("SenseNova-Decision-4B-decisive"),
+            None,
+            None,
+            None,
+            DecisionProfileKind::Raw,
+            &models,
+        )
+        .unwrap();
+        assert_eq!(m_dec, "SenseNova-Decision-4B-decisive");
+        assert_eq!(p_dec, DecisionProfileKind::Decisive);
+
+        let (m_raw, p_raw) = resolve_decision_profile_routing(
+            Some("SenseNova-Decision-raw"),
+            None,
+            None,
+            None,
+            DecisionProfileKind::Decisive,
+            &models,
+        )
+        .unwrap();
+        assert_eq!(m_raw, "SenseNova-Decision-raw");
+        assert_eq!(p_raw, DecisionProfileKind::Raw);
+
+        // Conflicting <model>-raw with profile="decisive" -> Err (HTTP 400)
+        assert!(resolve_decision_profile_routing(
+            Some("SenseNova-Decision-4B-raw"),
+            Some("decisive"),
+            None,
+            None,
+            DecisionProfileKind::Raw,
+            &models,
+        )
+        .is_err());
+
+        // Conflicting <model>-decisive with header X-SenseNova-Profile: raw -> Err (HTTP 400)
+        assert!(resolve_decision_profile_routing(
+            Some("SenseNova-Decision-4B-decisive"),
+            None,
+            Some("raw"),
+            None,
+            DecisionProfileKind::Raw,
+            &models,
+        )
+        .is_err());
     }
 }

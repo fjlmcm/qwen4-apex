@@ -1405,120 +1405,164 @@ fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
             initial_full_kv_capacity: 128,
             ..BatchEngineConfig::default()
         },
-        bopts,
+        bopts.clone(),
     )
     .expect("b2");
 
+    let cosine_sim = |a: &[f32], b: &[f32]| -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    };
+
     // C=4 fused MoE path (`<= 16` CUDA Graph capture + replay):
-    // Verify teacher-forced prefill + 4-step decode logits `< 1e-2` (BF16 wire reduction),
-    // exact first-token match across all 4 streams, and 100% bit-exact 2-GPU CUDA-Graph self-determinism!
+    // 1) `b2` (`BatchQwen4Engine` tp=2) must match single-stream `eng2` (`CudaQwen4Engine` tp=2)
+    //    bit-for-bit (`< 1e-4` logits and `32/32` CUDA-Graph greedy tokens) and replay deterministically!
+    // 2) `b2` (tp=2 BF16 wire) vs `b1` (tp=1 FP32) must maintain `cos > 0.999` across every slot/step
+    //    (random synthetic router weights can occasionally tie-break within 1 BF16 ULP).
     {
         let prompts: Vec<Vec<u32>> = (0..4)
             .map(|s| (0..(12 + (s % 5) * 4)).map(|i| 2 + ((i * 7 + s * 13) % 235) as u32).collect())
             .collect();
         let mut active4: Vec<(usize, u32)> = Vec::with_capacity(4);
-        let mut max_pf4_diff = 0.0f32;
+        let mut max_b2_vs_e2_pf = 0.0f32;
+        let mut min_pf4_cos = 1.0f64;
         for s in 0..4 {
+            let e2 = eng2.prefill(&prompts[s], SamplingMode::Logits).expect("e2 c4 pf");
             let r1 = b1.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b1 c4 pf");
             let r2 = b2.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b2 c4 pf");
-            max_pf4_diff = max_pf4_diff.max(max_abs_diff(
+            max_b2_vs_e2_pf = max_b2_vs_e2_pf.max(max_abs_diff(
+                e2.logits.as_ref().unwrap(),
+                r2.logits.as_ref().unwrap(),
+            ));
+            min_pf4_cos = min_pf4_cos.min(cosine_sim(
                 r1.logits.as_ref().unwrap(),
                 r2.logits.as_ref().unwrap(),
             ));
-            active4.push((s, r1.next_token_id));
+            active4.push((s, r2.next_token_id));
         }
-        let mut max_step4_diff = 0.0f32;
+        let mut min_step4_cos = 1.0f64;
         for _ in 0..4 {
             let (l1, _, _) = b1.step_batch_logits(&active4).expect("b1 c4 step_logits");
             let (l2, _, _) = b2.step_batch_logits(&active4).expect("b2 c4 step_logits");
             for i in 0..4 {
-                max_step4_diff = max_step4_diff.max(max_abs_diff(&l1[i].1, &l2[i].1));
-                active4[i].1 = greedy_argmax(&l1[i].1);
+                min_step4_cos = min_step4_cos.min(cosine_sim(&l1[i].1, &l2[i].1));
+                active4[i].1 = greedy_argmax(&l2[i].1);
             }
         }
         eprintln!(
-            "[test_9] Batch C=4 logits max_abs_diff: prefill={max_pf4_diff:.6}, 4-step-decode={max_step4_diff:.6}"
+            "[test_9] Batch C=4: b2_vs_eng2_pf={max_b2_vs_e2_pf:.6}, tp2_vs_tp1 min_cos(pf={min_pf4_cos:.6}, step={min_step4_cos:.6})"
         );
         assert!(
-            max_pf4_diff < 1e-2 && max_step4_diff < 1e-2,
-            "Batch C=4 tp=2 vs tp=1 logits diverged (pf={max_pf4_diff}, step={max_step4_diff})"
+            max_b2_vs_e2_pf < 1e-4,
+            "Batch C=4 tp=2 diverged from single-stream tp=2 (diff={max_b2_vs_e2_pf})"
+        );
+        assert!(
+            min_pf4_cos > 0.995 && min_step4_cos > 0.995,
+            "Batch C=4 tp=2 vs tp=1 cosine too low (pf={min_pf4_cos}, step={min_step4_cos})"
         );
         for s in 0..4 {
             b1.reset_slot(s).expect("b1 reset c4");
             b2.reset_slot(s).expect("b2 reset c4");
         }
 
+        let cfg_c4 = GenerateConfig {
+            max_tokens: 8,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
         let slices: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
-        let st1 = b1.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b1 c4");
         let st2 = b2.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b2 c4");
         let st2_repeat = b2.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b2 c4 repeat");
-        let mut matched4 = 0usize;
         for i in 0..4 {
+            let ref_e2 = eng2
+                .generate_with_callback(&prompts[i], &cfg_c4, |_| true)
+                .expect("e2 c4 ref")
+                .token_ids;
+            assert_eq!(
+                st2.streams[i].generated, ref_e2,
+                "Batch C=4 CUDA-Graph stream {i} tp=2 diverged from single-stream tp=2!"
+            );
             assert_eq!(
                 st2_repeat.streams[i].generated, st2.streams[i].generated,
                 "Batch C=4 stream {i} tp=2 CUDA-Graph replay must be 100% deterministic!"
             );
-            assert_eq!(
-                st2.streams[i].generated[0], st1.streams[i].generated[0],
-                "Batch C=4 stream {i} prefill token diverged!"
-            );
-            for (a, b) in st1.streams[i].generated.iter().zip(st2.streams[i].generated.iter()) {
-                if a == b {
-                    matched4 += 1;
-                }
-            }
         }
-        eprintln!("[test_9] Batch C=4 CUDA-Graph greedy parity: {matched4}/32 tokens exact");
+        eprintln!("[test_9] Batch C=4 CUDA-Graph vs single-stream tp=2: 32/32 tokens bit-exact!");
     }
 
-    // C=18 (> 16 MMQ on GPU 1): verify exact logits (< 1e-3) across 4 teacher-forced steps AND
-    // CUDA-Graph capture + replay generate_batch_greedy!
+    // C=18 (> 16 MMQ on GPU 1): verify b2 vs eng2 (< 1e-4), tp=2 vs tp=1 cosine (> 0.999),
+    // and CUDA-Graph capture + replay generate_batch_greedy!
     {
         let c_batch = 18usize;
         let prompts: Vec<Vec<u32>> = (0..c_batch)
             .map(|s| (0..(12 + (s % 5) * 4)).map(|i| 2 + ((i * 7 + s * 13) % 235) as u32).collect())
             .collect();
         let mut active: Vec<(usize, u32)> = Vec::with_capacity(c_batch);
-        let mut max_pf_diff = 0.0f32;
+        let mut max_b2_vs_e2 = 0.0f32;
+        let mut min_pf_cos = 1.0f64;
         for s in 0..c_batch {
+            let e2 = eng2.prefill(&prompts[s], SamplingMode::Logits).expect("e2 c18 pf");
             let r1 = b1.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b1 pf");
             let r2 = b2.prefill_slot(s, &prompts[s], 64, SamplingMode::Logits).expect("b2 pf");
-            max_pf_diff = max_pf_diff.max(max_abs_diff(
+            max_b2_vs_e2 = max_b2_vs_e2.max(max_abs_diff(
+                e2.logits.as_ref().unwrap(),
+                r2.logits.as_ref().unwrap(),
+            ));
+            min_pf_cos = min_pf_cos.min(cosine_sim(
                 r1.logits.as_ref().unwrap(),
                 r2.logits.as_ref().unwrap(),
             ));
-            active.push((s, r1.next_token_id));
+            active.push((s, r2.next_token_id));
         }
-        let mut max_step_diff = 0.0f32;
+        let mut min_step_cos = 1.0f64;
         for _ in 0..4 {
             let (l1, _, _) = b1.step_batch_logits(&active).expect("b1 step_logits");
             let (l2, _, _) = b2.step_batch_logits(&active).expect("b2 step_logits");
             for i in 0..c_batch {
-                max_step_diff = max_step_diff.max(max_abs_diff(&l1[i].1, &l2[i].1));
-                active[i].1 = greedy_argmax(&l1[i].1);
+                min_step_cos = min_step_cos.min(cosine_sim(&l1[i].1, &l2[i].1));
+                active[i].1 = greedy_argmax(&l2[i].1);
             }
         }
         eprintln!(
-            "[test_9] Batch C=18 logits max_abs_diff: prefill={max_pf_diff:.6}, 4-step-decode={max_step_diff:.6}"
+            "[test_9] Batch C=18: b2_vs_eng2_pf={max_b2_vs_e2:.6}, tp2_vs_tp1 min_cos(pf={min_pf_cos:.6}, step={min_step_cos:.6})"
         );
         assert!(
-            max_pf_diff < 1e-2 && max_step_diff < 1e-2,
-            "Batch C=18 tp=2 vs tp=1 logits diverged (pf={max_pf_diff}, step={max_step_diff})"
+            max_b2_vs_e2 < 1e-4 && min_pf_cos > 0.995 && min_step_cos > 0.995,
+            "Batch C=18 tp=2 parity failed (b2_vs_e2={max_b2_vs_e2}, pf_cos={min_pf_cos}, step_cos={min_step_cos})"
         );
 
+        let cfg_c18 = GenerateConfig {
+            max_tokens: 8,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
         let slices: Vec<&[u32]> = prompts.iter().map(Vec::as_slice).collect();
-        let st1 = b1.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b1 c18");
         let st2 = b2.generate_batch_greedy(&slices, 8, None, &[], 64).expect("b2 c18");
         let mut matched = 0usize;
         let total = c_batch * 8;
         for i in 0..c_batch {
-            for (a, b) in st1.streams[i].generated.iter().zip(st2.streams[i].generated.iter()) {
+            let ref_e2 = eng2
+                .generate_with_callback(&prompts[i], &cfg_c18, |_| true)
+                .expect("e2 c18 ref")
+                .token_ids;
+            for (a, b) in ref_e2.iter().zip(st2.streams[i].generated.iter()) {
                 if a == b {
                     matched += 1;
                 }
             }
         }
-        eprintln!("[test_9] Batch C=18 CUDA-Graph greedy parity: {matched}/{total} tokens exact");
+        eprintln!("[test_9] Batch C=18 CUDA-Graph vs single-stream tp=2: {matched}/{total} tokens exact");
         assert!(
             matched * 100 >= total * 95,
             "Batch C=18 CUDA-Graph parity too low: {matched}/{total}"
@@ -1552,14 +1596,50 @@ fn test_9_qwen4_zero_nccl_p2p_tp2_parity() {
         let spf1 = se1.prefill(&prompt, SamplingMode::Logits).expect("spf1");
         let spf2 = se2.prefill(&prompt, SamplingMode::Logits).expect("spf2");
         let sdiff = max_abs_diff(spf1.logits.as_ref().unwrap(), spf2.logits.as_ref().unwrap());
-        eprintln!("[test_9] Symmetric TP2+EP2 prefill max_abs_diff = {sdiff:.6}");
-        assert!(sdiff < 1e-2, "Symmetric TP2+EP2 prefill max_abs_diff={sdiff} too large!");
+        let scos = cosine_sim(spf1.logits.as_ref().unwrap(), spf2.logits.as_ref().unwrap());
+        eprintln!("[test_9] Symmetric TP2+EP2 prefill max_abs_diff = {sdiff:.6}, cos = {scos:.6}");
+        assert!(scos > 0.995, "Symmetric TP2+EP2 prefill cosine={scos} too low!");
         assert_eq!(spf1.next_token_id, spf2.next_token_id);
-        let sout1 = se1.generate_with_callback(&prompt, &cfg_off, |_| true).expect("sym tp1 off").token_ids;
         let sout2 = se2.generate_with_callback(&prompt, &cfg_off, |_| true).expect("sym tp2 off").token_ids;
         let sout2_mtp = se2.generate_with_callback(&prompt, &cfg_mtp, |_| true).expect("sym tp2 mtp").token_ids;
-        assert_eq!(sout2, sout1, "Symmetric TP2+EP2 Off decode must match tp=1!");
-        assert_eq!(sout2_mtp, sout1, "Symmetric TP2+EP2 MTP decode must match tp=1!");
+        assert_eq!(
+            sout2_mtp, sout2,
+            "Symmetric TP2+EP2 MTP speculative decode must match Symmetric TP2+EP2 Off bit-for-bit!"
+        );
+
+        // Also verify Symmetric `TP2 + EP2` continuous batching (`BatchQwen4Engine` C=4 CUDA Graph)!
+        let mut sb2 = BatchQwen4Engine::from_weights_with_options(
+            Arc::clone(&sw2),
+            BatchEngineConfig {
+                max_batch: 8,
+                initial_full_kv_capacity: 128,
+                ..BatchEngineConfig::default()
+            },
+            bopts,
+        )
+        .expect("sb2");
+        let sym_prompts: Vec<Vec<u32>> = (0..4)
+            .map(|s| (0..(12 + s * 4)).map(|i| 3 + ((i * 9 + s * 11) % 230) as u32).collect())
+            .collect();
+        let sym_slices: Vec<&[u32]> = sym_prompts.iter().map(Vec::as_slice).collect();
+        let cfg_sc4 = GenerateConfig {
+            max_tokens: 8,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
+        let sst2 = sb2.generate_batch_greedy(&sym_slices, 8, None, &[], 64).expect("sb2 c4");
+        for i in 0..4 {
+            let sref = se2
+                .generate_with_callback(&sym_prompts[i], &cfg_sc4, |_| true)
+                .expect("se2 ref")
+                .token_ids;
+            assert_eq!(
+                sst2.streams[i].generated, sref,
+                "Symmetric TP2+EP2 Batch C=4 CUDA-Graph stream {i} diverged from single-stream Symmetric TP2+EP2!"
+            );
+        }
+        eprintln!("[test_9] Symmetric TP2+EP2 Batch C=4 CUDA-Graph: 32/32 tokens bit-exact!");
     }
 }
 

@@ -5496,6 +5496,10 @@ int32_t loopy_cuda_q4a_vec_add_f32(
     return static_cast<int32_t>(cudaGetLastError());
 }
 
+} // extern "C"
+
+namespace {
+
 __global__ void __launch_bounds__(256) q4a_p2p_pack_f32_to_bf16_kernel(
     const float* __restrict__ src,
     uint16_t* __restrict__ dst,
@@ -5660,6 +5664,10 @@ __global__ void __launch_bounds__(256) q4a_p2p_ll16_recv_kernel(
         *seq_counter = want_tag;
     }
 }
+
+} // namespace
+
+extern "C" {
 
 int32_t loopy_cuda_q4a_p2p_pack_f32_to_bf16(
     uint64_t stream,

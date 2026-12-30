@@ -18070,7 +18070,7 @@ bool qwen4_try_dense_cublas_prefill(
     }
 
     if (qtype == LOOPY_QTYPE_BF16) {
-        if (qwen4_mmq_fp8::hardware_enabled() && n_tok >= 32u && (n_cols % 64u) == 0u
+        if (qwen4_mmq_fp8::hardware_enabled() && n_cols >= 1024u && n_tok >= 64u && (n_cols % 64u) == 0u
             && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
             Qwen4StreamCublasGuard guard(stream, qwen4_mmq_fp8::scratch_bytes(n_tok, n_cols), false);
             if (guard
@@ -18525,9 +18525,11 @@ bool qwen4_try_moe_mmq_prefill(
     const size_t tiles_bytes = qwen4_mmq::moe_tiles_bytes(n_pairs, n_experts);
 
     static const bool check = getenv("LOOPY_QWEN4_MMQ_CHECK") != nullptr;
+    // Default to deterministic `qwen4_moe_scatter_reduce_kernel` (0-DIFF greedy reproducibility across runs);
+    // cross-CTA `atomicAdd` fusion remains opt-in via `LOOPY_QWEN4_MOE_FUSED_DOWN=1`.
     static const bool fused_down_on = [] {
         const char* v = getenv("LOOPY_QWEN4_MOE_FUSED_DOWN");
-        return v == nullptr || v[0] != '0';
+        return v != nullptr && v[0] == '1';
     }();
     const bool fuse_down = fused_down_on && !check && (n_tok > 16u);
 
@@ -18660,7 +18662,7 @@ bool qwen4_try_moe_mmq_graph_safe(
     );
     static const bool fused_down_gs = [] {
         const char* v = getenv("LOOPY_QWEN4_MOE_FUSED_DOWN");
-        return v == nullptr || v[0] != '0';
+        return v != nullptr && v[0] == '1';
     }();
     const bool fuse_down = fused_down_gs && (n_tok >= 4u);
     if (fuse_down) {
@@ -18818,7 +18820,7 @@ bool qwen4_try_shexp_cublas_prefill(
         && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u
         && (reinterpret_cast<uintptr_t>(shexp_inter) & 15u) == 0u
         && ((qtype == LOOPY_QTYPE_FP8 && n_tok >= 16u)
-            || (qtype == LOOPY_QTYPE_BF16 && n_tok >= 32u)
+            || (qtype == LOOPY_QTYPE_BF16 && d >= 1024u && n_tok >= 64u)
             || (qtype == LOOPY_QTYPE_Q8_0 && qwen4_mmq_fp8::q8_fp8_tc_enabled() && n_tok >= 32u));
     if (use_shexp_fp8_tc) {
         const size_t tmp_b = qwen4_max_sz(qwen4_align256(M * 2u * shexp_ff * sizeof(float)),
@@ -20074,7 +20076,10 @@ void launch_qwen4_moe_routed_forward(
             const int p = (v != nullptr && v[0] != '\0') ? atoi(v) : 4;
             return static_cast<uint32_t>(p < 2 ? 2 : p);
         }();
-        if (tc_tok >= moe_mmq_min_tok) {
+        const uint32_t eff_moe_min_tok = (!g_qwen4_ntok_exact && d >= 1024u)
+            ? moe_mmq_min_tok
+            : 17u;
+        if (tc_tok >= eff_moe_min_tok) {
             if (capturing || tc_tok <= 16u) {
                 if (qwen4_try_moe_mmq_graph_safe(
                         stream, t_exp, t_w, tc_tok, top_k, n_experts, d, moe_ff, t_x,

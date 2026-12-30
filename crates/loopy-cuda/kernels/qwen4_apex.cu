@@ -3567,6 +3567,38 @@ __device__ __forceinline__ Q4aFilteredDist q4a_compute_filtered_dist_1024(
     __syncthreads();
 
     const uint32_t total_cands = s_n_cand;
+    if (s_cand_l != nullptr && total_cands > 1u && total_cands <= kQ4aCandCap) {
+        // Parallel in-SMEM bitonic sort of `(s_cand_id, s_cand_l)` by `s_cand_id` ascending
+        // across 1,024 threads so every reduction and CDF scan is 100% deterministic across runs
+        // (eliminating hardware warp-scheduling order jitter from `atomicAdd(&s_n_cand, 1u)`).
+        uint32_t sort_n = 2u;
+        while (sort_n < total_cands) sort_n <<= 1u;
+        for (uint32_t i = total_cands + threadIdx.x; i < sort_n; i += 1024u) {
+            s_cand_id[i] = 0xFFFFFFFFu;
+            s_cand_l[i] = -INFINITY;
+        }
+        __syncthreads();
+        for (uint32_t k = 2u; k <= sort_n; k <<= 1u) {
+            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint32_t i = threadIdx.x; i < sort_n; i += 1024u) {
+                    const uint32_t ixj = i ^ j;
+                    if (ixj > i) {
+                        const bool asc = ((i & k) == 0u);
+                        const uint32_t id_i = s_cand_id[i];
+                        const uint32_t id_j = s_cand_id[ixj];
+                        if ((id_i > id_j) == asc) {
+                            s_cand_id[i] = id_j;
+                            s_cand_id[ixj] = id_i;
+                            const float l_i = s_cand_l[i];
+                            s_cand_l[i] = s_cand_l[ixj];
+                            s_cand_l[ixj] = l_i;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
     // Check whether all tokens above the top_k / top_p cutoff reside inside `cand_floor_l` and `< kQ4aCandCap`.
     __shared__ float s_cut_l;
     __shared__ float s_hi_refine;
@@ -3688,8 +3720,8 @@ __device__ __forceinline__ Q4aFilteredDist q4a_compute_filtered_dist_1024(
                         break;
                     }
                 }
-                const float bhi = max_l - static_cast<float>(bp) * (1.0f / kQ4aHistInvStep);
-                const float blo = fmaxf(cut_l, bhi - (1.0f / kQ4aHistInvStep));
+                const float bhi = fminf(max_l, max_l - static_cast<float>(bp) * (1.0f / kQ4aHistInvStep) + 1e-4f);
+                const float blo = fmaxf(cut_l, bhi - (1.0f / kQ4aHistInvStep) - 2e-4f);
                 s_lo_refine = blo;
                 s_hi_refine = fmaxf(blo, bhi);
             }
@@ -4851,7 +4883,7 @@ int32_t loopy_cuda_q4a_qsa_attn_gqa8_paged(
         }
         return maj;
     }();
-    if (qsa_tc_prefill_on && qsa_tc_sm_major >= 8 && n_tok > 16u
+    if (qsa_tc_prefill_on && qsa_tc_sm_major >= 8 && n_tok >= 64u
         && indirect_pos == 0 && tree3_mode == 0 && batch_pos == 0ULL && batch_slots == 0ULL
         && ((q_attn | attn_out | gate) & 15ULL) == 0ULL) {
         const dim3 g_tc(n_kv, (n_tok + 7u) / 8u);

@@ -50,15 +50,21 @@ const QWEN4_L2_LOGITS_CHUNK: usize = 64;
 /// Dense QSA split count used for small-batch parity.
 const QWEN4_DENSE_ATTN_SPLITS: u32 = 16;
 
-/// Default `LOOPY_QWEN4_BATCH_EXACT=0` uses exact 2-plane INT8 Tensor-Core (`qwen4_mmq_x16`)
-/// and grouped Tensor-Core MoE (`n_tok >= 4`) across `C = 2..16`; set `LOOPY_QWEN4_BATCH_EXACT=1`
-/// only when debugging bit-for-bit SIMT GEMV parity.
-fn batch_exact_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+/// Default `LOOPY_QWEN4_BATCH_EXACT=0` on production models (`hidden_size >= 1024`, including
+/// Qwen4-35B `2048` and SenseNova-Decision-4B `2560`) uses 2-plane INT8 Tensor-Core
+/// (`qwen4_mmq_x16`) and grouped Tensor-Core MoE (`n_tok >= 4`) across `C = 2..16`; synthetic
+/// `< 1024`-dim unit-test fixtures keep exact SIMT GEMV parity unless overridden.
+fn batch_exact_for_dim(hidden_size: usize) -> bool {
+    static ENV_OPT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ENV_OPT.get_or_init(|| {
         std::env::var("LOOPY_QWEN4_BATCH_EXACT")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-    })
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "no"))
+    }) {
+        Some(v) => v,
+        None => hidden_size < 1024,
+    }
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -174,16 +180,21 @@ struct FastNtokGemmGuard {
 
 impl FastNtokGemmGuard {
     fn new(exact_override: Option<bool>) -> Self {
-        let exact = exact_override.unwrap_or_else(batch_exact_enabled);
+        let exact = exact_override.unwrap_or_else(|| batch_exact_for_dim(2048));
         Self {
             prev: CudaKernels::qwen4_set_ntok_exact(exact),
-            prev_bx16: CudaKernels::qwen4_set_batch_x16(true),
+            prev_bx16: CudaKernels::qwen4_set_batch_x16(!exact),
             prev_px: if exact {
                 None
             } else {
                 Some(CudaKernels::qwen4_set_px_override(0))
             },
         }
+    }
+
+    #[inline]
+    fn for_dim(hidden_size: usize) -> Self {
+        Self::new(Some(batch_exact_for_dim(hidden_size)))
     }
 }
 
@@ -279,8 +290,8 @@ fn packed_prefill_enabled() -> bool {
         && !std::env::var("LOOPY_QWEN4_BATCH_EXACT").is_ok_and(|v| v.trim() == "1")
 }
 
-fn packed_prefill_greedy_enabled() -> bool {
-    !batch_exact_enabled() && env_flag("LOOPY_QWEN4_PACKED_PREFILL", true)
+fn packed_prefill_greedy_enabled(hidden_size: usize) -> bool {
+    !batch_exact_for_dim(hidden_size) && env_flag("LOOPY_QWEN4_PACKED_PREFILL", true)
 }
 
 const QWEN4_BATCH_INDEXER_SUBTILE_TOK: usize = 64;
@@ -1331,7 +1342,7 @@ impl BatchQwen4Engine {
     }
 
     pub fn warmup(&mut self) -> Result<()> {
-        let _fast_gemm = FastNtokGemmGuard::new(None);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         if !self.warmed_up {
             self.kernels.qwen4_quant_warmup(&self.stream)?;
             self.kernels.prefill_warmup(&self.stream)?;
@@ -2416,7 +2427,7 @@ impl BatchQwen4Engine {
         }
         let local_n_exp = moe_w.local_n_experts as u32;
 
-        let tc_moe_from_4 = !batch_exact_enabled()
+        let tc_moe_from_4 = !batch_exact_for_dim(cfg.hidden_size)
             && env_flag("LOOPY_QWEN4_BATCH_TC_MOE", true)
             && n_tok >= 4;
         let can_fuse_shexp = sh_ff == moe_ff && !tc_moe_from_4;
@@ -4309,7 +4320,7 @@ impl BatchQwen4Engine {
         sampling_mode: SamplingMode,
         gpu_sample: Option<(Q4aSampleParam, Option<&[u32]>, &[u32])>,
     ) -> Result<PrefillOutput> {
-        let _fast_gemm = FastNtokGemmGuard::new(None);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         if tokens.is_empty() {
             return Err(EngineError::InvalidArgument(
                 "prefill_slot requires >= 1 token".into(),
@@ -4348,7 +4359,7 @@ impl BatchQwen4Engine {
         let mut eff_chunk = chunk_size
             .clamp(1, self.scratch.max_tok)
             .min(max_moe_tok);
-        if start_pos == 0 && batch_exact_enabled() && tokens.len() <= exact_prefill_max_tokens() {
+        if start_pos == 0 && batch_exact_for_dim(cfg.hidden_size) && tokens.len() <= exact_prefill_max_tokens() {
             eff_chunk = eff_chunk.min(MAX_VERIFY_TOKENS);
         }
         let kpool = self.kpool();
@@ -4866,15 +4877,7 @@ impl BatchQwen4Engine {
         capture_final_hidden: bool,
         populate_mtp: bool,
     ) -> Result<()> {
-        let exact_override =
-            if !std::env::var("LOOPY_QWEN4_BATCH_EXACT").is_ok_and(|v| v.trim() == "1")
-                && self.weights.config().hidden_size >= 1024
-            {
-                Some(false)
-            } else {
-                None
-            };
-        let _fast_gemm = FastNtokGemmGuard::new(exact_override);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         if reqs.is_empty() {
             return Ok(());
         }
@@ -5614,15 +5617,7 @@ impl BatchQwen4Engine {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let exact_override =
-            if !std::env::var("LOOPY_QWEN4_BATCH_EXACT").is_ok_and(|v| v.trim() == "1")
-                && self.weights.config().hidden_size >= 1024
-            {
-                Some(false)
-            } else {
-                None
-            };
-        let _fast_gemm = FastNtokGemmGuard::new(exact_override);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         let n_req = inputs.len();
         if n_req > self.max_batch {
             return Err(EngineError::InvalidArgument(format!(
@@ -5873,7 +5868,7 @@ impl BatchQwen4Engine {
         self.ensure_ple_hist_capacity(max_pos + 32)?;
         self.qsa_pool.sync_page_table_async(&self.stream)?;
 
-        let exact = batch_exact_enabled();
+        let exact = batch_exact_for_dim(self.weights.config().hidden_size);
         let bucket = self.batch_bucket_for_pos(max_pos);
         let slot_sparse = |pos: usize| -> bool {
             if exact {
@@ -5987,7 +5982,7 @@ impl BatchQwen4Engine {
 
     /// Runs one greedy batched decode step across `active` slots (`C = 1..=128`, CUDA-Graph captured!).
     pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<BatchStepOutput> {
-        let _fast_gemm = FastNtokGemmGuard::new(None);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         let n_active = active.len();
         if n_active == 0 {
             return Ok(BatchStepOutput {
@@ -6640,7 +6635,7 @@ impl BatchQwen4Engine {
             });
         }
 
-        let _fast_gemm = FastNtokGemmGuard::new(None);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         self.warmup()?;
         let cfg = self.weights.config().clone();
         let d = cfg.hidden_size;
@@ -7243,7 +7238,7 @@ impl BatchQwen4Engine {
             )));
         }
 
-        let _fast_gemm = FastNtokGemmGuard::new(None);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         self.warmup()?;
         let cfg = self.weights.config().clone();
         let n_ver = n_active + total_drafted;
@@ -7659,7 +7654,7 @@ impl BatchQwen4Engine {
         masks: &[Option<&[u32]>],
         histories: &[&[u32]],
     ) -> Result<BatchStepOutput> {
-        let _fast_gemm = FastNtokGemmGuard::new(None);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         let n_active = active.len();
         if n_active == 0 {
             return Ok(BatchStepOutput {
@@ -7908,7 +7903,7 @@ impl BatchQwen4Engine {
         &mut self,
         active: &[(usize, u32)],
     ) -> Result<(Vec<(usize, Vec<f32>)>, f64, f64)> {
-        let _fast_gemm = FastNtokGemmGuard::new(None);
+        let _fast_gemm = FastNtokGemmGuard::for_dim(self.weights.config().hidden_size);
         let n_active = active.len();
         if n_active == 0 {
             return Ok((Vec::new(), 0.0, 0.0));
@@ -8044,7 +8039,7 @@ impl BatchQwen4Engine {
 
         let run_start = Instant::now();
 
-        let use_packed = packed_prefill_greedy_enabled();
+        let use_packed = packed_prefill_greedy_enabled(self.weights.config().hidden_size);
         loop {
             if use_packed && next_req < n_req && !free_slots.is_empty() {
                 let mut admitted: Vec<(usize, usize)> = Vec::new();

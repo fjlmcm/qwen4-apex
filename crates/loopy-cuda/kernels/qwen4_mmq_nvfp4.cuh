@@ -914,7 +914,7 @@ inline bool moe_graph_safe(
 
     static const bool fused_down_on = [] {
         const char* v = getenv("LOOPY_QWEN4_MOE_FUSED_DOWN");
-        return v == nullptr || v[0] != '0';
+        return v != nullptr && v[0] == '1';
     }();
     const bool fuse_down = fused_down_on && (n_tok >= 4u);
     float* down_dst = fuse_down ? moe_out : slot_out;

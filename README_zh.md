@@ -84,7 +84,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --mmproj ~/.cache/loopy/models/mmproj-BF16.gguf \
   --tp 2 --no-mtp --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# 4. v0.4.1 统一双脑决策引擎（单张 48G–96G 显卡同时开 Qwen4-35B + SenseNova-4B）：
+# 4. v0.5.0 统一双脑决策引擎（单张 48G–96G 显卡同时开 Qwen4-35B + SenseNova-4B）：
 ./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
   --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
@@ -92,7 +92,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --presets-dir ./my_presets --decision-profile decisive \
   --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# 5. v0.4.1 独立快脑 SenseNova-Decision-4B（仅 5.50 GiB 显存，零 KV 缓存，C=64 飙至 20.21万/h）：
+# 5. v0.5.0 独立快脑 SenseNova-Decision-4B（仅 5.56 GiB 显存，零 KV 缓存，C=64 文本 21.64万/h · C=16 视觉 17.00万 heads/h）：
 ./loopy-linux-x64 serve ./SenseNova-Decision-4B-Q8_0.gguf \
   --mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
   --presets-dir ./my_presets --parallel 64 --host 0.0.0.0 --port 8000
@@ -102,7 +102,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
 
 ## 统一双脑行业级决策引擎（`v0.5.0`）
 
-![Qwen4-Apex v0.4.1 统一双脑决策引擎](docs/assets/dual_brain_decision_zh.svg)
+![Qwen4-Apex v0.5.0 统一双脑决策引擎](docs/assets/dual_brain_decision_zh.svg)
 
 - **1 套引擎，同时开 2 颗大脑**：支持独立运行 **SenseNova-Decision-4B**（仅 `5.50 GiB`）、独立运行 **Qwen4-35B-A3B**，或**单进程单卡双脑同驻**（RTX 4090 48G 占 `40.97→42.30 GiB`，跨流 CUDA scratch 全隔离，实测 `2,960` 次高并发混合请求 `0` 报错）。配合 `routing: "cascade_auto"`，简单请求由 4B 快脑 `27–75 ms` 秒判，低置信/高危拦截自动升级同机 35B 深度脑 `<think>` 深度审计与联合 FSM+DFlash2 严格 JSON 提取！
 - **8 大决策头原语 + 可扩展 `DecisionHead` Trait + 条件 DAG（`when`）**：`choice`（单选）、`boolean`/`noul`（二元）、`score`（序数打分）、`multi_label`（多标签矩阵）、`pairwise`（对称交换消除位置偏见）、`rank`（候选排序）、`bbox`/`box`（原生视觉框选，`98.61%` IoU + 显式 `predicted_iou`）、`temporal_grounding`（视频时序定位）及 `extract`（`35B` 严格 JSON Schema 提取）。
@@ -111,7 +111,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   - **护栏风控**：`guardrail.owasp_llm.v1`（OWASP LLM Top-10 注入/越狱/泄密）、`guardrail.agent_action.v1`（Agent 工具调用放行/审批/拦截）
   - **评测与 RAG**：`judge.rubric_5pt.v1`、`judge.pairwise_arena.v1`、`rag.rerank.v1`、`rag.faithfulness.v1`（RAGAS/NLI 幻觉检验）
   - **视觉与视频**：`vision.gui_ground.v1`（GUI 定位）、`vision.defect_inspect.v1`（质检缺陷定位）、`video.event_clip.v1`（视频事件切段）
-- **多协议零改造直连网关**：`POST /v1/decisions`（兼容别名 `/v1/systemone`）、`GET /v1/decisions/presets`、`POST /v1/moderations`（OpenAI Moderation 直连）、`POST /v1/rerank`（Cohere/Jina Rerank 直连）及原有 `POST /v1/decide`（详见 [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v041)）。
+- **多协议零改造直连网关**：`POST /v1/decisions`（兼容别名 `/v1/systemone`）、`GET /v1/decisions/presets`、`POST /v1/moderations`（OpenAI Moderation 直连）、`POST /v1/rerank`（Cohere/Jina Rerank 直连）及原有 `POST /v1/decide`（详见 [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v050)）。
 
 ### 决策模型硬核双语标准基准（`DecisionBench v3-Hard` · 212 题 · 单模型独立榜 vs 级联方案榜严格分离）
 
@@ -168,13 +168,13 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 
 ## 全景性能与架构实测
 
-![Qwen4-Apex v0.3.0 多架构真机全景性能](docs/assets/hero_benchmarks_zh.svg)
+![Qwen4-Apex v0.5.0 多架构真机全景性能](docs/assets/hero_benchmarks_zh.svg)
 
-### 跨架构 7 档真机实测矩阵（`v0.3.0` · `24 GB – 96 GB` · `sm_80 / 89 / 90 / 120a`）
+### 跨架构多档真机实测矩阵（`v0.5.0` · `24 GB – 96 GB` · `sm_80 / 89 / 90 / 120a`）
 
 以下全部成绩均在真实物理 NVIDIA 显卡上实测验证，本地 **`182/182` 单元测试**与真机 **`11/11` `qwen4_apex_tests`**（覆盖 `sm_80` / `sm_89` / `sm_120a`）全部通过：
 
-![Qwen4-Apex v0.3.0 7 档真机跨架构矩阵](docs/assets/multi_gpu_matrix_zh.svg)
+![Qwen4-Apex v0.5.0 多档真机跨架构矩阵](docs/assets/multi_gpu_matrix_zh.svg)
 
 | 物理显卡（显存，架构） | 权重与模式 | `C=1` 最快（`DFlash2` / `MTP`） | 高并发与深水区实测亮点 | `POST /v1/decide` | `1M` 捞针与显存/缓存水位 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -189,7 +189,7 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 
 ### 百万上下文（1M）、全模态 `0-Decode` 决策与 4 大深水区实测
 
-![Qwen4-Apex v0.3.0 百万上下文、全模态决策与生产系统](docs/assets/decision_longctx_zh.svg)
+![Qwen4-Apex v0.5.0 百万上下文、全模态决策与生产系统](docs/assets/decision_longctx_zh.svg)
 
 *透明工程边界说明：*
 - *`mxf4nvf4` FP4×FP4 TC（`qwen4_mmq_nvfp4.cuh`）默认在 `n_tok >= 64` 算力受限区自动触发（可用 `LOOPY_QWEN4_NVFP4_TC_MIN_TOK` 覆盖）：Prefill 稳定加速 **`+10.4%~+11.0%`**，而带宽受限的 `C=32`（每专家约 1 token）保留在 `qwen4_mmq` 避免量化开销，零回退（`1,948.5 tok/s`）。*

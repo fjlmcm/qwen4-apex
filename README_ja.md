@@ -73,7 +73,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --ple engram-Q8_0.gguf_file --engram-stream --no-mtp --assistant ./dflash2 \
   --kv-bits 8 --parallel 1 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# v0.4.1 単一 GPU デュアルブレイン（Qwen4-35B + SenseNova-4B 共存、48G+ カード向け）:
+# v0.5.0 単一 GPU デュアルブレイン（Qwen4-35B + SenseNova-4B 共存、48G+ カード向け）:
 ./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
   --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
@@ -86,11 +86,11 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
 
 ## 統合デュアルブレイン意思決定エンジン（`v0.5.0`）
 
-![Qwen4-Apex v0.4.1 統合デュアルブレイン意思決定エンジン](docs/assets/dual_brain_decision_ja.svg)
+![Qwen4-Apex v0.5.0 統合デュアルブレイン意思決定エンジン](docs/assets/dual_brain_decision_ja.svg)
 
 - **1 エンジン · 2 つの頭脳**：**SenseNova-Decision-4B** 単独（`5.50 GiB`）、**Qwen4-35B-A3B** 単独、または**単一プロセス・単一 GPU 共存**（RTX 4090 48G で `40.97→42.30 GiB`、ストリーム別 CUDA スクラッチ分離により `2,960` 件混合並列でエラー `0`）を切り替え可能。`routing: "cascade_auto"` により通常判定は 4B が `27–75 ms` で処理し、低確信・高リスク案件のみ 35B `<think>` 監査および FSM+DFlash2 JSON 抽出へ自動昇格します。
 - **8 ヘッドプリミティブ + 拡張可能 `DecisionHead` Trait + 条件 DAG（`when`）**：`choice`、`boolean`/`noul`、`score`、`multi_label`、`pairwise`（対称位置バイアス除去）、`rank`、`bbox`（公式比 IoU `98.61%` + `predicted_iou`）、`temporal_grounding`、`extract`（`35B` 厳密 JSON Schema）。
-- **12 業界標準プリセット + YAML/JSON ホットロード + SHA-256 監査ヘッダ**：Trust & Safety（`safety.mlcommons.v1` / `safety.openai_compat.v1` / `safety.cn_content.v1`）、Guardrails（`guardrail.owasp_llm.v1` / `guardrail.agent_action.v1`）、Judge & RAG（`judge.rubric_5pt.v1` / `judge.pairwise_arena.v1` / `rag.rerank.v1` / `rag.faithfulness.v1`）、Vision/Video（`vision.gui_ground.v1` / `vision.defect_inspect.v1` / `video.event_clip.v1`）。ドロップイン互換 `/v1/decisions`（`/v1/systemone`）、`/v1/moderations`、`/v1/rerank` 対応（[`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v041)）。
+- **12 業界標準プリセット + YAML/JSON ホットロード + SHA-256 監査ヘッダ**：Trust & Safety（`safety.mlcommons.v1` / `safety.openai_compat.v1` / `safety.cn_content.v1`）、Guardrails（`guardrail.owasp_llm.v1` / `guardrail.agent_action.v1`）、Judge & RAG（`judge.rubric_5pt.v1` / `judge.pairwise_arena.v1` / `rag.rerank.v1` / `rag.faithfulness.v1`）、Vision/Video（`vision.gui_ground.v1` / `vision.defect_inspect.v1` / `video.event_clip.v1`）。ドロップイン互換 `/v1/decisions`（`/v1/systemone`）、`/v1/moderations`、`/v1/rerank` 対応（[`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v050)）。
 
 ### 標準ハード判定ベンチマーク（`DecisionBench v3-Hard` · 212 問 · 単体モデル vs カスケード厳格分離）
 
@@ -128,11 +128,11 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 
 ## ベンチマーク＆実機マトリクス
 
-![Qwen4-Apex v0.3.0 実機ベンチマーク概要](docs/assets/hero_benchmarks_ja.svg)
+![Qwen4-Apex v0.5.0 実機ベンチマーク概要](docs/assets/hero_benchmarks_ja.svg)
 
-![Qwen4-Apex v0.3.0 7構成 GPU 実機マトリクス](docs/assets/multi_gpu_matrix_ja.svg)
+![Qwen4-Apex v0.5.0 マルチ構成 GPU 実機マトリクス](docs/assets/multi_gpu_matrix_ja.svg)
 
-![Qwen4-Apex v0.3.0 1M 長文脈・Omni 意思決定・本番最適化](docs/assets/decision_longctx_ja.svg)
+![Qwen4-Apex v0.5.0 1M 長文脈・Omni 意思決定・本番最適化](docs/assets/decision_longctx_ja.svg)
 
 詳細なカーネル設計、消去実験および全 GPU の詳細テーブルは [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) と [`docs/api.md`](docs/api.md) をご参照ください。
 

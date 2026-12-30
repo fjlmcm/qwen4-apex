@@ -84,7 +84,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --mmproj ~/.cache/loopy/models/mmproj-BF16.gguf \
   --tp 2 --no-mtp --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# 4. v0.4.1 Unified Dual-Brain Decision Engine (Qwen4-35B + Native SenseNova-4B on ONE 48G–96G GPU):
+# 4. v0.5.0 Unified Dual-Brain Decision Engine (Qwen4-35B + Native SenseNova-4B on ONE 48G–96G GPU):
 ./loopy-linux-x64 serve qwen4-35b-ud-q6_k_xl \
   --ple ~/.cache/loopy/models/engram-Q8_0.gguf_file --assistant ./dflash2 \
   --decision-model ./SenseNova-Decision-4B-Q8_0.gguf \
@@ -92,7 +92,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   --presets-dir ./my_presets --decision-profile decisive \
   --kv-bits 8 --parallel 16 --ctx-size 16384 --host 0.0.0.0 --port 8000
 
-# 5. v0.4.1 Standalone SenseNova-Decision-4B Fast Brain (Only 5.50 GiB VRAM, zero KV cache, C=64 202.1K/h!):
+# 5. v0.5.0 Standalone SenseNova-Decision-4B Fast Brain (Only 5.56 GiB VRAM, zero KV cache, C=64 216.4K/h & C=16 Vision 170.0K heads/h!):
 ./loopy-linux-x64 serve ./SenseNova-Decision-4B-Q8_0.gguf \
   --mmproj ./mmproj-SenseNova-Decision-4B-F16.gguf \
   --presets-dir ./my_presets --parallel 64 --host 0.0.0.0 --port 8000
@@ -102,7 +102,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
 
 ## Unified Dual-Brain Decision Engine (`v0.5.0`)
 
-![Qwen4-Apex v0.4.1 Unified Dual-Brain Decision Engine](docs/assets/dual_brain_decision.svg)
+![Qwen4-Apex v0.5.0 Unified Dual-Brain Decision Engine](docs/assets/dual_brain_decision.svg)
 
 - **1 Engine, 2 Brains**: Run **SenseNova-Decision-4B** standalone (`5.50 GiB`), **Qwen4-35B-A3B** standalone, or **both co-resident in ONE process & ONE GPU** (`40.97→42.30 GiB` on RTX 4090 48 GB, isolated per CUDA stream with `0` errors across `2,960` concurrent mixed requests up to `C=64`!) with `routing: "cascade_auto"` (`4B` screens at `27–75 ms` → uncertain or high-risk cases automatically escalate to `35B` `<think>` audit & Joint FSM+DFlash2 JSON extraction!).
 - **8 Core Head Primitives + Extensible `DecisionHead` Trait + Conditional DAG (`when`)**: `choice`, `boolean`/`noul`, `score`, `multi_label`, `pairwise` (symmetric position-bias debiasing), `rank`, `bbox`/`box` (`98.61%` IoU vs SenseNova official + explicit `predicted_iou`), `temporal_grounding`, and `extract` (`35B` strict JSON Schema).
@@ -111,7 +111,7 @@ cargo run --release -p loopy-gguf --example repack_nvfp4 -- \
   - **Guardrails**: `guardrail.owasp_llm.v1`, `guardrail.agent_action.v1`
   - **Judge & RAG**: `judge.rubric_5pt.v1`, `judge.pairwise_arena.v1`, `rag.rerank.v1`, `rag.faithfulness.v1`
   - **Vision & Video**: `vision.gui_ground.v1`, `vision.defect_inspect.v1`, `video.event_clip.v1`
-- **Multi-Protocol Drop-In Endpoints**: `POST /v1/decisions` (alias `/v1/systemone`), `GET /v1/decisions/presets`, `POST /v1/moderations` (OpenAI drop-in), `POST /v1/rerank` (Cohere/Jina drop-in), plus legacy `POST /v1/decide` (see [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v041)).
+- **Multi-Protocol Drop-In Endpoints**: `POST /v1/decisions` (alias `/v1/systemone`), `GET /v1/decisions/presets`, `POST /v1/moderations` (OpenAI drop-in), `POST /v1/rerank` (Cohere/Jina drop-in), plus legacy `POST /v1/decide` (see [`docs/api.md`](docs/api.md#unified-dual-brain-decision-engine-v050)).
 
 ### Canonical Decision Benchmark (`DecisionBench v3-Hard` · 212 Bilingual Cases · Single Models vs Cascades Separated)
 
@@ -168,13 +168,13 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 
 ## Benchmarks & Architecture Overview
 
-![Qwen4-Apex v0.3.0 Multi-GPU Hero Benchmarks](docs/assets/hero_benchmarks.svg)
+![Qwen4-Apex v0.5.0 Multi-GPU Hero Benchmarks](docs/assets/hero_benchmarks.svg)
 
-### Cross-Architecture Real-Hardware Verification Matrix (`v0.3.0` · `24 GB – 96 GB` · `sm_80 / 89 / 90 / 120a`)
+### Cross-Architecture Real-Hardware Verification Matrix (`v0.5.0` · `24 GB – 96 GB` · `sm_80 / 89 / 90 / 120a`)
 
 Every configuration below was benchmarked on physical NVIDIA hardware using our multi-arch CUDA 12.8 build, with **`182/182` host tests** and **`11/11` `qwen4_apex_tests`** passing across `sm_80`, `sm_89`, and `sm_120a`:
 
-![Qwen4-Apex v0.3.0 7-Config GPU Matrix](docs/assets/multi_gpu_matrix.svg)
+![Qwen4-Apex v0.5.0 Multi-Config GPU Matrix](docs/assets/multi_gpu_matrix.svg)
 
 | GPU (VRAM, Arch) | Weight & Mode | `C=1` Best (`DFlash2` / `MTP`) | Batch & Deep-4 Highlights | `POST /v1/decide` | `1M` Needle & KV Pool |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -189,14 +189,14 @@ Every configuration below was benchmarked on physical NVIDIA hardware using our 
 
 ### `1M` Long-Context, Omni `0-Decode` Decision Engine & Deep-4 Production Serving
 
-![Qwen4-Apex v0.3.0 1M Context, Omni Decision Engine and Deep-4 Serving](docs/assets/decision_longctx.svg)
+![Qwen4-Apex v0.5.0 1M Context, Omni Decision Engine and Production Serving](docs/assets/decision_longctx.svg)
 
 *Honest engineering boundaries:*
 - *`mxf4nvf4` FP4×FP4 TC (`qwen4_mmq_nvfp4.cuh`) automatically activates at `n_tok >= 64` (overridable via `LOOPY_QWEN4_NVFP4_TC_MIN_TOK`): compute-bound Prefill gains **`+10.4%–+11.0%`**, while bandwidth-bound `C=32` (`~1 tok/expert`) stays on `qwen4_mmq` for zero regression (`1,948.5 tok/s`).*
 - *Batch DFlash2 (`C=2..4`, `n_ver = C*(k+1) <= 16`) shines at `C=2` (`+25.1%` 5090 / `+10.6%` A800, 100% bit-exact), whereas at `C=4` (`k<=3`) serial drafting yields `+1.9%` on 5090 and `0.906×` on 2 TB/s HBM A800.*
 - *Interleaved Chunked Prefill (`--chunk-prefill 512`) cuts worst Max ITL freeze **`7.39×`** (`780.8 → 105.7 ms`) while trading P99 ITL during active bursts (`90.6 ms`) and long-prompt TTFT (`770 → 1,051 ms`); tune `--chunk-prefill 256/512/1024` per SLA.*
 
-Full kernel architecture diagrams, Wave 1–4 + `v0.3.0` Deep-4 ablations, and API docs are in [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) and [`docs/api.md`](docs/api.md).
+Full kernel architecture diagrams, `v0.1.0 → v0.5.0` ablations, and API docs are in [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) and [`docs/api.md`](docs/api.md).
 
 ---
 

@@ -1,6 +1,6 @@
 # Qwen4-Apex HTTP API Reference
 
-[Quickstart](../README.md#quickstart) · [Usage Guide](usage.md) · [Dual-Brain Decision Engine (`v0.4.1`)](#unified-dual-brain-decision-engine-v041) · [Multimodal Vision & Video](#multimodal-vision--video-openai--anthropic) · [Legacy `0-Decode` `/v1/decide`](#native-0-decode-decision-engine-post-v1decide) · [Streaming](#streaming) · [Errors](#errors)
+[Quickstart](../README.md#quickstart) · [Usage Guide](usage.md) · [Dual-Brain Decision Engine (`v0.5.0`)](#unified-dual-brain-decision-engine-v050) · [Multimodal Vision & Video](#multimodal-vision--video-openai--anthropic) · [Legacy `0-Decode` `/v1/decide`](#native-0-decode-decision-engine-post-v1decide) · [Streaming](#streaming) · [Errors](#errors)
 
 One `loopy serve` process can load **Qwen4-35B-A3B** (Deep Brain), **SenseNova-Decision-4B** (Fast Decision Brain), or **both simultaneously on a single GPU** via `--decision-model` + `--decision-mmproj` + `--presets-dir`. Use `http://127.0.0.1:8000/v1` as the OpenAI base URL and `http://127.0.0.1:8000` for Anthropic. Send JSON with `Content-Type: application/json`.
 
@@ -13,21 +13,21 @@ One `loopy serve` process can load **Qwen4-35B-A3B** (Deep Brain), **SenseNova-D
 | `POST /v1/chat/completions` | OpenAI Chat Completions (text, `image_url`, `video_url` MP4/GIF, `video_frames`, `input_audio`, tools, `<think>`, Joint FSM+DFlash2 JSON Schema) |
 | `POST /v1/completions` | Raw text completion |
 | `POST /v1/messages` | Anthropic Messages API (including native `type: "image"` base64 blocks) |
-| **`POST /v1/decisions`** *(alias `POST /v1/systemone`)* | **Unified Dual-Brain Decision Engine (`v0.4.1`): 8 head primitives, 12 built-in industry presets, Conditional DAG (`when`), `raw`/`decisive`/`calibrated`/`tri_state` profiles, and `cascade_auto` (`4B → Qwen4-35B <think>`)** |
+| **`POST /v1/decisions`** *(alias `POST /v1/systemone`)* | **Unified Dual-Brain Decision Engine (`v0.5.0`): 8 head primitives (`choice`, `noul`, `score`, `multi_label`, `pairwise`, `rank`, `bbox`, `Video-187` `temporal_grounding`, `extract`), 12 built-in industry presets, Conditional DAG (`when`), official `SenseNova` SHA-256 profiles, and `cascade_auto` (`4B → Qwen4-35B <think>`)** |
 | **`GET /v1/decisions/presets`** & **`GET /v1/decisions/presets/{*id}`** | **Inspect built-in & `--presets-dir` custom JSON/YAML presets with SHA-256 audit fingerprints** |
 | **`POST /v1/moderations`** | **OpenAI Moderation API drop-in (backed by `safety.openai_compat.v1` / 13 categories)** |
 | **`POST /v1/rerank`** | **Cohere / Jina Rerank API drop-in (backed by `rag.rerank.v1` / Fast Brain batch scoring)** |
 | **`POST /v1/decide`** | **Native `0-decode` calibrated text, image, audio & flash-frame video classification with `< 0.05 ms` System-2 `<think>` cascade** |
 | `GET /v1/status` | Inspect context size, physical KV pool capacity, Dual-Brain counters, throughput, and active requests |
 | `GET /metrics` | Prometheus metrics (including TTFT/TPOT histograms & Dual-Brain decision counters) |
-| `GET /health` | Model, backend, `vision: true/false`, `dual_brain`, and readiness status |
+| `GET /health` & `GET /v1/health` | Model, backend, `vision: true/false`, `dual_brain`, and readiness status (`InferMesh` & OpenAI compatible) |
 | `GET /ready` | Readiness probe (`200` when ready, `503` while draining) |
 
 When authentication is enabled (`LOOPY_API_KEY` or `--api-key`), send `Authorization: Bearer <key>` or `x-api-key: <key>` to `/v1/*` and `/metrics`.
 
-## Unified Dual-Brain Decision Engine (`v0.4.1`)
+## Unified Dual-Brain Decision Engine (`v0.5.0`)
 
-`v0.4.1` unites **SenseNova-Decision-4B** (Fast Decision Brain: zero KV cache, zero persistent GDN state, Packed Ragged Batch `C=1..128+`, 255-class `cls.output`, native `bbox` & `temporal_grounding` heads with explicit `predicted_iou`, `head_dim=64` CUDA ViT) and **Qwen4-35B-A3B** (Deep Brain: System-2 `<think>` audit & Joint FSM+DFlash2 `extract` head, with per-stream CUDA scratch isolation for concurrent multi-brain execution) behind one multi-protocol gateway.
+`v0.5.0` unites **SenseNova-Decision-4B** (Fast Decision Brain: `5.56 GiB` VRAM, zero KV cache, zero persistent GDN state, BF16 Tensor-Core `head_dim=256` FlashAttention-2 + `BT=64` WY GDN + 11-bucket Ragged CUDA Graphs `C=1..128+`, `216,402/h` text @ `C=64`, `170,042 heads/h` image 2-head @ `C=16` (`3.06×`), `42.8 ms` native `Video-187` temporal grounding, and official `decisive` SHA-256 parity) and **Qwen4-35B-A3B** (Deep Brain: System-2 `<think>` audit & Joint FSM+DFlash2 `extract` head, with per-`(dev, stream)` CUDA scratch isolation) behind one multi-protocol gateway.
 
 ### 8 Core Decision Head Primitives
 
@@ -51,7 +51,26 @@ When authentication is enabled (`LOOPY_API_KEY` or `--api-key`), send `Authoriza
 - **RAG**: `rag.rerank.v1` (passage relevance), `rag.faithfulness.v1` (RAGAS / NLI supported vs contradicted).
 - **Vision & Video**: `vision.gui_ground.v1` (visibility + GUI bbox DAG), `vision.defect_inspect.v1` (pass/defect + conditional defect bbox), `video.event_clip.v1` (event presence + conditional temporal grounding).
 
-Load additional `.json`, `.yaml`, or `.yml` presets via `--presets-dir <dir>`. Every response emits `X-Decision-Preset-Sha256`, `X-Decision-Profile`, and `X-Decision-Brain` headers.
+Load additional `.json`, `.yaml`, or `.yml` presets via `--presets-dir <dir>`. Every response emits `X-Decision-Preset-Sha256`, `X-Decision-Profile`, `X-Decision-Brain`, and official SenseNova audit headers (`X-SenseNova-Profile`, `X-SenseNova-Profile-Config-Sha256`, `X-SenseNova-Noul-Rule`, `X-SenseNova-Box-Confidence-Rule`). Conflicting profile overrides return `HTTP 400`.
+
+### Example: `Video-187` Temporal Event Grounding (`POST /v1/decisions`)
+
+```json
+{
+  "profile": "decisive",
+  "state": {
+    "text": "Locate the exact segment where the red warning banner flashes.",
+    "videos": [{"url": "data:video/mp4;base64,<BASE64_MP4>", "fps": 2.0, "max_frames": 12, "duration_s": 6.0}]
+  },
+  "questions": [
+    {
+      "id": "flash_segment",
+      "type": "temporal_grounding",
+      "instructions": "Localize the start and end timestamps of the red warning banner."
+    }
+  ]
+}
+```
 
 ### Example: All-in-One Dual-Brain Request (`POST /v1/decisions`)
 
@@ -209,8 +228,12 @@ When `confidence < cascade_threshold`, the server rolls back the slot in `< 0.05
 
 ## Chat Completions & GPU JSON Schema Enforcement
 
-- **Sampling (`temperature > 0`)**: Fully supported across both single-stream (`C=1` lossless sharpened-topK $p/q$ DFlash2 & MTP, for both text and multimodal) and continuous batching (`C=1..128` GPU L2 multinomial/top-k/top-p/min-p/repetition/frequency/presence penalty sampler).
-- **Strict JSON Schema**: Supply `response_format: {"type": "json_schema", "json_schema": {...}}` on `/v1/chat/completions` to enforce 100% valid structured output via GPU-resident vocab bitmasking.
+- **Sampling (`temperature > 0`)**: Fully supported across both single-stream (`C=1` lossless collision-trimmed sharpened-topK $p/q$ DFlash2 & MTP, for both text and multimodal) and continuous batching (`C=1..128` GPU L2 multinomial/top-k/top-p/min-p/repetition/frequency/presence penalty sampler).
+- **4-Suite Evaluation Fields (`v0.5.0`)**:
+  - `min_tokens` (nonnegative integer) and `ignore_eos` (boolean): suppress EOS/EOT tokens on GPU & host until at least `min_tokens` completion tokens are generated (`club-3090` fixed-budget Throughput Matrix compatible).
+  - `usage.prompt_tokens_details.cached_tokens` & `usage.cached_tokens`: report exact multi-turn / shared-prefix radix cache hits (`truetok` verified).
+  - Automatic `<think>` budget reservation (`LOOPY_QWEN4_THINK_RESERVE`, default `64` tokens): ensures tight `max_tokens` requests close `</think>` cleanly and leave room for the final visible answer.
+- **Strict JSON Schema**: Supply `response_format: {"type": "json_schema", "json_schema": {...}}` on `/v1/chat/completions` to enforce 100% valid structured output via GPU-resident vocab bitmasking + Joint FSM+DFlash2 Jump-Forward.
 - **Response headers**: Non-streaming responses include `x-loopy-ttft-ms` and `x-loopy-decode-tok-s`.
 
 ### Defaults and Limits

@@ -1620,7 +1620,7 @@ impl BatchQwen4Engine {
         real_tokens: &[u32],
     ) -> Result<()> {
         if !self.prefix_cache.is_enabled()
-            || cache_key.len() < 32
+            || cache_key.len() < 16
             || self.slot_lens[slot] != cache_key.len()
             || self.prefix_cache.has_exact(cache_key)
         {

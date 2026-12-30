@@ -164,6 +164,8 @@ pub struct AssistantOutputParser {
     glimmer_recipient: String,
     after_block_ws: bool,
     emitted_content_since_block: bool,
+    after_think_open_ws: bool,
+    emitted_reasoning_since_open: bool,
     expect_optional_newline: bool,
 }
 
@@ -180,6 +182,8 @@ impl AssistantOutputParser {
             glimmer_recipient: String::new(),
             after_block_ws: !initially_thinking,
             emitted_content_since_block: false,
+            after_think_open_ws: initially_thinking,
+            emitted_reasoning_since_open: false,
             expect_optional_newline: false,
         }
     }
@@ -193,6 +197,8 @@ impl AssistantOutputParser {
             glimmer_recipient: String::new(),
             after_block_ws: false,
             emitted_content_since_block: false,
+            after_think_open_ws: false,
+            emitted_reasoning_since_open: false,
             expect_optional_newline: false,
         }
     }
@@ -214,7 +220,7 @@ impl AssistantOutputParser {
         let rem = std::mem::take(&mut self.buf);
         if !rem.is_empty() {
             match self.mode {
-                ParserMode::Thinking => push_reasoning(&mut events, &rem),
+                ParserMode::Thinking => self.emit_reasoning_text(&mut events, &rem),
                 ParserMode::Content => self.emit_content_text(&mut events, &rem),
                 ParserMode::ToolCall => {
                     if let Some(tc) = self.try_parse_tool_call(&rem) {
@@ -224,8 +230,8 @@ impl AssistantOutputParser {
                         self.emit_content_text(&mut events, &format!("<tool_call>{rem}"));
                     }
                 }
-                ParserMode::GlimmerThinking => push_reasoning(&mut events, &rem),
-                ParserMode::GlimmerContent => push_content(&mut events, &rem),
+                ParserMode::GlimmerThinking => self.emit_reasoning_text(&mut events, &rem),
+                ParserMode::GlimmerContent => self.emit_content_text(&mut events, &rem),
                 ParserMode::GlimmerToolCall => {
                     let parsed = self.try_parse_glimmer_tool_calls(&rem);
                     if !parsed.is_empty() {
@@ -271,12 +277,13 @@ impl AssistantOutputParser {
                     if let Some((pos, tag_len)) = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS) {
                         if pos > 0 {
                             let head = self.buf[..pos].to_string();
-                            push_reasoning(events, &head);
+                            self.emit_reasoning_text(events, &head);
                         }
                         self.buf.drain(..pos + tag_len);
                         self.mode = ParserMode::Content;
                         self.after_block_ws = true;
                         self.emitted_content_since_block = false;
+                        self.after_think_open_ws = false;
                         continue;
                     }
                     let keep = longest_tag_prefix_suffix(&self.buf, THINK_CLOSE_TAGS);
@@ -284,7 +291,7 @@ impl AssistantOutputParser {
                     if safe_end > 0 {
                         let emit = self.buf[..safe_end].to_string();
                         self.buf.drain(..safe_end);
-                        push_reasoning(events, &emit);
+                        self.emit_reasoning_text(events, &emit);
                     }
                     break;
                 }
@@ -309,6 +316,10 @@ impl AssistantOutputParser {
                             .unwrap();
                         self.buf.drain(..pos + tag_len);
                         self.mode = next_mode;
+                        if next_mode == ParserMode::Thinking {
+                            self.after_think_open_ws = true;
+                            self.emitted_reasoning_since_open = false;
+                        }
                         self.expect_optional_newline = strip_nl;
                         continue;
                     }
@@ -354,8 +365,12 @@ impl AssistantOutputParser {
                             .unwrap_or("user")
                             .to_string();
                         let next_mode = if recipient == "self" {
+                            self.after_think_open_ws = true;
+                            self.emitted_reasoning_since_open = false;
                             ParserMode::GlimmerThinking
                         } else if recipient == "user" || recipient == "commentary" {
+                            self.after_block_ws = true;
+                            self.emitted_content_since_block = false;
                             ParserMode::GlimmerContent
                         } else {
                             self.glimmer_recipient = recipient;
@@ -404,9 +419,9 @@ impl AssistantOutputParser {
                         if pos > 0 {
                             let head = self.buf[..pos].to_string();
                             if is_think {
-                                push_reasoning(events, &head);
+                                self.emit_reasoning_text(events, &head);
                             } else {
-                                push_content(events, &head);
+                                self.emit_content_text(events, &head);
                             }
                         }
                         let matched = &self.buf[pos..pos + tag_len];
@@ -425,9 +440,9 @@ impl AssistantOutputParser {
                         let emit = self.buf[..safe_end].to_string();
                         self.buf.drain(..safe_end);
                         if is_think {
-                            push_reasoning(events, &emit);
+                            self.emit_reasoning_text(events, &emit);
                         } else {
-                            push_content(events, &emit);
+                            self.emit_content_text(events, &emit);
                         }
                     }
                     break;
@@ -458,6 +473,22 @@ impl AssistantOutputParser {
                 }
             }
         }
+    }
+
+    fn emit_reasoning_text(&mut self, events: &mut Vec<ParsedEvent>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.after_think_open_ws && !self.emitted_reasoning_since_open {
+            if let Some(non_ws_idx) = text.find(|c: char| !c.is_whitespace()) {
+                self.after_think_open_ws = false;
+                self.emitted_reasoning_since_open = true;
+                push_reasoning(events, &text[non_ws_idx..]);
+            }
+            return;
+        }
+        self.emitted_reasoning_since_open = true;
+        push_reasoning(events, text);
     }
 
     fn emit_content_text(&mut self, events: &mut Vec<ParsedEvent>, text: &str) {
@@ -1005,5 +1036,35 @@ mod tests {
         }
         assert_eq!(reasoning, "Step 1: analyze.\nStep 2: solve.");
         assert_eq!(content, "Final answer: 42.");
+    }
+
+    #[test]
+    fn qwen4_thinking_strips_leading_whitespace_for_ttft_and_ttfa_hygiene() {
+        let mut p = AssistantOutputParser::new(true, HashMap::new());
+        assert!(p.push("\n").is_empty());
+        assert!(p.push("  \n").is_empty());
+        assert_eq!(
+            p.push("First step"),
+            vec![ParsedEvent::ReasoningDelta("First step".to_string())]
+        );
+        assert_eq!(
+            p.push(".\n</think>"),
+            vec![ParsedEvent::ReasoningDelta(".\n".to_string())]
+        );
+        assert!(p.push("\n\n").is_empty());
+        assert_eq!(
+            p.push("42"),
+            vec![ParsedEvent::ContentDelta("42".to_string())]
+        );
+        assert!(p.finish().is_empty());
+
+        // Empty thinking block `<think>\n</think>\nAnswer` emits zero reasoning chunks.
+        let mut p_empty = AssistantOutputParser::new(true, HashMap::new());
+        assert!(p_empty.push("\n</think>\n").is_empty());
+        assert_eq!(
+            p_empty.push("Answer"),
+            vec![ParsedEvent::ContentDelta("Answer".to_string())]
+        );
+        assert!(p_empty.finish().is_empty());
     }
 }

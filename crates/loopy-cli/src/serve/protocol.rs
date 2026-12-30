@@ -17,9 +17,10 @@ use loopy_engine::{
     decode_glimmer_video_groups, default_glimmer_max_image_tokens,
     default_qwen4_max_image_tokens, default_qwen4_max_video_frame_tokens,
     inspect_glimmer_image_tokens, inspect_qwen4_image_tokens, inspect_qwen4_video_frame_tokens,
-    qwen4_aut_output_tokens, GlimmerRawImage, GlimmerVideoGroup, GlimmerVideoOptions,
-    Qwen4RawMedia, StopReason, QWEN4_AUDIO_END_ID, QWEN4_AUDIO_PAD_ID, QWEN4_AUDIO_START_ID,
-    QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
+    qwen4_aut_output_tokens, GeneratePolicy, GlimmerRawImage, GlimmerVideoGroup,
+    GlimmerVideoOptions, Qwen4RawMedia, StopReason, QWEN4_AUDIO_END_ID, QWEN4_AUDIO_PAD_ID,
+    QWEN4_AUDIO_START_ID, QWEN4_IMAGE_PAD_ID, QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID,
+    QWEN4_VISION_START_ID,
 };
 use loopy_gguf::{
     format_gemma4_openai_chat, format_inkling2_chat_with_effort, format_qwen4_openai_chat,
@@ -117,7 +118,9 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         .collect();
     Json(json!({
         "status": if ready { "ok" } else { "draining" },
+        "loaded": ready,
         "ready": ready,
+        "kv_cache_tokens": state.kv_cache_tokens,
         "model": state.model_id,
         "aliases": state.model_aliases,
         "loras": loras,
@@ -208,6 +211,7 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         "avg_decode_tok_s": m.avg_decode_tok_s(),
         "avg_ttft_ms": m.avg_ttft_ms(),
         "ctx_size": state.ctx_size,
+        "kv_cache_tokens": state.kv_cache_tokens,
         "default_max_tokens": state.default_max_tokens,
         "max_queue": state.max_queue,
         "timeout_secs": state.timeout_secs,
@@ -375,6 +379,11 @@ struct Generation {
     sampling: SamplingParams,
     stops: Vec<String>,
     chat: bool,
+    ignore_eos: bool,
+    min_tokens: Option<usize>,
+    thinking_active: bool,
+    explicit_thinking_budget: Option<usize>,
+    first_user_end_byte: Option<usize>,
     lora: (u32, f32),
     grammar: Option<JsonGrammarSession>,
 }
@@ -828,8 +837,109 @@ fn compile_request_grammar(
     )))
 }
 
+fn no_think_reserve_env() -> bool {
+    std::env::var("LOOPY_NO_THINK_RESERVE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+fn resolve_thinking_budget(
+    thinking_active: bool,
+    explicit_budget: Option<usize>,
+    effective_max_tokens: usize,
+) -> Option<usize> {
+    if !thinking_active || effective_max_tokens == 0 {
+        return None;
+    }
+    if let Some(b) = explicit_budget {
+        if b == 0 {
+            return None;
+        }
+        if effective_max_tokens <= 4 {
+            return Some(1);
+        }
+        return Some(b.clamp(1, effective_max_tokens - 4));
+    }
+    if effective_max_tokens >= 256 && !no_think_reserve_env() {
+        let reserve = 256usize.min(effective_max_tokens / 4);
+        return Some(effective_max_tokens.saturating_sub(reserve).max(1));
+    }
+    None
+}
+
+fn resolve_think_close_tokens(state: &AppState) -> (Option<u32>, Vec<u32>) {
+    match state.arch {
+        ModelArch::Qwen4 | ModelArch::Qwen35Decision => {
+            let close_id = state.tokenizer.token_to_id("</think>").or_else(|| {
+                state
+                    .tokenizer
+                    .encode("</think>", false)
+                    .ok()
+                    .and_then(|v| (v.len() == 1).then(|| v[0]))
+            });
+            let forced = state
+                .tokenizer
+                .encode("\n</think>\n", false)
+                .unwrap_or_default();
+            (close_id, forced)
+        }
+        ModelArch::Gemma4 => {
+            let close_id = state.tokenizer.token_to_id("<channel|>").or_else(|| {
+                state
+                    .tokenizer
+                    .encode("<channel|>", false)
+                    .ok()
+                    .and_then(|v| (v.len() == 1).then(|| v[0]))
+            });
+            let forced = state
+                .tokenizer
+                .encode("\n<channel|>\n", false)
+                .unwrap_or_default();
+            (close_id, forced)
+        }
+        ModelArch::Glimmer => {
+            let close_id = state.tokenizer.token_to_id("<|eom|>");
+            let forced = state
+                .tokenizer
+                .encode("<|eom|><|start|>assistant to=user<|message|>", false)
+                .unwrap_or_default();
+            (close_id, forced)
+        }
+        ModelArch::Inkling2 => (None, Vec::new()),
+    }
+}
+
+fn find_first_user_turn_end_byte(prompt: &str, arch: ModelArch) -> Option<usize> {
+    let first_marker = prompt.find(IMG_SENTINEL_PREFIX).unwrap_or(prompt.len());
+    let (open_tag, close_tag) = match arch {
+        ModelArch::Qwen4 | ModelArch::Qwen35Decision => ("<|im_start|>user\n", "<|im_end|>\n"),
+        ModelArch::Gemma4 => ("<|turn>user\n", "<turn|>\n"),
+        ModelArch::Glimmer => ("<|start|>user", "<|eot|>"),
+        ModelArch::Inkling2 => ("<|message_user|>", "<|end_message|>"),
+    };
+    let u_start = prompt.find(open_tag)?;
+    let body_start = u_start + open_tag.len();
+    let rel_end = prompt[body_start..].find(close_tag)?;
+    let end_byte = body_start + rel_end + close_tag.len();
+    (end_byte <= first_marker && prompt.is_char_boundary(end_byte)).then_some(end_byte)
+}
+
 fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
-    let Generation { prompt, images, limit, sampling, stops, chat, lora, grammar } = request;
+    let Generation {
+        prompt,
+        images,
+        limit,
+        sampling,
+        stops,
+        chat,
+        ignore_eos,
+        min_tokens,
+        thinking_active,
+        explicit_thinking_budget,
+        first_user_end_byte,
+        lora,
+        grammar,
+    } = request;
     if state.greedy_only() && !sampling.is_greedy() {
         return Err(Problem::new(StatusCode::BAD_REQUEST, "unsupported_sampling",
             "Gemma batch mode uses greedy decoding. Set temperature to 0 and omit penalties, or restart with --parallel 1."));
@@ -848,6 +958,36 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
             format!("Prompt has {prompt_len} tokens. Leave space for a reply within --ctx-size={}.", state.ctx_size)));
     }
     let max_tokens = limit.unwrap_or(state.default_max_tokens).min(state.ctx_size - prompt_len);
+    let eff_min_tokens = min_tokens.unwrap_or(0).min(max_tokens);
+    let min_prefix_cache_tokens = if chat {
+        first_user_end_byte
+            .and_then(|b| {
+                state
+                    .tokenizer
+                    .encode(&prompt[..b], state.tokenizer.add_bos_token())
+                    .ok()
+                    .map(|v| v.len())
+            })
+            .unwrap_or(16)
+            .min(prompt_len.saturating_sub(1))
+    } else {
+        16.min(prompt_len.saturating_sub(1))
+    };
+    let thinking_budget =
+        resolve_thinking_budget(thinking_active, explicit_thinking_budget, max_tokens);
+    let (think_close_token_id, think_force_close_tokens) = if thinking_budget.is_some() {
+        resolve_think_close_tokens(state)
+    } else {
+        (None, Vec::new())
+    };
+    let policy = GeneratePolicy {
+        ignore_eos,
+        min_tokens: eff_min_tokens,
+        min_prefix_cache_tokens,
+        thinking_budget,
+        think_close_token_id,
+        think_force_close_tokens,
+    };
     let (tx, rx) = unbounded_channel();
     dispatch_job(&state.backend, &state.metrics, InferenceJob {
         prompt_tokens,
@@ -857,6 +997,7 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
         sampling,
         stop_sequences: stops,
         preserve_special_tags: chat,
+        policy,
         lora,
         grammar,
         decision: None,
@@ -919,6 +1060,8 @@ pub struct ChatTemplateKwargs {
     pub enable_thinking: Option<bool>,
     pub preserve_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[serde(alias = "budget_tokens", alias = "thinking_budget_tokens")]
+    pub thinking_budget: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -991,10 +1134,13 @@ pub struct ChatCompletionRequest {
     pub repetition_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub stop: Option<StopParam>,
+    pub ignore_eos: Option<bool>,
+    pub min_tokens: Option<usize>,
     pub stream: Option<bool>,
     pub stream_options: Option<StreamOptions>,
     pub reasoning_effort: Option<String>,
     pub enable_thinking: Option<bool>,
+    pub thinking: Option<AnthropicThinkingConfig>,
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     pub response_format: Option<ResponseFormat>,
     pub lora: Option<String>,
@@ -1021,6 +1167,8 @@ pub struct CompletionRequest {
     pub repetition_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub stop: Option<StopParam>,
+    pub ignore_eos: Option<bool>,
+    pub min_tokens: Option<usize>,
     pub stream: Option<bool>,
     pub stream_options: Option<StreamOptions>,
     pub response_format: Option<ResponseFormat>,
@@ -1459,8 +1607,11 @@ fn resolve_reasoning_effort(
     reasoning_effort: Option<&str>,
     enable_thinking: Option<bool>,
     kwargs: Option<&ChatTemplateKwargs>,
+    thinking: Option<&AnthropicThinkingConfig>,
 ) -> ReasoningEffort {
-    if let Some(raw) = reasoning_effort.or_else(|| kwargs.and_then(|k| k.reasoning_effort.as_deref())) {
+    if let Some(raw) =
+        reasoning_effort.or_else(|| kwargs.and_then(|k| k.reasoning_effort.as_deref()))
+    {
         if let Some(eff) = ReasoningEffort::from_str_opt(raw) {
             return eff;
         }
@@ -1470,6 +1621,27 @@ fn resolve_reasoning_effort(
             ReasoningEffort::Low
         } else {
             ReasoningEffort::Off
+        };
+    }
+    if let Some(th) = thinking {
+        if th.kind.as_deref() == Some("disabled") || th.budget_tokens == Some(0) {
+            return ReasoningEffort::Off;
+        }
+        if th.kind.as_deref() == Some("enabled") || th.budget_tokens.is_some_and(|b| b > 0) {
+            return if state.default_reasoning_effort.is_enabled() {
+                state.default_reasoning_effort
+            } else {
+                ReasoningEffort::Low
+            };
+        }
+    }
+    if let Some(tb) = kwargs.and_then(|k| k.thinking_budget) {
+        return if tb == 0 {
+            ReasoningEffort::Off
+        } else if state.default_reasoning_effort.is_enabled() {
+            state.default_reasoning_effort
+        } else {
+            ReasoningEffort::Low
         };
     }
     state.default_reasoning_effort
@@ -1574,7 +1746,13 @@ pub async fn chat_completions(
         req.reasoning_effort.as_deref(),
         req.enable_thinking,
         req.chat_template_kwargs.as_ref(),
+        req.thinking.as_ref(),
     );
+    let explicit_thinking_budget = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.budget_tokens)
+        .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget));
     let preserve_thinking = req
         .chat_template_kwargs
         .as_ref()
@@ -1630,11 +1808,11 @@ pub async fn chat_completions(
         .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.reasoning_effort.as_deref()));
     let explicit_thinking = raw_effort_name.is_some()
         || req.enable_thinking.is_some()
+        || req.thinking.is_some()
         || req
             .chat_template_kwargs
             .as_ref()
-            .and_then(|k| k.enable_thinking)
-            .is_some();
+            .is_some_and(|k| k.enable_thinking.is_some() || k.thinking_budget.is_some());
     let grammar_reasoning_active = match state.arch {
         // Glimmer chat prompts end with `<|start|>assistant` and always open a `to=...<|message|>` recipient header.
         ModelArch::Glimmer => true,
@@ -1673,6 +1851,12 @@ pub async fn chat_completions(
     } else {
         format_for_arch(state.arch, &rich_messages, &opts)
     };
+    let first_user_end_byte = find_first_user_turn_end_byte(&prompt_text, state.arch);
+    let thinking_active = match state.arch {
+        ModelArch::Qwen4 | ModelArch::Gemma4 => effort.is_enabled(),
+        ModelArch::Glimmer => effort.is_enabled(),
+        _ => false,
+    };
     let submitted = submit(&state, Generation {
         prompt: prompt_text,
         images: raw_images,
@@ -1680,6 +1864,11 @@ pub async fn chat_completions(
         sampling,
         stops,
         chat: true,
+        ignore_eos: req.ignore_eos.unwrap_or(false),
+        min_tokens: req.min_tokens,
+        thinking_active,
+        explicit_thinking_budget,
+        first_user_end_byte,
         lora: lora_sel,
         grammar,
     });
@@ -1731,6 +1920,7 @@ async fn collect_openai_chat_json(
     let mut reasoning = String::new();
     let mut tool_calls: Vec<OpenAiToolCallOut> = Vec::new();
     let prompt_tokens;
+    let cached_tokens;
     let completion_tokens;
     let finish_reason;
     let ttft_ms;
@@ -1765,6 +1955,7 @@ async fn collect_openai_chat_json(
             StreamEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
+                cached_tokens: cached,
                 completion_tokens: ct,
                 ttft_ms: t,
                 decode_tok_s: d,
@@ -1779,6 +1970,7 @@ async fn collect_openai_chat_json(
                 }
                 finish_reason = fr;
                 prompt_tokens = pt;
+                cached_tokens = cached;
                 completion_tokens = ct;
                 ttft_ms = t;
                 decode_tok_s = d;
@@ -1829,6 +2021,9 @@ async fn collect_openai_chat_json(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
         }
     });
 
@@ -1904,6 +2099,7 @@ fn stream_openai_chat_sse(
 
         let finish_reason;
         let prompt_tokens;
+        let cached_tokens;
         let completion_tokens;
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -1931,6 +2127,7 @@ fn stream_openai_chat_sse(
                 StreamEvent::Done {
                     finish_reason: fr,
                     prompt_tokens: pt,
+                    cached_tokens: cached,
                     completion_tokens: ct,
                     ttft_ms: _,
                     decode_tok_s: _,
@@ -1939,6 +2136,7 @@ fn stream_openai_chat_sse(
                     emit_events(parser.finish(), &mut tool_idx);
                     finish_reason = fr;
                     prompt_tokens = pt;
+                    cached_tokens = cached;
                     completion_tokens = ct;
                     break;
                 }
@@ -1981,6 +2179,9 @@ fn stream_openai_chat_sse(
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens,
+                    },
                 }
             }));
         }
@@ -2015,6 +2216,7 @@ fn stream_completions_sse(
         };
         let deadline = tokio::time::Instant::now() + timeout;
         let prompt_tokens;
+        let cached_tokens;
         let completion_tokens;
         let finish_reason;
 
@@ -2041,11 +2243,13 @@ fn stream_completions_sse(
                 StreamEvent::Done {
                     finish_reason: fr,
                     prompt_tokens: pt,
+                    cached_tokens: cached,
                     completion_tokens: ct,
                     ..
                 } => {
                     finish_reason = fr;
                     prompt_tokens = pt;
+                    cached_tokens = cached;
                     completion_tokens = ct;
                     break;
                 }
@@ -2076,6 +2280,9 @@ fn stream_completions_sse(
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens,
+                    },
                 }
             }));
         }
@@ -2164,6 +2371,11 @@ pub async fn completions(
         sampling,
         stops,
         chat: false,
+        ignore_eos: req.ignore_eos.unwrap_or(false),
+        min_tokens: req.min_tokens,
+        thinking_active: false,
+        explicit_thinking_budget: None,
+        first_user_end_byte: None,
         lora: lora_sel,
         grammar,
     });
@@ -2188,6 +2400,7 @@ pub async fn completions(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut text = String::new();
     let prompt_tokens;
+    let cached_tokens;
     let completion_tokens;
     let finish_reason;
     let ttft_ms;
@@ -2211,6 +2424,7 @@ pub async fn completions(
             StreamEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
+                cached_tokens: cached,
                 completion_tokens: ct,
                 ttft_ms: t,
                 decode_tok_s: d,
@@ -2218,6 +2432,7 @@ pub async fn completions(
             } => {
                 finish_reason = fr;
                 prompt_tokens = pt;
+                cached_tokens = cached;
                 completion_tokens = ct;
                 ttft_ms = t;
                 decode_tok_s = d;
@@ -2248,6 +2463,9 @@ pub async fn completions(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
         }
     });
     with_telemetry_headers((StatusCode::OK, Json(payload)).into_response(), ttft_ms, decode_tok_s)
@@ -2523,6 +2741,10 @@ pub async fn anthropic_messages(
         json_instruction: None,
     };
     let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
+    let first_user_end_byte = find_first_user_turn_end_byte(&prompt_text, state.arch);
+    let explicit_thinking_budget = req.thinking.as_ref().and_then(|t| t.budget_tokens);
+    let thinking_active = matches!(state.arch, ModelArch::Qwen4 | ModelArch::Gemma4 | ModelArch::Glimmer)
+        && effort.is_enabled();
     let submitted = submit(&state, Generation {
         prompt: prompt_text,
         images: raw_images,
@@ -2530,6 +2752,11 @@ pub async fn anthropic_messages(
         sampling,
         stops,
         chat: true,
+        ignore_eos: false,
+        min_tokens: None,
+        thinking_active,
+        explicit_thinking_budget,
+        first_user_end_byte,
         lora: lora_sel,
         grammar: None,
     });
@@ -2604,6 +2831,7 @@ async fn collect_anthropic_json(
             StreamEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
+                cached_tokens: _,
                 completion_tokens: ct,
                 ttft_ms: t,
                 decode_tok_s: d,
@@ -3307,6 +3535,7 @@ pub async fn decide_endpoint(
         sampling: SamplingParams::default(),
         stop_sequences: Vec::new(),
         preserve_special_tags: true,
+        policy: GeneratePolicy::default(),
         lora: lora_sel,
         grammar: None,
         decision: Some(DecisionJobSpec {
@@ -3469,6 +3698,7 @@ mod tests {
         StreamEvent::Done {
             finish_reason: StopReason::Stop,
             prompt_tokens: 3,
+            cached_tokens: 0,
             completion_tokens: 2,
             ttft_ms: 1.0,
             decode_tok_s: 1.0,
@@ -3646,7 +3876,78 @@ mod tests {
         assert!(check_stop_sequences(&n(super::super::parser::MAX_STOP_SEQUENCES + 1)).is_err());
         assert!(check_stop_sequences(&n(100_000)).is_err());
         let max = super::super::parser::MAX_STOP_SEQUENCE_BYTES;
-        assert!(check_stop_sequences(&["x".repeat(max)]).is_ok());
+        assert_eq!(check_stop_sequences(&["x".repeat(max)]), Ok(()));
         assert!(check_stop_sequences(&["x".repeat(max + 1)]).is_err());
+    }
+
+    #[test]
+    fn thinking_budget_soft_reserve_and_explicit_overrides() {
+        // Automatic soft reserve: min(256, max_tokens / 4) reserved when max_tokens >= 256.
+        assert_eq!(resolve_thinking_budget(false, None, 1024), None);
+        assert_eq!(resolve_thinking_budget(true, None, 128), None);
+        assert_eq!(resolve_thinking_budget(true, None, 256), Some(192));
+        assert_eq!(resolve_thinking_budget(true, None, 1024), Some(768));
+        assert_eq!(resolve_thinking_budget(true, None, 2048), Some(1792));
+
+        // Explicit budget overrides soft reserve and clamps to leave >= 4 tokens when possible.
+        assert_eq!(resolve_thinking_budget(true, Some(0), 1024), None);
+        assert_eq!(resolve_thinking_budget(true, Some(64), 128), Some(64));
+        assert_eq!(resolve_thinking_budget(true, Some(128), 128), Some(124));
+    }
+
+    #[tokio::test]
+    async fn sse_role_chunk_has_zero_whitespace_and_usage_includes_cached_tokens() {
+        let (tx, rx) = unbounded_channel();
+        let resp = stream_openai_chat_sse(
+            rx,
+            "chatcmpl-truetok".into(),
+            0,
+            "qwen4".into(),
+            true,
+            Duration::from_secs(2),
+            AssistantOutputParser::new(true, HashMap::new()),
+        );
+        tx.send(StreamEvent::Delta("\n".into())).unwrap();
+        tx.send(StreamEvent::Delta("Think".into())).unwrap();
+        tx.send(StreamEvent::Delta("</think>\n\n".into())).unwrap();
+        tx.send(StreamEvent::Delta("Ans".into())).unwrap();
+        tx.send(StreamEvent::Done {
+            finish_reason: StopReason::Stop,
+            prompt_tokens: 40,
+            cached_tokens: 28,
+            completion_tokens: 6,
+            ttft_ms: 2.0,
+            decode_tok_s: 100.0,
+            stop_sequence: None,
+        })
+        .unwrap();
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let frames: Vec<Value> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]")
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+
+        // Frame 0: pure role announcement with zero content / reasoning_content padding.
+        assert_eq!(frames[0]["choices"][0]["delta"], json!({"role": "assistant"}));
+        // Frame 1 (TTFT): first real non-whitespace reasoning token.
+        assert_eq!(
+            frames[1]["choices"][0]["delta"],
+            json!({"reasoning_content": "Think"})
+        );
+        // Frame 2 (TTFA): first real post-</think> non-whitespace answer token.
+        assert_eq!(
+            frames[2]["choices"][0]["delta"],
+            json!({"content": "Ans"})
+        );
+        // Final usage frame: exact prompt_tokens_details.cached_tokens.
+        let last = frames.last().unwrap();
+        assert_eq!(last["usage"]["prompt_tokens"], 40);
+        assert_eq!(last["usage"]["prompt_tokens_details"]["cached_tokens"], 28);
     }
 }

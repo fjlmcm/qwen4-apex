@@ -168,6 +168,29 @@ pub(super) fn chat(req: &ChatCompletionRequest, arch: ModelArch) -> Result<(), P
             "Use off, low, medium, high or xhigh.",
         ));
     }
+    if req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.reasoning_effort.as_deref())
+        .is_some_and(|s| ReasoningEffort::from_str_opt(s).is_none())
+    {
+        return Err(Problem::invalid(
+            "chat_template_kwargs",
+            "Use off, low, medium, high or xhigh for chat_template_kwargs.reasoning_effort.",
+        ));
+    }
+    if let Some(ref th) = req.thinking {
+        if th
+            .kind
+            .as_deref()
+            .is_some_and(|k| !matches!(k, "enabled" | "disabled"))
+        {
+            return Err(Problem::invalid(
+                "thinking",
+                "Use thinking.type enabled or disabled.",
+            ));
+        }
+    }
     if let Some(format) = &req.response_format {
         match format.kind.as_deref() {
             Some("text") => {}

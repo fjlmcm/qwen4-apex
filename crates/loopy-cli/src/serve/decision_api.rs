@@ -664,6 +664,7 @@ async fn eval_single_on_deep_brain(
         sampling: SamplingParams::default(),
         stop_sequences: Vec::new(),
         preserve_special_tags: true,
+        policy: loopy_engine::GeneratePolicy::default(),
         lora: (0, 1.0),
         grammar: None,
         decision: Some(DecisionJobSpec {
@@ -825,6 +826,7 @@ async fn eval_extract_on_deep_brain(
         },
         stop_sequences: Vec::new(),
         preserve_special_tags: false,
+        policy: loopy_engine::GeneratePolicy::default(),
         lora: (0, 1.0),
         grammar,
         decision: None,

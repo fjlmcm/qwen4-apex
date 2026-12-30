@@ -13,11 +13,11 @@ use loopy_engine::{DSparkWeights, Inkling2Weights, MetalDSparkDrafter, MetalInkl
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     dspark_policy_from_env_with, generate_dspark, generate_qwen4_dflash2,
-    generate_qwen4_dflash2_with_vision, generate_qwen4_dflash2_with_vision_and_grammar,
+    generate_qwen4_dflash2_with_vision, generate_qwen4_dflash2_with_vision_and_grammar_and_policy,
     warmup_dspark, warmup_qwen4_dflash2, CudaDSparkDrafter, CudaInkling2Engine,
-    CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, GenerationOutput,
-    Inkling2RepackMode, Inkling2Weights, Q4DFlashOptions, Q4DFlashRunStats, Qwen4ImageSpan,
-    SpecGrammarHook,
+    CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, GeneratePolicy,
+    GenerationOutput, Inkling2RepackMode, Inkling2Weights, Q4DFlashOptions, Q4DFlashRunStats,
+    Qwen4ImageSpan, SpecGrammarHook,
 };
 #[cfg(target_os = "macos")]
 use loopy_engine::GenerationOutput;
@@ -658,7 +658,7 @@ where
 
 /// Multimodal + Joint FSM Structured-Output Grammar variant of `qwen4_generate_with_vision`.
 #[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn qwen4_generate_with_vision_and_grammar<F>(
     engine: &mut CudaQwen4Engine,
     dflash: &mut Option<CudaQwen4DFlash2Drafter>,
@@ -672,16 +672,48 @@ pub fn qwen4_generate_with_vision_and_grammar<F>(
 where
     F: FnMut(&[u32]) -> bool,
 {
+    qwen4_generate_with_vision_and_grammar_and_policy(
+        engine,
+        dflash,
+        last_dflash,
+        prompt_tokens,
+        vision_spans,
+        cfg,
+        &GeneratePolicy::default(),
+        grammar,
+        on_tokens,
+    )
+}
+
+/// Multimodal + Joint FSM Grammar + `GeneratePolicy` (`ignore_eos`, `min_tokens`, prefix cache,
+/// and `thinking_budget` reserve) variant of `qwen4_generate_with_vision`.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_generate_with_vision_and_grammar_and_policy<F>(
+    engine: &mut CudaQwen4Engine,
+    dflash: &mut Option<CudaQwen4DFlash2Drafter>,
+    last_dflash: &mut Option<Q4DFlashRunStats>,
+    prompt_tokens: &[u32],
+    vision_spans: &[Qwen4ImageSpan],
+    cfg: &GenerateConfig,
+    policy: &GeneratePolicy,
+    grammar: Option<&mut dyn SpecGrammarHook>,
+    on_tokens: F,
+) -> anyhow::Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
     *last_dflash = None;
     if matches!(cfg.spec_mode, SpecMode::Auto | SpecMode::Mtp { .. }) {
         if let Some(drafter) = dflash.as_mut() {
             let mut stats = Q4DFlashRunStats::default();
-            let out = generate_qwen4_dflash2_with_vision_and_grammar(
+            let out = generate_qwen4_dflash2_with_vision_and_grammar_and_policy(
                 engine,
                 drafter,
                 prompt_tokens,
                 vision_spans,
                 cfg,
+                policy,
                 &mut stats,
                 grammar,
                 on_tokens,
@@ -690,11 +722,13 @@ where
             return Ok(out);
         }
     }
-    if vision_spans.is_empty() {
-        Ok(engine.generate_with_callback(prompt_tokens, cfg, on_tokens)?)
-    } else {
-        Ok(engine.generate_with_vision_callback(prompt_tokens, vision_spans, cfg, on_tokens)?)
-    }
+    Ok(engine.generate_with_vision_and_policy_callback(
+        prompt_tokens,
+        vision_spans,
+        cfg,
+        policy,
+        on_tokens,
+    )?)
 }
 
 /// Resolves the Qwen4 multimodal vision projector GGUF (`--mmproj`, `LOOPY_QWEN4_MMPROJ`,

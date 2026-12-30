@@ -82,7 +82,8 @@ pub use weights::{
 pub use cuda::{
     dspark_policy_from_env, dspark_policy_from_env_with, generate_dspark, generate_dspark_with,
     generate_qwen4_dflash2, generate_qwen4_dflash2_with_vision,
-    generate_qwen4_dflash2_with_vision_and_grammar, glimmer_draft_tree,
+    generate_qwen4_dflash2_with_vision_and_grammar,
+    generate_qwen4_dflash2_with_vision_and_grammar_and_policy, glimmer_draft_tree,
     glimmer_lookup_continuation, parse_glimmer_lora_spec, warmup_dspark, warmup_qwen4_dflash2,
     AssistantWeights, BatchEngineConfig, BatchGemma4Engine, BatchInkling2Engine, BatchMtpMode,
     BatchMtpStepOutput, BatchQwen4Engine, BatchRunStats, BatchSpecVerifyOutput, BatchStepOutput,
@@ -125,6 +126,6 @@ pub use qwen4_mm::{
     QWEN4_VIDEO_PAD_ID, QWEN4_VISION_END_ID, QWEN4_VISION_START_ID,
 };
 pub use speculative::{
-    generate_with_callback, GenerateConfig, GenerationOutput, SpecMode, SpecStats,
-    SpeculativeSession, StepTokens, StopReason,
+    generate_until_with_policy, generate_with_callback, GenerateConfig, GeneratePolicy,
+    GenerationOutput, SpecMode, SpecStats, SpeculativeSession, StepTokens, StopReason,
 };

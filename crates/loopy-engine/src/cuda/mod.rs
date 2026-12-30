@@ -64,8 +64,9 @@ pub use qwen4_paged_kv::{
 };
 pub use qwen4_dflash::{
     generate_qwen4_dflash2, generate_qwen4_dflash2_with_vision,
-    generate_qwen4_dflash2_with_vision_and_grammar, warmup_qwen4_dflash2, CudaQwen4DFlash2Drafter,
-    Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, SpecGrammarHook,
+    generate_qwen4_dflash2_with_vision_and_grammar,
+    generate_qwen4_dflash2_with_vision_and_grammar_and_policy, warmup_qwen4_dflash2,
+    CudaQwen4DFlash2Drafter, Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, SpecGrammarHook,
     QWEN4_BATCH_DFLASH_MAX_SLOTS,
 };
 pub use qwen4_audio::CudaQwen4Audio;

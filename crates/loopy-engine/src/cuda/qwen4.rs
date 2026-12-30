@@ -974,6 +974,170 @@ impl QsaDeviceCache {
         self.capacity = next_cap;
         Ok(())
     }
+
+    fn capture_prefix(&self, stream: &CudaStream, n_tok: usize) -> Result<SingleQsaPrefixSlice> {
+        let kb = Self::kv_data_bytes_for(self.kv_bits, n_tok, self.n_kv_heads, self.head_dim);
+        let vb = Self::kv_data_bytes_for(self.kv_bits, n_tok, self.n_kv_heads, self.value_dim);
+        let mut k_bytes = vec![0u8; kb];
+        let mut v_bytes = vec![0u8; vb];
+        self.k_buf.download_range_sync(stream, 0, &mut k_bytes)?;
+        self.v_buf.download_range_sync(stream, 0, &mut v_bytes)?;
+        let ksb = Self::kv_scale_bytes_for(self.kv_bits, n_tok, self.n_kv_heads, self.head_dim);
+        let vsb = Self::kv_scale_bytes_for(self.kv_bits, n_tok, self.n_kv_heads, self.value_dim);
+        let mut ks_bytes = vec![0u8; ksb];
+        let mut vs_bytes = vec![0u8; vsb];
+        if ksb > 0 {
+            if let Some(ks) = &self.k_scales {
+                ks.download_range_sync(stream, 0, &mut ks_bytes)?;
+            }
+        }
+        if vsb > 0 {
+            if let Some(vs) = &self.v_scales {
+                vs.download_range_sync(stream, 0, &mut vs_bytes)?;
+            }
+        }
+        let mut k_raw_bytes = Vec::new();
+        let mut k_pool_bytes = Vec::new();
+        if self.compress_ratio > 0 {
+            if let Some(raw) = &self.k_raw_buf {
+                let rb = if self.compact_kv {
+                    Q4A_KRAW_RING_CAP * self.indexer_head_dim * 4
+                } else {
+                    n_tok * self.indexer_head_dim * 4
+                };
+                k_raw_bytes.resize(rb, 0);
+                raw.download_range_sync(stream, 0, &mut k_raw_bytes)?;
+            }
+            if let Some(pool) = &self.k_pool_buf {
+                let pool_elem_bytes = if self.compact_kv { 2 } else { 4 };
+                let pb = (n_tok / self.compress_ratio) * self.indexer_head_dim * pool_elem_bytes;
+                if pb > 0 {
+                    k_pool_bytes.resize(pb, 0);
+                    pool.download_range_sync(stream, 0, &mut k_pool_bytes)?;
+                }
+            }
+        }
+        Ok(SingleQsaPrefixSlice {
+            k_bytes,
+            v_bytes,
+            ks_bytes,
+            vs_bytes,
+            k_raw_bytes,
+            k_pool_bytes,
+        })
+    }
+
+    fn restore_prefix(
+        &self,
+        stream: &CudaStream,
+        slice: &SingleQsaPrefixSlice,
+        skip_kv_pool: bool,
+    ) -> Result<()> {
+        if !skip_kv_pool {
+            self.k_buf.upload_range_async(stream, 0, &slice.k_bytes)?;
+            self.v_buf.upload_range_async(stream, 0, &slice.v_bytes)?;
+            if !slice.ks_bytes.is_empty() {
+                if let Some(ks) = &self.k_scales {
+                    ks.upload_range_async(stream, 0, &slice.ks_bytes)?;
+                }
+            }
+            if !slice.vs_bytes.is_empty() {
+                if let Some(vs) = &self.v_scales {
+                    vs.upload_range_async(stream, 0, &slice.vs_bytes)?;
+                }
+            }
+            if !slice.k_pool_bytes.is_empty() {
+                if let Some(pool) = &self.k_pool_buf {
+                    pool.upload_range_async(stream, 0, &slice.k_pool_bytes)?;
+                }
+            }
+        }
+        if !slice.k_raw_bytes.is_empty() {
+            if let Some(raw) = &self.k_raw_buf {
+                raw.upload_range_async(stream, 0, &slice.k_raw_bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SingleQsaPrefixSlice {
+    k_bytes: Vec<u8>,
+    v_bytes: Vec<u8>,
+    ks_bytes: Vec<u8>,
+    vs_bytes: Vec<u8>,
+    k_raw_bytes: Vec<u8>,
+    k_pool_bytes: Vec<u8>,
+}
+
+struct SingleQwen4PrefixSnapshot {
+    id: u64,
+    tokens: Vec<u32>,
+    ssm_arena_bytes: Vec<u8>,
+    gdn_convs: Vec<Vec<u8>>,
+    ple_convs: Vec<Vec<u8>>,
+    qsa_slices: Vec<Option<SingleQsaPrefixSlice>>,
+    mtp_qsa_slice: Option<SingleQsaPrefixSlice>,
+    mtp_h_draft: Option<Vec<u8>>,
+}
+
+struct SingleQwen4PrefixCache {
+    max_entries: usize,
+    max_snapshot_tokens: usize,
+    next_id: u64,
+    active_qsa_id: Option<u64>,
+    entries: std::collections::VecDeque<SingleQwen4PrefixSnapshot>,
+}
+
+impl SingleQwen4PrefixCache {
+    fn from_env() -> Self {
+        let max_entries = env_usize("LOOPY_QWEN4_SINGLE_PREFIX_CACHE", 8);
+        let max_snapshot_tokens = env_usize("LOOPY_QWEN4_SINGLE_PREFIX_MAX_TOK", 16384);
+        Self {
+            max_entries,
+            max_snapshot_tokens,
+            next_id: 1,
+            active_qsa_id: None,
+            entries: std::collections::VecDeque::with_capacity(max_entries),
+        }
+    }
+
+    fn find_longest_match(&mut self, prompt: &[u32], min_tokens: usize) -> Option<usize> {
+        let min_len = min_tokens.max(16);
+        if self.max_entries == 0 || prompt.len() <= min_len {
+            return None;
+        }
+        let mut best_idx = None;
+        let mut best_len = 0usize;
+        for (i, ent) in self.entries.iter().enumerate() {
+            let n = ent.tokens.len();
+            if n >= min_len && n < prompt.len() && n > best_len && prompt[..n] == ent.tokens[..] {
+                best_len = n;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(idx) = best_idx {
+            if let Some(item) = self.entries.remove(idx) {
+                self.entries.push_back(item);
+                return Some(self.entries.len() - 1);
+            }
+        }
+        None
+    }
+
+    fn has_exact(&self, tokens: &[u32]) -> bool {
+        self.entries.iter().any(|e| e.tokens.as_slice() == tokens)
+    }
+
+    fn insert(&mut self, snap: SingleQwen4PrefixSnapshot) {
+        if self.max_entries == 0 {
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(snap);
+    }
 }
 
 /// GPU L2 scratch buffers for lossless `temp > 0` speculative rejection sampling & single-token sampling.
@@ -1959,6 +2123,8 @@ pub struct CudaQwen4Engine {
     mrope_pos_len: u32,
     /// Fixed-address per-slot M-RoPE decode offset `[1] i32` (graph-safe across all CUDA graphs).
     slot_mrope_deltas: Arc<CudaBuffer>,
+    /// Single-stream (`C=1`) LRU full-prompt prefix snapshot cache for multi-turn / shared-prefix reuse.
+    single_prefix_cache: SingleQwen4PrefixCache,
 }
 
 impl CudaQwen4Engine {
@@ -2218,6 +2384,7 @@ impl CudaQwen4Engine {
             mrope_pos_cap: 0,
             mrope_pos_len: 0,
             slot_mrope_deltas,
+            single_prefix_cache: SingleQwen4PrefixCache::from_env(),
         })
     }
 
@@ -2254,6 +2421,15 @@ impl CudaQwen4Engine {
 
     pub fn compact_kv(&self) -> bool {
         self.compact_kv
+    }
+
+    pub fn kv_capacity(&self) -> usize {
+        self.qsa_caches
+            .iter()
+            .flatten()
+            .map(|c| c.capacity)
+            .max()
+            .unwrap_or(self.config.initial_full_kv_capacity)
     }
 
     pub fn kv_vram_bytes(&self) -> usize {
@@ -2751,6 +2927,7 @@ impl CudaQwen4Engine {
         self.last_verify_was_k2_pp = false;
         self.last_verify_snap_bank = None;
         self.last_verify_pp_dst = None;
+        self.single_prefix_cache.active_qsa_id = None;
         Ok(())
     }
 
@@ -9832,14 +10009,60 @@ impl CudaQwen4Engine {
         self.prefill_impl(tokens, vision_spans, sampling, false, Some(&mut on_chunk_taps))
     }
 
+    pub fn prefill_with_vision_and_dflash_taps_cached<F>(
+        &mut self,
+        tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        sampling: SamplingMode,
+        use_prefix_cache: bool,
+        min_prefix_tokens: usize,
+        mut on_chunk_taps: F,
+    ) -> Result<(PrefillOutput, usize)>
+    where
+        F: FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>,
+    {
+        self.prefill_impl_cached(
+            tokens,
+            vision_spans,
+            sampling,
+            false,
+            use_prefix_cache,
+            min_prefix_tokens,
+            Some(&mut on_chunk_taps),
+        )
+    }
+
     fn prefill_impl(
         &mut self,
         tokens: &[u32],
         vision_spans: &[Qwen4ImageSpan],
         sampling: SamplingMode,
         populate_mtp: bool,
-        mut on_chunk_taps: Option<&mut dyn FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>>,
+        on_chunk_taps: Option<&mut dyn FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>>,
     ) -> Result<PrefillOutput> {
+        self.prefill_impl_cached(
+            tokens,
+            vision_spans,
+            sampling,
+            populate_mtp,
+            false,
+            0,
+            on_chunk_taps,
+        )
+        .map(|(out, _)| out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_impl_cached(
+        &mut self,
+        tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        sampling: SamplingMode,
+        populate_mtp: bool,
+        use_prefix_cache: bool,
+        min_prefix_tokens: usize,
+        mut on_chunk_taps: Option<&mut dyn FnMut(&CudaStream, usize, usize, &[u64]) -> Result<()>>,
+    ) -> Result<(PrefillOutput, usize)> {
         if tokens.is_empty() {
             return Err(EngineError::InvalidArgument("prefill requires >= 1 token".into()));
         }
@@ -9849,9 +10072,81 @@ impl CudaQwen4Engine {
             ));
         }
         self.warmup()?;
-        self.reset()?;
-        self.set_l2_persist_window(0, 0)?;
-        self.ensure_kv_capacity(tokens.len() + 64)?;
+
+        let do_mtp = populate_mtp && self.weights.has_mtp();
+        let can_cache = use_prefix_cache && vision_spans.is_empty();
+        let matched_idx = if can_cache {
+            self.single_prefix_cache
+                .find_longest_match(tokens, min_prefix_tokens)
+                .filter(|&idx| {
+                    let snap = &self.single_prefix_cache.entries[idx];
+                    !do_mtp || (snap.mtp_qsa_slice.is_some() && snap.mtp_h_draft.is_some())
+                })
+        } else {
+            None
+        };
+
+        let mut start_offset = 0usize;
+        if let Some(idx) = matched_idx {
+            let prev_qsa_id = self.single_prefix_cache.active_qsa_id;
+            let snap_len = self.single_prefix_cache.entries[idx].tokens.len();
+            self.set_l2_persist_window(0, 0)?;
+            self.ensure_kv_capacity(tokens.len() + 64)?;
+            let snap = &self.single_prefix_cache.entries[idx];
+            let skip_kv_pool = prev_qsa_id == Some(snap.id);
+            self.ssm_arena_a
+                .upload_range_async(&self.stream, 0, &snap.ssm_arena_bytes)?;
+            let mut g_i = 0usize;
+            for gdn in self.gdn_states.iter().flatten() {
+                if let Some(cb) = snap.gdn_convs.get(g_i) {
+                    gdn.conv_state.upload_range_async(&self.stream, 0, cb)?;
+                }
+                g_i += 1;
+            }
+            let mut p_i = 0usize;
+            for ple in self.ple_states.iter().flatten() {
+                if let Some(pb) = snap.ple_convs.get(p_i) {
+                    ple.upload_range_async(&self.stream, 0, pb)?;
+                }
+                p_i += 1;
+            }
+            for (li, qsa_opt) in self.qsa_caches.iter().enumerate() {
+                if let (Some(qsa), Some(Some(sl))) = (qsa_opt.as_ref(), snap.qsa_slices.get(li)) {
+                    qsa.restore_prefix(&self.stream, sl, skip_kv_pool)?;
+                }
+            }
+            if do_mtp {
+                if let (Some(mtp_qsa), Some(mtp_sl)) =
+                    (self.mtp_qsa_cache.as_ref(), snap.mtp_qsa_slice.as_ref())
+                {
+                    mtp_qsa.restore_prefix(&self.stream, mtp_sl, skip_kv_pool)?;
+                }
+                if let (Some(h_draft_buf), Some(h_bytes)) =
+                    (self.scratch.mtp_h_draft.as_ref(), snap.mtp_h_draft.as_ref())
+                {
+                    h_draft_buf.upload_range_async(&self.stream, 0, h_bytes)?;
+                }
+            }
+            let snap_id = snap.id;
+            self.slot_mrope_deltas.zero_async(&self.stream)?;
+            self.mrope_pos_len = 0;
+            self.token_history.clear();
+            self.mtp_kv_len = if do_mtp { snap_len.saturating_sub(1) } else { 0 };
+            self.pending_mtp_refresh = PendingMtpRefresh::None;
+            self.k1_state_parity = 0;
+            self.bank_triplet = BankTriplet::default();
+            self.mtp_accept_ema = 0.0;
+            self.last_verify_was_k1_pp = false;
+            self.last_verify_was_k2_pp = false;
+            self.last_verify_snap_bank = None;
+            self.last_verify_pp_dst = None;
+            self.single_prefix_cache.active_qsa_id = Some(snap_id);
+            start_offset = snap_len;
+        } else {
+            self.reset()?;
+            self.set_l2_persist_window(0, 0)?;
+            self.ensure_kv_capacity(tokens.len() + 64)?;
+        }
 
         if !vision_spans.is_empty() {
             let (pos_3d, delta) = build_qwen4_mrope_positions(tokens.len(), vision_spans);
@@ -9869,9 +10164,9 @@ impl CudaQwen4Engine {
             // scratch vs 1024 while 64-tok L2-hot indexer sub-tiling caps block_scores at 16 MiB!
             chunk_cap = chunk_cap.min(512);
         }
-        self.ensure_scratch_tokens(tokens.len().min(chunk_cap))?;
+        let rem_prefill = tokens.len().saturating_sub(start_offset).max(1);
+        self.ensure_scratch_tokens(rem_prefill.min(chunk_cap))?;
 
-        let do_mtp = populate_mtp && self.weights.has_mtp();
         let kpool = cfg
             .layers
             .iter()
@@ -9910,6 +10205,9 @@ impl CudaQwen4Engine {
         };
         let eff_tokens: &[u32] = ple_mapped_buf.as_deref().unwrap_or(tokens);
         self.token_history.extend_from_slice(eff_tokens);
+        if start_offset > 0 {
+            self.upload_ple_for_range(0, start_offset)?;
+        }
         if let Some(dh) = self.draft_head.as_mut() {
             dh.clear();
             if do_mtp {
@@ -9917,7 +10215,63 @@ impl CudaQwen4Engine {
             }
         }
 
-        let mut offset = 0usize;
+        // If we restored a snapshot at `start_offset > 0` with `do_mtp`, advance `blk.40` MTP KV
+        // on the boundary pair `(h_draft[start_offset - 1], tokens[start_offset])` first!
+        if do_mtp && start_offset > 0 {
+            let bnd_tok = [tokens[start_offset]];
+            let mtp_toks_dev = self.scratch.mtp_tok_ids.as_ref().unwrap();
+            let host_mtp = self.scratch.host_mtp_tok_ids.as_mut().unwrap();
+            host_mtp.write_pod(&bnd_tok)?;
+            mtp_toks_dev.upload_from_pinned_async(&self.stream, host_mtp, 4)?;
+            let mtp_pos = start_offset - 1;
+            let h_draft_ptr = self.scratch.mtp_h_draft.as_ref().unwrap().dev_ptr();
+            let mtp_tok_ptr = mtp_toks_dev.dev_ptr();
+            if mtp_kv_refresh_enabled() {
+                self.encode_mtp_kv_refresh_vision(
+                    1,
+                    mtp_pos as u32,
+                    0,
+                    h_draft_ptr,
+                    mtp_tok_ptr,
+                    vision_spans,
+                )?;
+            } else {
+                let mtp_sparse = kpool > 0 && (mtp_pos + 1) > dense_limit;
+                let (mtp_mb, mtp_sp, mtp_tp) = if mtp_sparse {
+                    let mb = self.mtp_qsa_cache.as_ref().unwrap().max_blocks();
+                    let n_top = (cfg.indexer_top_k / kpool).max(1);
+                    let (sp, tp, reallocated) =
+                        self.scratch
+                            .ensure_indexer_scratch(&self.device, &self.stream, 1, mb, n_top)?;
+                    if reallocated {
+                        self.invalidate_graphs();
+                    }
+                    (mb as u32, sp, tp)
+                } else {
+                    (0, 0, 0)
+                };
+                self.encode_mtp_layer_head_mode_vision(
+                    1,
+                    mtp_pos as u32,
+                    false,
+                    Self::n_splits_for_bucket(self.qsa_bucket_for_pos(mtp_pos)),
+                    mtp_sparse,
+                    mtp_mb,
+                    mtp_sp,
+                    mtp_tp,
+                    h_draft_ptr,
+                    mtp_tok_ptr,
+                    false,
+                    false,
+                    false,
+                    false,
+                    vision_spans,
+                )?;
+            }
+            self.mtp_kv_len = start_offset;
+        }
+
+        let mut offset = start_offset;
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(chunk_cap);
             let chunk = &eff_tokens[offset..offset + chunk_len];
@@ -10167,22 +10521,89 @@ impl CudaQwen4Engine {
         // cleanly use `kv_pos + slot_mrope_deltas[0]` with zero graph invalidation!
         self.mrope_pos_len = 0;
         self.seq_len = tokens.len();
+
+        if can_cache
+            && self.single_prefix_cache.max_entries > 0
+            && tokens.len() >= 16
+            && tokens.len() <= self.single_prefix_cache.max_snapshot_tokens
+            && !self.single_prefix_cache.has_exact(tokens)
+        {
+            let mut ssm_arena_bytes = vec![0u8; self.ssm_arena_a.len()];
+            self.ssm_arena_a
+                .download_range_sync(&self.stream, 0, &mut ssm_arena_bytes)?;
+            let mut gdn_convs = Vec::new();
+            for gdn in self.gdn_states.iter().flatten() {
+                let mut cb = vec![0u8; gdn.conv_bytes];
+                gdn.conv_state.download_range_sync(&self.stream, 0, &mut cb)?;
+                gdn_convs.push(cb);
+            }
+            let mut ple_convs = Vec::new();
+            for ple in self.ple_states.iter().flatten() {
+                let mut pb = vec![0u8; ple.len()];
+                ple.download_range_sync(&self.stream, 0, &mut pb)?;
+                ple_convs.push(pb);
+            }
+            let mut qsa_slices = Vec::with_capacity(self.qsa_caches.len());
+            for qsa_opt in &self.qsa_caches {
+                if let Some(qsa) = qsa_opt {
+                    qsa_slices.push(Some(qsa.capture_prefix(&self.stream, tokens.len())?));
+                } else {
+                    qsa_slices.push(None);
+                }
+            }
+            let (mtp_qsa_slice, mtp_h_draft) = if do_mtp {
+                let m_sl = match self.mtp_qsa_cache.as_ref() {
+                    Some(mq) => Some(mq.capture_prefix(&self.stream, tokens.len().saturating_sub(1))?),
+                    None => None,
+                };
+                let m_hd = match self.scratch.mtp_h_draft.as_ref() {
+                    Some(hd) => {
+                        let mut hb = vec![0u8; cfg.hc_dim() * 4];
+                        hd.download_range_sync(&self.stream, 0, &mut hb)?;
+                        Some(hb)
+                    }
+                    None => None,
+                };
+                (m_sl, m_hd)
+            } else {
+                (None, None)
+            };
+            let snap_id = self.single_prefix_cache.next_id;
+            self.single_prefix_cache.next_id += 1;
+            self.single_prefix_cache.active_qsa_id = Some(snap_id);
+            self.single_prefix_cache.insert(SingleQwen4PrefixSnapshot {
+                id: snap_id,
+                tokens: tokens.to_vec(),
+                ssm_arena_bytes,
+                gdn_convs,
+                ple_convs,
+                qsa_slices,
+                mtp_qsa_slice,
+                mtp_h_draft,
+            });
+        } else if start_offset == 0 {
+            self.single_prefix_cache.active_qsa_id = None;
+        }
+
         let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
         let eff_gb_s = if total_gpu_ms > 0.0 {
-            (tokens.len() as f64) * (self.weights.active_bytes_per_token() as f64)
+            ((tokens.len() - start_offset) as f64) * (self.weights.active_bytes_per_token() as f64)
                 / (total_gpu_ms * 1e6)
         } else {
             0.0
         };
 
-        Ok(PrefillOutput {
-            next_token_id: first_token,
-            logits: last_logits,
-            prompt_tokens: tokens.len(),
-            gpu_ms: total_gpu_ms,
-            wall_ms,
-            eff_gb_s,
-        })
+        Ok((
+            PrefillOutput {
+                next_token_id: first_token,
+                logits: last_logits,
+                prompt_tokens: tokens.len(),
+                gpu_ms: total_gpu_ms,
+                wall_ms,
+                eff_gb_s,
+            },
+            start_offset,
+        ))
     }
 
     pub fn forward_window(
@@ -13798,13 +14219,33 @@ impl CudaQwen4Engine {
         self.generate_with_vision_callback(prompt_tokens, &[], cfg, on_tokens)
     }
 
-    /// Full end-to-end multimodal generation with Qwen4 ViT embeddings + 3D Interleaved M-RoPE
-    /// + MTP / Suffix speculative decoding.
     pub fn generate_with_vision_callback<F>(
         &mut self,
         prompt_tokens: &[u32],
         vision_spans: &[Qwen4ImageSpan],
         cfg: &GenerateConfig,
+        on_tokens: F,
+    ) -> Result<GenerationOutput>
+    where
+        F: FnMut(&[u32]) -> bool,
+    {
+        self.generate_with_vision_and_policy_callback(
+            prompt_tokens,
+            vision_spans,
+            cfg,
+            &crate::GeneratePolicy::default(),
+            on_tokens,
+        )
+    }
+
+    /// Full end-to-end multimodal generation with `GeneratePolicy` (`ignore_eos`, `min_tokens`,
+    /// single-stream prefix cache reuse, and `thinking_budget` forced `\n</think>\n` reserve).
+    pub fn generate_with_vision_and_policy_callback<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        vision_spans: &[Qwen4ImageSpan],
+        cfg: &GenerateConfig,
+        policy: &crate::GeneratePolicy,
         mut on_tokens: F,
     ) -> Result<GenerationOutput>
     where
@@ -13822,7 +14263,7 @@ impl CudaQwen4Engine {
             && matches!(cfg.spec_mode, SpecMode::Mtp { .. } | SpecMode::Auto);
 
         let t0 = Instant::now();
-        let prefill_out = self.prefill_with_vision_and_mtp(
+        let (prefill_out, reused_prefix_tokens) = self.prefill_impl_cached(
             prompt_tokens,
             vision_spans,
             if greedy {
@@ -13831,6 +14272,9 @@ impl CudaQwen4Engine {
                 SamplingMode::Logits
             },
             use_mtp_prefill,
+            cfg.prefix_cache,
+            policy.min_prefix_cache_tokens,
+            None,
         )?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let ttft_ms = prefill_ms;
@@ -13845,7 +14289,7 @@ impl CudaQwen4Engine {
             return Ok(GenerationOutput {
                 token_ids: generated,
                 prompt_tokens: prompt_tokens.len(),
-                reused_prefix_tokens: 0,
+                reused_prefix_tokens,
                 ttft_ms,
                 prefill_ms,
                 prefill_gpu_ms,
@@ -13872,7 +14316,10 @@ impl CudaQwen4Engine {
             sampler.sample_with_history(logits, &generated)
         };
 
-        let is_stop = |tok: u32| -> Option<StopReason> {
+        let is_stop_at = |tok: u32, cur_gen_len: usize| -> Option<StopReason> {
+            if policy.suppress_stop(cur_gen_len) {
+                return None;
+            }
             if cfg.eos_token_id == Some(tok) {
                 Some(StopReason::Eos)
             } else if cfg.stop_token_ids.contains(&tok) {
@@ -13882,12 +14329,12 @@ impl CudaQwen4Engine {
             }
         };
 
-        if let Some(reason) = is_stop(first_tok) {
+        if let Some(reason) = is_stop_at(first_tok, 0) {
             stop_reason = reason;
             return Ok(GenerationOutput {
                 token_ids: generated,
                 prompt_tokens: prompt_tokens.len(),
-                reused_prefix_tokens: 0,
+                reused_prefix_tokens,
                 ttft_ms,
                 prefill_ms,
                 prefill_gpu_ms,
@@ -13905,6 +14352,7 @@ impl CudaQwen4Engine {
             });
         }
 
+        let mut closed_thinking = policy.think_close_token_id == Some(first_tok);
         generated.push(first_tok);
         if !on_tokens(&[first_tok]) {
             stop_reason = StopReason::Stop;
@@ -13952,12 +14400,16 @@ impl CudaQwen4Engine {
             && matches!(cfg.spec_mode, SpecMode::Off)
             && self.ple_on_gpu()
             && qwen4_pipe_enabled()
+            && (closed_thinking || policy.thinking_budget.is_none())
             && stop_reason == StopReason::Length
             && generated.len() < cfg.max_tokens
         {
             let max_new = cfg.max_tokens - generated.len();
             self.decode_greedy_pipelined(cur_tok, max_new, |tok| {
-                if let Some(reason) = is_stop(tok) {
+                if policy.think_close_token_id == Some(tok) {
+                    closed_thinking = true;
+                }
+                if let Some(reason) = is_stop_at(tok, generated.len()) {
                     stop_reason = reason;
                     return false;
                 }
@@ -13973,7 +14425,50 @@ impl CudaQwen4Engine {
 
         while generated.len() < cfg.max_tokens && stop_reason == StopReason::Length {
             let remaining = cfg.max_tokens - generated.len();
-            if (!greedy && !sampled_spec_ok) || remaining == 1 || matches!(cfg.spec_mode, SpecMode::Off) {
+            if !closed_thinking
+                && !policy.think_force_close_tokens.is_empty()
+                && policy.thinking_budget.is_some_and(|b| generated.len() >= b)
+            {
+                closed_thinking = true;
+                let take = policy.think_force_close_tokens.len().min(remaining);
+                let forced = &policy.think_force_close_tokens[..take];
+                let mut fwd = Vec::with_capacity(take);
+                fwd.push(cur_tok);
+                if take > 1 {
+                    fwd.extend_from_slice(&forced[..take - 1]);
+                }
+                if use_mtp_prefill && !auto_mtp_disabled {
+                    for &ft in &fwd {
+                        let _ = self.draft_mtp_greedy(ft, 1)?;
+                        let _ = self.forward_window(&[ft], SamplingMode::Greedy)?;
+                    }
+                } else {
+                    let _ = self.forward_window(&fwd, SamplingMode::Greedy)?;
+                }
+                if use_mtp_prefill {
+                    self.note_generated_tokens(forced);
+                }
+                generated.extend_from_slice(forced);
+                if let Some(sd) = suffix_drafter.as_mut() {
+                    sd.push_slice(forced);
+                }
+                if !on_tokens(forced) {
+                    stop_reason = StopReason::Stop;
+                    break;
+                }
+                cur_tok = *forced.last().unwrap();
+                continue;
+            }
+            let think_rem = if !closed_thinking {
+                policy
+                    .thinking_budget
+                    .map(|b| b.saturating_sub(generated.len()).max(1))
+            } else {
+                None
+            };
+            let eff_remaining = think_rem.map_or(remaining, |tr| remaining.min(tr));
+
+            if (!greedy && !sampled_spec_ok) || eff_remaining == 1 || matches!(cfg.spec_mode, SpecMode::Off) {
                 let next_tok = if greedy {
                     self.forward_window(&[cur_tok], SamplingMode::Greedy)?.token_ids[0]
                 } else {
@@ -13985,7 +14480,10 @@ impl CudaQwen4Engine {
                         &generated,
                     )?
                 };
-                if let Some(reason) = is_stop(next_tok) {
+                if policy.think_close_token_id == Some(next_tok) {
+                    closed_thinking = true;
+                }
+                if let Some(reason) = is_stop_at(next_tok, generated.len()) {
                     stop_reason = reason;
                     break;
                 }
@@ -14006,7 +14504,7 @@ impl CudaQwen4Engine {
 
             // Lossless GPU L2 rejection-sampling speculative path for temp > 0 (MTP & Suffix)!
             if !greedy && sampled_spec_ok {
-                let max_draft = remaining.saturating_sub(1).min(MAX_VERIFY_TOKENS - 1);
+                let max_draft = eff_remaining.saturating_sub(1).min(MAX_VERIFY_TOKENS - 1);
                 let mut draft_tokens: Vec<u32> = Vec::new();
                 let mut used_suffix = false;
                 let mut used_mtp = false;
@@ -14094,7 +14592,10 @@ impl CudaQwen4Engine {
                         None,
                         &[],
                     )?;
-                    if let Some(reason) = is_stop(next_tok) {
+                    if policy.think_close_token_id == Some(next_tok) {
+                        closed_thinking = true;
+                    }
+                    if let Some(reason) = is_stop_at(next_tok, generated.len()) {
                         stop_reason = reason;
                         break;
                     }
@@ -14151,7 +14652,10 @@ impl CudaQwen4Engine {
                 let mut step_emitted = Vec::with_capacity(n_keep);
                 let mut hit_stop = false;
                 for &tok in &draft_tokens[..accepted] {
-                    if let Some(reason) = is_stop(tok) {
+                    if policy.think_close_token_id == Some(tok) {
+                        closed_thinking = true;
+                    }
+                    if let Some(reason) = is_stop_at(tok, generated.len() + step_emitted.len()) {
                         stop_reason = reason;
                         hit_stop = true;
                         break;
@@ -14162,7 +14666,10 @@ impl CudaQwen4Engine {
                     }
                 }
                 if !hit_stop && generated.len() + step_emitted.len() < cfg.max_tokens {
-                    if let Some(reason) = is_stop(bonus_tok) {
+                    if policy.think_close_token_id == Some(bonus_tok) {
+                        closed_thinking = true;
+                    }
+                    if let Some(reason) = is_stop_at(bonus_tok, generated.len() + step_emitted.len()) {
                         stop_reason = reason;
                         hit_stop = true;
                     } else {
@@ -14204,11 +14711,13 @@ impl CudaQwen4Engine {
 
             if matches!(cfg.spec_mode, SpecMode::Mtp { draft_len: 1 })
                 && self.can_run_cond_k1_loop()
+                && !policy.suppress_stop(generated.len())
+                && (closed_thinking || policy.thinking_budget.is_none())
             {
                 if let Some((next_cur, emitted, steps_done, drafted, accepted, stop_tok)) = self
                     .run_mtp_cond_k1_burst(
                         cur_tok,
-                        remaining,
+                        eff_remaining,
                         cfg.eos_token_id,
                         &cfg.stop_token_ids,
                     )?
@@ -14229,7 +14738,7 @@ impl CudaQwen4Engine {
                     }
                     cur_tok = next_cur;
                     if let Some(st) = stop_tok {
-                        stop_reason = is_stop(st).unwrap_or(StopReason::Eos);
+                        stop_reason = is_stop_at(st, generated.len()).unwrap_or(StopReason::Eos);
                         break;
                     }
                     continue;
@@ -14239,7 +14748,7 @@ impl CudaQwen4Engine {
             // Decide draft source for this step.
             let step_t0 = Instant::now();
             sfx_oracle.score(&generated);
-            let max_draft = remaining.saturating_sub(1).min(MAX_VERIFY_TOKENS - 1);
+            let max_draft = eff_remaining.saturating_sub(1).min(MAX_VERIFY_TOKENS - 1);
             let mut draft_tokens: Vec<u32> = Vec::new();
             let mut used_suffix = false;
             let mut used_mtp = false;
@@ -14363,7 +14872,10 @@ impl CudaQwen4Engine {
                         let mut hit_stop = false;
                         if action.accepted_tokens > 0 {
                             let acc_tok = if action.branch == 2 { d2 } else { d1 };
-                            if let Some(reason) = is_stop(acc_tok) {
+                            if policy.think_close_token_id == Some(acc_tok) {
+                                closed_thinking = true;
+                            }
+                            if let Some(reason) = is_stop_at(acc_tok, generated.len()) {
                                 stop_reason = reason;
                                 hit_stop = true;
                             } else {
@@ -14371,7 +14883,12 @@ impl CudaQwen4Engine {
                             }
                         }
                         if !hit_stop && generated.len() + step_emitted.len() < cfg.max_tokens {
-                            if let Some(reason) = is_stop(action.bonus_tok) {
+                            if policy.think_close_token_id == Some(action.bonus_tok) {
+                                closed_thinking = true;
+                            }
+                            if let Some(reason) =
+                                is_stop_at(action.bonus_tok, generated.len() + step_emitted.len())
+                            {
                                 stop_reason = reason;
                                 hit_stop = true;
                             } else {
@@ -14529,7 +15046,10 @@ impl CudaQwen4Engine {
                     auto_off_ms_per_tok = 0.7 * auto_off_ms_per_tok + 0.3 * out.wall_ms;
                 }
                 let next_tok = out.token_ids[0];
-                if let Some(reason) = is_stop(next_tok) {
+                if policy.think_close_token_id == Some(next_tok) {
+                    closed_thinking = true;
+                }
+                if let Some(reason) = is_stop_at(next_tok, generated.len()) {
                     stop_reason = reason;
                     break;
                 }
@@ -14650,7 +15170,10 @@ impl CudaQwen4Engine {
             let mut step_emitted = Vec::with_capacity(n_keep);
             let mut hit_stop = false;
             for &tok in &draft_tokens[..accepted] {
-                if let Some(reason) = is_stop(tok) {
+                if policy.think_close_token_id == Some(tok) {
+                    closed_thinking = true;
+                }
+                if let Some(reason) = is_stop_at(tok, generated.len() + step_emitted.len()) {
                     stop_reason = reason;
                     hit_stop = true;
                     break;
@@ -14661,7 +15184,12 @@ impl CudaQwen4Engine {
                 }
             }
             if !hit_stop && generated.len() + step_emitted.len() < cfg.max_tokens {
-                if let Some(reason) = is_stop(bonus_tok) {
+                if policy.think_close_token_id == Some(bonus_tok) {
+                    closed_thinking = true;
+                }
+                if let Some(reason) =
+                    is_stop_at(bonus_tok, generated.len() + step_emitted.len())
+                {
                     stop_reason = reason;
                     hit_stop = true;
                 } else {
@@ -14737,7 +15265,7 @@ impl CudaQwen4Engine {
         Ok(GenerationOutput {
             token_ids: generated,
             prompt_tokens: prompt_tokens.len(),
-            reused_prefix_tokens: 0,
+            reused_prefix_tokens,
             ttft_ms,
             prefill_ms,
             prefill_gpu_ms,

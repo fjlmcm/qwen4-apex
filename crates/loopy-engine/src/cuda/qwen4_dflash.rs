@@ -1811,6 +1811,37 @@ pub fn generate_qwen4_dflash2_with_vision_and_grammar<F>(
     vision_spans: &[Qwen4ImageSpan],
     cfg: &GenerateConfig,
     run_stats: &mut Q4DFlashRunStats,
+    grammar: Option<&mut dyn SpecGrammarHook>,
+    on_tokens: F,
+) -> Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
+    generate_qwen4_dflash2_with_vision_and_grammar_and_policy(
+        engine,
+        drafter,
+        prompt_tokens,
+        vision_spans,
+        cfg,
+        &crate::GeneratePolicy::default(),
+        run_stats,
+        grammar,
+        on_tokens,
+    )
+}
+
+/// Runs multimodal DFlash2 block drafting with optional Joint FSM Structured-Output Grammar
+/// AND `GeneratePolicy` (`ignore_eos`, `min_tokens`, single-stream prefix cache reuse, and
+/// soft/explicit `thinking_budget` reserve `\n</think>\n` injection).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_qwen4_dflash2_with_vision_and_grammar_and_policy<F>(
+    engine: &mut CudaQwen4Engine,
+    drafter: &mut CudaQwen4DFlash2Drafter,
+    prompt_tokens: &[u32],
+    vision_spans: &[Qwen4ImageSpan],
+    cfg: &GenerateConfig,
+    policy: &crate::GeneratePolicy,
+    run_stats: &mut Q4DFlashRunStats,
     mut grammar: Option<&mut dyn SpecGrammarHook>,
     mut on_tokens: F,
 ) -> Result<GenerationOutput>
@@ -1827,7 +1858,13 @@ where
         && ((!greedy && cfg.sampling.has_penalties())
             || matches!(cfg.spec_mode, SpecMode::Off | SpecMode::Suffix))
     {
-        return engine.generate_with_vision_callback(prompt_tokens, vision_spans, cfg, on_tokens);
+        return engine.generate_with_vision_and_policy_callback(
+            prompt_tokens,
+            vision_spans,
+            cfg,
+            policy,
+            on_tokens,
+        );
     }
 
     let window_cap = drafter.config().effective_sliding_window();
@@ -1844,7 +1881,8 @@ where
     let initial_mask = grammar.as_ref().and_then(|g| g.current_mask());
     let need_pf_logits = !greedy || initial_mask.is_some();
     let pf_t0 = Instant::now();
-    let pf = engine.prefill_with_vision_and_dflash_taps(
+    let mut first_chunk_offset: Option<usize> = None;
+    let (pf, reused) = engine.prefill_with_vision_and_dflash_taps_cached(
         prompt_tokens,
         vision_spans,
         if need_pf_logits {
@@ -1852,16 +1890,20 @@ where
         } else {
             SamplingMode::Greedy
         },
+        cfg.prefix_cache,
+        policy.min_prefix_cache_tokens,
         |stream, offset, chunk_len, taps| {
-            let lo = offset.max(prompt_win_start);
+            let base = *first_chunk_offset.get_or_insert(offset);
+            let eff_win_start = prompt_win_start.max(base);
+            let lo = offset.max(eff_win_start);
             let hi = (offset + chunk_len).min(prompt_tokens.len());
             if lo < hi {
-                drafter.inject(stream, taps, lo - offset, lo, hi - lo)?;
+                drafter.inject(stream, taps, lo - offset, lo - base, hi - lo)?;
             }
             Ok(())
         },
     )?;
-    drafter.set_ctx_len(prompt_tokens.len());
+    drafter.set_ctx_len(prompt_tokens.len().saturating_sub(reused));
     let mut sampler = Sampler::new(cfg.sampling);
     let first_tok = if let Some(ref mask) = initial_mask {
         if let Some(ref logits) = pf.logits {
@@ -1903,7 +1945,10 @@ where
     let mut generated: Vec<u32> = Vec::with_capacity(cfg.max_tokens);
     let mut spec_stats = SpecStats::default();
     let mut stop_reason = StopReason::Length;
-    let is_stop = |tok: u32| -> Option<StopReason> {
+    let is_stop_at = |tok: u32, cur_gen_len: usize| -> Option<StopReason> {
+        if policy.suppress_stop(cur_gen_len) {
+            return None;
+        }
         if cfg.eos_token_id == Some(tok) {
             Some(StopReason::Eos)
         } else if cfg.stop_token_ids.contains(&tok) {
@@ -1922,7 +1967,7 @@ where
         GenerationOutput {
             token_ids: generated,
             prompt_tokens: prompt_tokens.len(),
-            reused_prefix_tokens: 0,
+            reused_prefix_tokens: reused,
             ttft_ms: prefill_ms,
             prefill_ms,
             prefill_gpu_ms: pf.gpu_ms,
@@ -1939,9 +1984,10 @@ where
     if cfg.max_tokens == 0 {
         return Ok(finish(generated, 0.0, spec_stats, stop_reason));
     }
-    if let Some(reason) = is_stop(first_tok) {
+    if let Some(reason) = is_stop_at(first_tok, 0) {
         return Ok(finish(generated, 0.0, spec_stats, reason));
     }
+    let mut closed_thinking = policy.think_close_token_id == Some(first_tok);
     if let Some(ref mut g) = grammar {
         g.advance_token(first_tok);
     }
@@ -1979,6 +2025,53 @@ where
 
     while generated.len() < cfg.max_tokens && stop_reason == StopReason::Length {
         let remaining = cfg.max_tokens - generated.len();
+        if !closed_thinking
+            && !policy.think_force_close_tokens.is_empty()
+            && policy.thinking_budget.is_some_and(|b| generated.len() >= b)
+        {
+            closed_thinking = true;
+            drafter.wait_async_taps(engine.dflash_stream())?;
+            let take = policy.think_force_close_tokens.len().min(remaining);
+            let forced = &policy.think_force_close_tokens[..take];
+            let mut fwd = Vec::with_capacity(take);
+            fwd.push(cur_tok);
+            if take > 1 {
+                fwd.extend_from_slice(&forced[..take - 1]);
+            }
+            let inject_pos = engine.seq_len().saturating_sub(reused);
+            let _ = engine.forward_window(&fwd, SamplingMode::Greedy)?;
+            let taps = engine.dflash_tap_ptrs()?;
+            if async_inject {
+                drafter.begin_async_inject(engine.dflash_stream(), &taps, 0, inject_pos, fwd.len())?;
+            } else {
+                drafter.inject(engine.dflash_stream(), &taps, 0, inject_pos, fwd.len())?;
+            }
+            if let Some(ref mut g) = grammar {
+                for &t in forced {
+                    g.advance_token(t);
+                }
+            }
+            drafter.note_tokens(forced);
+            if let Some(sd) = suffix.as_mut() {
+                sd.push_slice(forced);
+            }
+            generated.extend_from_slice(forced);
+            if !on_tokens(forced) {
+                stop_reason = StopReason::Stop;
+                break;
+            }
+            cur_tok = *forced.last().unwrap();
+            continue;
+        }
+        let think_rem = if !closed_thinking {
+            policy
+                .thinking_budget
+                .map(|b| b.saturating_sub(generated.len()).max(1))
+        } else {
+            None
+        };
+        let eff_remaining = think_rem.map_or(remaining, |tr| remaining.min(tr));
+
         if remaining == 1 {
             drafter.wait_async_taps(engine.dflash_stream())?;
             let m0 = grammar.as_ref().and_then(|g| g.current_mask());
@@ -1994,7 +2087,8 @@ where
                 )?
             };
             run_stats.plain_steps += 1;
-            if let Some(reason) = is_stop(next_tok) {
+            let _ = policy.think_close_token_id == Some(next_tok);
+            if let Some(reason) = is_stop_at(next_tok, generated.len()) {
                 stop_reason = reason;
                 break;
             }
@@ -2006,7 +2100,7 @@ where
             break;
         }
 
-        let max_verify_draft = remaining.saturating_sub(1).min(15);
+        let max_verify_draft = eff_remaining.saturating_sub(1).min(15);
         let mut draft: Vec<u32> = Vec::new();
         let mut used_suffix = false;
         let mut used_fsm_jump = false;
@@ -2174,7 +2268,10 @@ where
         let mut step_emitted = Vec::with_capacity(accepted + 1);
         let mut hit_stop = false;
         for &tok in &draft[..accepted] {
-            if let Some(reason) = is_stop(tok) {
+            if policy.think_close_token_id == Some(tok) {
+                closed_thinking = true;
+            }
+            if let Some(reason) = is_stop_at(tok, generated.len() + step_emitted.len()) {
                 stop_reason = reason;
                 hit_stop = true;
                 break;
@@ -2188,7 +2285,10 @@ where
             if !drafter.in_shortlist(bonus_tok) {
                 run_stats.shortlist_misses += 1;
             }
-            if let Some(reason) = is_stop(bonus_tok) {
+            if policy.think_close_token_id == Some(bonus_tok) {
+                closed_thinking = true;
+            }
+            if let Some(reason) = is_stop_at(bonus_tok, generated.len() + step_emitted.len()) {
                 stop_reason = reason;
                 hit_stop = true;
             } else {
@@ -2199,10 +2299,11 @@ where
         let n_keep = step_emitted.len().clamp(1, accepted + 1);
         let ti = Instant::now();
         let taps = engine.dflash_tap_ptrs()?;
+        let drafter_verify_start = verify_start.saturating_sub(reused);
         if async_inject {
-            drafter.begin_async_inject(engine.dflash_stream(), &taps, 0, verify_start, n_keep)?;
+            drafter.begin_async_inject(engine.dflash_stream(), &taps, 0, drafter_verify_start, n_keep)?;
         } else {
-            drafter.inject(engine.dflash_stream(), &taps, 0, verify_start, n_keep)?;
+            drafter.inject(engine.dflash_stream(), &taps, 0, drafter_verify_start, n_keep)?;
         }
         run_stats.inject_ms += ti.elapsed().as_secs_f64() * 1000.0;
 

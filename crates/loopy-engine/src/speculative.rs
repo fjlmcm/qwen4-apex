@@ -110,6 +110,25 @@ pub struct GenerateConfig {
     pub prefix_cache: bool,
 }
 
+/// Optional per-request protocol controls (`ignore_eos`, `min_tokens`, anti-taint prefix threshold,
+/// and soft/explicit thinking-budget reserve `\n</think>\n` injection).
+#[derive(Clone, Debug, Default)]
+pub struct GeneratePolicy {
+    pub ignore_eos: bool,
+    pub min_tokens: usize,
+    pub min_prefix_cache_tokens: usize,
+    pub thinking_budget: Option<usize>,
+    pub think_close_token_id: Option<u32>,
+    pub think_force_close_tokens: Vec<u32>,
+}
+
+impl GeneratePolicy {
+    #[inline]
+    pub fn suppress_stop(&self, generated_count: usize) -> bool {
+        self.ignore_eos || generated_count < self.min_tokens
+    }
+}
+
 impl Default for GenerateConfig {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
@@ -299,6 +318,8 @@ impl AutoMtpGate {
 /// Stateful speculative decoding session supporting `Off`, `Suffix`, `Mtp`, and `Auto`.
 pub struct SpeculativeSession {
     cfg: GenerateConfig,
+    policy: GeneratePolicy,
+    closed_thinking: bool,
     sampler: Sampler,
     suffix: SuffixDrafter,
     pending_tok: u32,
@@ -324,6 +345,15 @@ impl SpeculativeSession {
         prompt: &[u32],
         cfg: GenerateConfig,
     ) -> Result<(Self, PrefillOutput, usize, StepTokens)> {
+        Self::start_with_policy(engine, prompt, cfg, GeneratePolicy::default())
+    }
+
+    pub fn start_with_policy(
+        engine: &mut Gemma4Engine,
+        prompt: &[u32],
+        cfg: GenerateConfig,
+        policy: GeneratePolicy,
+    ) -> Result<(Self, PrefillOutput, usize, StepTokens)> {
         let sampling_mode = if cfg.sampling.is_greedy() {
             SamplingMode::Greedy
         } else {
@@ -331,7 +361,17 @@ impl SpeculativeSession {
         };
 
         let t0 = Instant::now();
-        let (prefill_out, reused) = if cfg.prefix_cache {
+        let can_try_prefix_cache = cfg.prefix_cache && {
+            let cached = engine.cached_tokens();
+            let kv_len = engine.kv_len();
+            let max_m = cached.len().min(kv_len).min(prompt.len().saturating_sub(1));
+            let mut lcp = 0usize;
+            while lcp < max_m && cached[lcp] == prompt[lcp] {
+                lcp += 1;
+            }
+            lcp >= policy.min_prefix_cache_tokens
+        };
+        let (prefill_out, reused) = if can_try_prefix_cache {
             engine.prefill_with_prefix_cache(prompt, cfg.chunk_size, sampling_mode)?
         } else {
             engine.reset();
@@ -357,6 +397,8 @@ impl SpeculativeSession {
         if cfg.max_tokens == 0 {
             let session = Self {
                 cfg,
+                policy,
+                closed_thinking: false,
                 sampler,
                 suffix,
                 pending_tok: first_tok,
@@ -383,7 +425,12 @@ impl SpeculativeSession {
             return Ok((session, prefill_out, reused, initial));
         }
 
-        let stop_check = check_stop(first_tok, &cfg);
+        let stop_check = if policy.suppress_stop(0) {
+            None
+        } else {
+            check_stop(first_tok, &cfg)
+        };
+        let closed_thinking = policy.think_close_token_id == Some(first_tok);
         let emitted_count = 1;
         let finished = stop_check.is_some() || emitted_count >= cfg.max_tokens;
         let stop_reason = stop_check.unwrap_or(StopReason::Length);
@@ -396,6 +443,8 @@ impl SpeculativeSession {
         generated_tokens.push(first_tok);
         let session = Self {
             cfg,
+            policy,
+            closed_thinking,
             sampler,
             suffix,
             pending_tok: first_tok,
@@ -487,9 +536,64 @@ impl SpeculativeSession {
         }
 
         let remaining = self.cfg.max_tokens - self.emitted_count;
+        if !self.closed_thinking
+            && !self.policy.think_force_close_tokens.is_empty()
+            && self
+                .policy
+                .thinking_budget
+                .is_some_and(|b| self.emitted_count >= b)
+        {
+            self.closed_thinking = true;
+            let take = self.policy.think_force_close_tokens.len().min(remaining);
+            let forced = self.policy.think_force_close_tokens[..take].to_vec();
+            let mut fwd = Vec::with_capacity(take);
+            fwd.push(self.pending_tok);
+            if take > 1 {
+                fwd.extend_from_slice(&forced[..take - 1]);
+            }
+            let out = engine.forward_window(&fwd, self.cur_pos, SamplingMode::Greedy)?;
+            self.decode_gpu_ms += out.gpu_ms;
+            let committed_kv_len = self.cur_pos + fwd.len();
+            engine.truncate_to(committed_kv_len);
+            engine.select_h_nextn_from_window(fwd.len() - 1)?;
+            for &t in &fwd {
+                engine.push_committed_token(t);
+            }
+            self.emitted_count += forced.len();
+            self.generated_tokens.extend_from_slice(&forced);
+            for &t in &forced {
+                self.suffix.push_token(t);
+            }
+            if self.emitted_count >= self.cfg.max_tokens {
+                self.finished = true;
+                self.stop_reason = StopReason::Length;
+            } else {
+                self.pending_tok = *forced.last().unwrap();
+                self.cur_pos = committed_kv_len;
+            }
+            return Ok(StepTokens {
+                tokens: forced,
+                finished: self.finished,
+                stop_reason: if self.finished {
+                    Some(self.stop_reason)
+                } else {
+                    None
+                },
+            });
+        }
+
+        let think_rem = if !self.closed_thinking {
+            self.policy
+                .thinking_budget
+                .map(|b| b.saturating_sub(self.emitted_count).max(1))
+        } else {
+            None
+        };
+        let eff_remaining = think_rem.map_or(remaining, |tr| remaining.min(tr));
+
         let is_greedy = self.cfg.sampling.is_greedy();
         let use_chained_off = is_greedy
-            && remaining >= 2
+            && eff_remaining >= 2
             && engine.supports_indirect_decode()
             && (matches!(self.cfg.spec_mode, SpecMode::Off)
                 || (matches!(self.cfg.spec_mode, SpecMode::Auto)
@@ -497,8 +601,8 @@ impl SpeculativeSession {
                     && !self.suffix_allowed_with_assistant(engine)));
         if use_chained_off {
             let max_chain = match self.cfg.spec_mode {
-                SpecMode::Auto => remaining.min(self.mtp_gate.pause_remaining()).min(8),
-                _ => remaining.min(8),
+                SpecMode::Auto => eff_remaining.min(self.mtp_gate.pause_remaining()).min(8),
+                _ => eff_remaining.min(8),
             };
             let t_chain = Instant::now();
             let out = engine.forward_chain_greedy(self.pending_tok, self.cur_pos, max_chain)?;
@@ -512,21 +616,37 @@ impl SpeculativeSession {
             let mut last_tok = self.pending_tok;
             let mut consumed = 0usize;
             for &tok in &out.token_ids {
+                let cur_gen = self.emitted_count + emitted.len();
+                if self.policy.think_close_token_id == Some(tok) {
+                    self.closed_thinking = true;
+                }
+                if !self.policy.suppress_stop(cur_gen) {
+                    if let Some(sr) = check_stop(tok, &self.cfg) {
+                        hit_stop = Some(sr);
+                        consumed += 1;
+                        break;
+                    }
+                }
                 emitted.push(tok);
                 consumed += 1;
                 last_tok = tok;
-                if let Some(sr) = check_stop(tok, &self.cfg) {
-                    hit_stop = Some(sr);
-                    break;
-                }
             }
             let committed_kv_len = self.cur_pos + consumed;
             if consumed < max_chain {
                 engine.truncate_to(committed_kv_len);
             }
-            engine.push_committed_token(self.pending_tok);
-            for &t in &emitted[..consumed.saturating_sub(1)] {
-                engine.push_committed_token(t);
+            if hit_stop.is_some() {
+                if consumed >= 1 {
+                    engine.push_committed_token(self.pending_tok);
+                    for &t in &emitted {
+                        engine.push_committed_token(t);
+                    }
+                }
+            } else {
+                engine.push_committed_token(self.pending_tok);
+                for &t in &emitted[..consumed.saturating_sub(1)] {
+                    engine.push_committed_token(t);
+                }
             }
             self.stats.verify_steps += consumed;
             if self.suffix_probe_cooldown > 0 {
@@ -563,7 +683,7 @@ impl SpeculativeSession {
         }
 
         let t_step = Instant::now();
-        let max_draft = remaining.saturating_sub(1).min(MAX_ASSISTANT_DRAFT_LEN);
+        let max_draft = eff_remaining.saturating_sub(1).min(MAX_ASSISTANT_DRAFT_LEN);
 
         if let Some(asst) = assistant.as_deref_mut() {
             let cached = engine.cached_tokens();
@@ -668,19 +788,31 @@ impl SpeculativeSession {
         if is_greedy {
             while accepted < draft.len() && out.token_ids[accepted] == draft[accepted] {
                 let d_tok = draft[accepted];
+                let cur_gen = self.emitted_count + emitted.len();
+                if self.policy.think_close_token_id == Some(d_tok) {
+                    self.closed_thinking = true;
+                }
                 emitted.push(d_tok);
                 accepted += 1;
-                if let Some(sr) = check_stop(d_tok, &self.cfg) {
-                    hit_stop = Some(sr);
-                    break;
+                if !self.policy.suppress_stop(cur_gen) {
+                    if let Some(sr) = check_stop(d_tok, &self.cfg) {
+                        hit_stop = Some(sr);
+                        break;
+                    }
                 }
             }
             if hit_stop.is_none() {
                 let next_tok = out.token_ids[accepted];
+                let cur_gen = self.emitted_count + emitted.len();
+                if self.policy.think_close_token_id == Some(next_tok) {
+                    self.closed_thinking = true;
+                }
                 emitted.push(next_tok);
                 bonus_or_correction = Some(next_tok);
-                if let Some(sr) = check_stop(next_tok, &self.cfg) {
-                    hit_stop = Some(sr);
+                if !self.policy.suppress_stop(cur_gen) {
+                    if let Some(sr) = check_stop(next_tok, &self.cfg) {
+                        hit_stop = Some(sr);
+                    }
                 }
             }
         } else {
@@ -691,18 +823,30 @@ impl SpeculativeSession {
                 let probs = filtered_probs(logits_i, &self.cfg.sampling);
                 let p_draft = probs.get(d_tok as usize).copied().unwrap_or(0.0);
                 if self.next_rand_f32() < p_draft {
+                    let cur_gen = self.emitted_count + emitted.len();
+                    if self.policy.think_close_token_id == Some(d_tok) {
+                        self.closed_thinking = true;
+                    }
                     emitted.push(d_tok);
                     accepted += 1;
-                    if let Some(sr) = check_stop(d_tok, &self.cfg) {
-                        hit_stop = Some(sr);
-                        break;
+                    if !self.policy.suppress_stop(cur_gen) {
+                        if let Some(sr) = check_stop(d_tok, &self.cfg) {
+                            hit_stop = Some(sr);
+                            break;
+                        }
                     }
                 } else {
                     let corr = sample_residual(&probs, d_tok, self.next_rand_f32());
+                    let cur_gen = self.emitted_count + emitted.len();
+                    if self.policy.think_close_token_id == Some(corr) {
+                        self.closed_thinking = true;
+                    }
                     emitted.push(corr);
                     bonus_or_correction = Some(corr);
-                    if let Some(sr) = check_stop(corr, &self.cfg) {
-                        hit_stop = Some(sr);
+                    if !self.policy.suppress_stop(cur_gen) {
+                        if let Some(sr) = check_stop(corr, &self.cfg) {
+                            hit_stop = Some(sr);
+                        }
                     }
                     break;
                 }
@@ -712,10 +856,16 @@ impl SpeculativeSession {
                 let bonus = self
                     .sampler
                     .sample_with_history(logits_last, &self.generated_tokens);
+                let cur_gen = self.emitted_count + emitted.len();
+                if self.policy.think_close_token_id == Some(bonus) {
+                    self.closed_thinking = true;
+                }
                 emitted.push(bonus);
                 bonus_or_correction = Some(bonus);
-                if let Some(sr) = check_stop(bonus, &self.cfg) {
-                    hit_stop = Some(sr);
+                if !self.policy.suppress_stop(cur_gen) {
+                    if let Some(sr) = check_stop(bonus, &self.cfg) {
+                        hit_stop = Some(sr);
+                    }
                 }
             }
         }
@@ -802,17 +952,36 @@ pub fn generate_with_callback(
     })
 }
 
-/// Return false from the callback to stop before the next decode step.
 pub fn generate_until(
+    engine: &mut Gemma4Engine,
+    assistant: Option<&mut Gemma4Assistant>,
+    prompt: &[u32],
+    cfg: GenerateConfig,
+    on_tokens: impl FnMut(&[u32]) -> bool,
+) -> Result<GenerationOutput> {
+    generate_until_with_policy(
+        engine,
+        assistant,
+        prompt,
+        cfg,
+        GeneratePolicy::default(),
+        on_tokens,
+    )
+}
+
+/// Like `generate_until`, with explicit `GeneratePolicy` (`ignore_eos`, `min_tokens`,
+/// `min_prefix_cache_tokens`, and `thinking_budget` reserve).
+pub fn generate_until_with_policy(
     engine: &mut Gemma4Engine,
     mut assistant: Option<&mut Gemma4Assistant>,
     prompt: &[u32],
     cfg: GenerateConfig,
+    policy: GeneratePolicy,
     mut on_tokens: impl FnMut(&[u32]) -> bool,
 ) -> Result<GenerationOutput> {
     let t_start = Instant::now();
     let (mut session, prefill_out, reused, initial) =
-        SpeculativeSession::start(engine, prompt, cfg.clone())?;
+        SpeculativeSession::start_with_policy(engine, prompt, cfg.clone(), policy)?;
     let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut all_tokens = Vec::with_capacity(cfg.max_tokens);

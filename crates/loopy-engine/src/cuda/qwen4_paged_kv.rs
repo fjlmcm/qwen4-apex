@@ -1120,7 +1120,7 @@ impl Qwen4PrefixCache {
         prompt: &[u32],
         max_prefix_len: usize,
     ) -> Option<usize> {
-        if self.max_entries == 0 || prompt.len() < 32 {
+        if self.max_entries == 0 || prompt.len() < 16 {
             return None;
         }
         let mut best_idx = None;
@@ -1151,7 +1151,7 @@ impl Qwen4PrefixCache {
         prompt: &[u32],
         max_prefix_len: usize,
     ) -> Option<(usize, Qwen4PrefixHitTier)> {
-        if self.max_entries == 0 || prompt.len() < 32 {
+        if self.max_entries == 0 || prompt.len() < 16 {
             return None;
         }
         // Check longest match length across ALL 3 tiers so a longer Host/NVMe prefix beats a short VRAM one!

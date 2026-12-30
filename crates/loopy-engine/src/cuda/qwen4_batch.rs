@@ -416,8 +416,8 @@ impl BatchQwen4Scratch {
         let moe_pairs = (max_tok * top_k).min(MOE_PREFILL_MAX_PAIRS);
         let am_toks = max_batch
             .max(MAX_VERIFY_TOKENS)
-            .max(QWEN4_BATCH_MTP_MAX_SLOTS * (QWEN4_BATCH_MTP_MAX_K + 1))
-            .max(32);
+            .max(16 + QWEN4_BATCH_SPEC_MAX_CHECKPOINTS)
+            .max(128);
         let split_toks = MAX_VERIFY_TOKENS; // n_tok > 16 uses direct 1-pass attention (0 partial_o!)
         let mask_words = cfg.vocab_size.div_ceil(32);
 
@@ -603,7 +603,10 @@ impl BatchQwen4Scratch {
 
     fn ensure_logit_masks(&mut self, device: &CudaDevice) -> Result<(u64, bool)> {
         if self.logit_masks_dev.is_none() {
-            let rows = self.max_batch.max(32);
+            let rows = self
+                .max_batch
+                .max(16 + QWEN4_BATCH_SPEC_MAX_CHECKPOINTS)
+                .max(128);
             let bytes = (rows * self.mask_words * 4).max(64);
             self.logit_masks_dev = Some(device.alloc_zeroed(bytes, Some("q4b_logit_masks"))?);
             self.host_logit_masks = Some(PinnedHostBuffer::alloc(bytes)?);

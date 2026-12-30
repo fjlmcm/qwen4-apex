@@ -2015,5 +2015,40 @@ fn test_11_qwen4_deep_water_frontiers_parity() {
     }
     assert_eq!(&chunk_toks[0][..10], &ref_toks[0][..10], "step_batch_spec_verify slot 0 diverged!");
     assert_eq!(&chunk_toks[1][..10], &ref_toks[1][..10], "step_batch_spec_verify slot 1 diverged!");
-    eprintln!("[test_11] 3-Tier KV (VRAM->Host->NVMe) + Interleaved Chunked Prefill + Batch Spec Verify PASSED 100% bit-exact!");
+
+    // Regression guard: `max_batch = 16` (`<= 32`) running ragged `step_batch_spec_verify` with
+    // `C = 8, k = 5 -> n_ver = 48 > 32` must never overflow `out_tokens` / `host_out_tokens`!
+    {
+        let mut b16 = BatchQwen4Engine::from_weights_with_options(
+            Arc::clone(&weights),
+            BatchEngineConfig {
+                max_batch: 16,
+                initial_full_kv_capacity: 128,
+                ..BatchEngineConfig::default()
+            },
+            Qwen4BatchOptions {
+                kv_bits: Qwen4KvBits::Fp16,
+                mega_pool: false,
+                max_ctx: 128,
+                gdn_bf16: false,
+                prefix_cache_entries: 0,
+                host_kv_cache_gb: 0.0,
+                nvme_kv_dir: None,
+                nvme_kv_gb: 1.0,
+            },
+        )
+        .expect("b16 spec");
+        let mut act8 = Vec::with_capacity(8);
+        for s in 0..8 {
+            let pf = b16
+                .prefill_slot(s, &p_a[..16], 64, SamplingMode::Greedy)
+                .expect("b16 pf");
+            act8.push((s, pf.next_token_id, vec![1u32, 2, 3, 4, 5]));
+        }
+        let out48 = b16
+            .step_batch_spec_verify(&act8, None)
+            .expect("n_ver=48 spec verify with max_batch=16");
+        assert_eq!(out48.slot_tokens.len(), 8);
+    }
+    eprintln!("[test_11] 3-Tier KV (VRAM->Host->NVMe) + Interleaved Chunked Prefill + Batch Spec Verify (incl. n_ver=48) PASSED 100% bit-exact!");
 }
